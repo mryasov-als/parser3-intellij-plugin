@@ -345,11 +345,13 @@ public final class P3ClassIndex {
 	 * @return класс или null если offset вне всех классов
 	 */
 	public @Nullable P3ClassDeclaration findClassAtOffset(@NotNull VirtualFile file, int offset) {
-		List<P3ClassDeclaration> classes = findInFile(file);
-
-		for (P3ClassDeclaration clazz : classes) {
-			if (clazz.containsOffset(offset)) {
-				return clazz;
+		java.util.Map<String, List<P3ClassFileIndex.ClassInfo>> fileData = safeGetClassFileData(file);
+		for (java.util.Map.Entry<String, List<P3ClassFileIndex.ClassInfo>> entry : fileData.entrySet()) {
+			String className = entry.getKey();
+			for (P3ClassFileIndex.ClassInfo info : entry.getValue()) {
+				if (offset >= info.startOffset && offset <= info.endOffset) {
+					return createClassDeclaration(file, className, info);
+				}
 			}
 		}
 
@@ -485,5 +487,28 @@ public final class P3ClassIndex {
 		}
 
 		return result;
+	}
+
+	/**
+	 * Быстро находит файлы с прямыми наследниками класса без загрузки методов.
+	 */
+	public @NotNull List<VirtualFile> findChildClassFiles(@NotNull String className) {
+		java.util.LinkedHashSet<VirtualFile> result = new java.util.LinkedHashSet<>();
+		List<VirtualFile> allFiles = P3ScopeContext.getAllProjectFiles(project);
+
+		for (VirtualFile file : allFiles) {
+			if (!file.isValid()) continue;
+			java.util.Map<String, List<P3ClassFileIndex.ClassInfo>> classData = safeGetClassFileData(file);
+			for (List<P3ClassFileIndex.ClassInfo> infos : classData.values()) {
+				for (P3ClassFileIndex.ClassInfo info : infos) {
+					if (className.equals(info.baseClassName)) {
+						result.add(file);
+						break;
+					}
+				}
+			}
+		}
+
+		return new ArrayList<>(result);
 	}
 }

@@ -12,8 +12,12 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.index.P3ClassIndex;
 import ru.artlebedev.parser3.index.P3MethodIndex;
+import ru.artlebedev.parser3.index.P3ResolveResult;
+import ru.artlebedev.parser3.index.P3ResolvedElement;
+import ru.artlebedev.parser3.index.P3ResolvedSegment;
+import ru.artlebedev.parser3.index.P3ResolverContext;
+import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
-import ru.artlebedev.parser3.psi.P3PsiExtractor;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.util.List;
@@ -150,6 +154,35 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 		return text.substring(i + 1, end);
 	}
 
+	/**
+	 * Извлекает всю цепочку-получатель перед методом.
+	 * Для "^data.rows.save[]" и точки перед save возвращает "data.rows",
+	 * чтобы документация использовала тот же резолвер цепочки, что автодополнение и навигация.
+	 */
+	private static @Nullable String extractReceiverChainBeforeDot(@NotNull String text, int dotPos) {
+		if (dotPos <= 0) return null;
+		int end = dotPos;
+		int i = end - 1;
+		while (i >= 0) {
+			char ch = text.charAt(i);
+			if (isIdentChar(ch) || ch == '.') {
+				i--;
+				continue;
+			}
+			break;
+		}
+		int start = i + 1;
+		if (i >= 0 && text.charAt(i) == '^') {
+			start = i + 1;
+		}
+		if (start >= end) return null;
+		String receiver = text.substring(start, end);
+		if (receiver.startsWith(".") || receiver.endsWith(".") || receiver.contains("..")) {
+			return extractVarBeforeDot(text, dotPos);
+		}
+		return receiver;
+	}
+
 	private static boolean isIdentChar(char c) {
 		return Character.isLetterOrDigit(c) || c == '_' || c == '-';
 	}
@@ -198,7 +231,8 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 
 		// Документация для свойств встроенных классов ($class:field, $obj.field)
 		if (signature != null && "property".equals(signature.type)) {
-			Parser3BuiltinMethods.BuiltinCallable prop = findBuiltinProperty(signature.className, signature.name);
+			CallSignature propertySignature = enrichBuiltinObjectPropertySignature(target, signature);
+			Parser3BuiltinMethods.BuiltinCallable prop = findBuiltinProperty(propertySignature.className, propertySignature.name);
 			if (prop != null) {
 				String localHtml = Parser3DocHtmlLoader.loadLocalHtml(prop.url);
 				if (localHtml != null) {
@@ -206,8 +240,17 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 				}
 				// Fallback: генерируем простую документацию
 				StringBuilder sb = new StringBuilder();
-				sb.append("<b>$").append(StringUtil.escapeXmlEntities(signature.className))
-						.append(":").append(StringUtil.escapeXmlEntities(prop.name)).append("</b>");
+				sb.append("<b>");
+				if (".".equals(propertySignature.separator)
+						&& propertySignature.variableName != null
+						&& !propertySignature.variableName.isEmpty()) {
+					sb.append("$").append(StringUtil.escapeXmlEntities(propertySignature.variableName))
+							.append(".").append(StringUtil.escapeXmlEntities(prop.name));
+				} else {
+					sb.append("$").append(StringUtil.escapeXmlEntities(propertySignature.className))
+							.append(":").append(StringUtil.escapeXmlEntities(prop.name));
+				}
+				sb.append("</b>");
 				if (prop.description != null && !prop.description.isEmpty()) {
 					sb.append("<br/>").append(StringUtil.escapeXmlEntities(prop.description));
 				}
@@ -224,7 +267,7 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 			return null;
 		}
 
-		P3MethodDeclaration userMethod = findUserMethodByNavigationLogic(element);
+		P3MethodDeclaration userMethod = findUserMethodBySignature(target, signature);
 		if (userMethod != null) {
 			return userMethod.generateDocHtml();
 		}
@@ -399,220 +442,12 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 		return null;
 	}
 
-	/**
-	 * Ищет пользовательский метод по сигнатуре вызова.
-	 * Для hover документации.
-	 */
-	private static @Nullable P3MethodDeclaration findUserMethodByNavigationLogic(@NotNull PsiElement element) {
-		PsiFile file = element.getContainingFile();
-		if (file == null) {
-			return null;
-		}
-
-		com.intellij.openapi.vfs.VirtualFile currentFile = file.getVirtualFile();
-		if (currentFile == null) {
-			return null;
-		}
-
-		com.intellij.openapi.project.Project project = element.getProject();
-		P3PsiExtractor.MethodCallInfo callInfo = P3PsiExtractor.parseMethodCall(element);
-		if (!callInfo.isValid()) {
-			return null;
-		}
-
-		String methodName = callInfo.getMethodName();
-		int offset = element.getTextOffset();
-		List<com.intellij.openapi.vfs.VirtualFile> visibleFiles = getVisibleFilesForMethods(project, currentFile, offset);
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-
-		if (callInfo.isObjectMethodCall()) {
-			String variableName = callInfo.getVariableName();
-			if (variableName == null || variableName.isEmpty()) {
-				return null;
-			}
-			ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
-					ru.artlebedev.parser3.index.P3VariableIndex.getInstance(project);
-			ru.artlebedev.parser3.index.P3VariableIndex.ChainResolveInfo chainInfo =
-					variableIndex.resolveEffectiveChain(variableName, visibleFiles, currentFile, offset);
-			String varClassName = chainInfo != null ? chainInfo.className : null;
-			if (varClassName == null || varClassName.isEmpty()) {
-				return null;
-			}
-			return findClassMethodInVisibleFiles(project, varClassName, methodName, getVisibleFilesForClasses(project, currentFile, offset));
-		}
-
-		if (callInfo.isClassMethod()) {
-			String className = callInfo.getClassName();
-			if (className == null || className.isEmpty()) {
-				return null;
-			}
-			return findClassMethodInVisibleFiles(project, className, methodName, getVisibleFilesForClasses(project, currentFile, offset));
-		}
-
-		if (callInfo.isBaseCall()) {
-			ru.artlebedev.parser3.model.P3ClassDeclaration currentClass = classIndex.findClassAtOffset(currentFile, offset);
-			if (currentClass == null || currentClass.getBaseClassName() == null || currentClass.getBaseClassName().isEmpty()) {
-				return null;
-			}
-			return findClassMethodInVisibleFiles(project, currentClass.getBaseClassName(), methodName, visibleFiles);
-		}
-
-		if (callInfo.isSelfCall()) {
-			ru.artlebedev.parser3.model.P3ClassDeclaration currentClass = classIndex.findClassAtOffset(currentFile, offset);
-			if (currentClass != null && !"MAIN".equals(currentClass.getName())) {
-				return findFirstMethodInHierarchy(project, currentClass, methodName, visibleFiles);
-			}
-			return findMainMethodInVisibleFiles(project, methodName, visibleFiles, currentFile);
-		}
-
-		if (callInfo.isMainCall()) {
-			return findMainMethodInVisibleFiles(project, methodName, visibleFiles, currentFile);
-		}
-
-		ru.artlebedev.parser3.model.P3ClassDeclaration currentClass = classIndex.findClassAtOffset(currentFile, offset);
-		if (currentClass != null && !"MAIN".equals(currentClass.getName())) {
-			P3MethodDeclaration method = findFirstMethodInHierarchy(project, currentClass, methodName, visibleFiles);
-			if (method != null) {
-				return method;
-			}
-		}
-
-		return findMainMethodInVisibleFiles(project, methodName, visibleFiles, currentFile);
-	}
-
 	private static @NotNull List<com.intellij.openapi.vfs.VirtualFile> getVisibleFilesForMethods(
 			@NotNull com.intellij.openapi.project.Project project,
 			@NotNull com.intellij.openapi.vfs.VirtualFile currentFile,
 			int cursorOffset
 	) {
 		return new P3ScopeContext(project, currentFile, cursorOffset).getMethodSearchFiles();
-	}
-
-	private static @NotNull List<com.intellij.openapi.vfs.VirtualFile> getVisibleFilesForClasses(
-			@NotNull com.intellij.openapi.project.Project project,
-			@NotNull com.intellij.openapi.vfs.VirtualFile currentFile,
-			int cursorOffset
-	) {
-		return new P3ScopeContext(project, currentFile, cursorOffset).getClassSearchFiles();
-	}
-
-	private static @Nullable P3MethodDeclaration findClassMethodInVisibleFiles(
-			@NotNull com.intellij.openapi.project.Project project,
-			@NotNull String className,
-			@NotNull String methodName,
-			@NotNull List<com.intellij.openapi.vfs.VirtualFile> visibleFiles
-	) {
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		List<ru.artlebedev.parser3.model.P3ClassDeclaration> visibleClassDecls = new java.util.ArrayList<>();
-		for (ru.artlebedev.parser3.model.P3ClassDeclaration decl : classIndex.findByName(className)) {
-			if (visibleFiles.contains(decl.getFile())) {
-				visibleClassDecls.add(decl);
-			}
-		}
-		if (visibleClassDecls.isEmpty()) {
-			return null;
-		}
-
-		List<com.intellij.openapi.vfs.VirtualFile> classFiles = new java.util.ArrayList<>();
-		for (ru.artlebedev.parser3.model.P3ClassDeclaration decl : visibleClassDecls) {
-			if (!classFiles.contains(decl.getFile())) {
-				classFiles.add(decl.getFile());
-			}
-		}
-
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		for (P3MethodDeclaration method : methodIndex.findInFiles(methodName, classFiles)) {
-			if (className.equals(findClassNameForMethod(method, project))) {
-				return method;
-			}
-		}
-
-		ru.artlebedev.parser3.model.P3ClassDeclaration lastDecl = visibleClassDecls.get(visibleClassDecls.size() - 1);
-		String baseClassName = lastDecl.getBaseClassName();
-		if (baseClassName == null || baseClassName.isEmpty()) {
-			return null;
-		}
-		return findClassMethodInVisibleFiles(project, baseClassName, methodName, visibleFiles);
-	}
-
-	private static @Nullable P3MethodDeclaration findFirstMethodInHierarchy(
-			@NotNull com.intellij.openapi.project.Project project,
-			@NotNull ru.artlebedev.parser3.model.P3ClassDeclaration currentClass,
-			@NotNull String methodName,
-			@NotNull List<com.intellij.openapi.vfs.VirtualFile> visibleFiles
-	) {
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		List<P3MethodDeclaration> allMethods = methodIndex.findInFiles(methodName, visibleFiles);
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		ru.artlebedev.parser3.model.P3ClassDeclaration current = currentClass;
-		java.util.Set<String> visited = new java.util.HashSet<>();
-
-		while (current != null && visited.add(current.getName())) {
-			for (P3MethodDeclaration method : allMethods) {
-				if (isMethodDirectlyInClass(method, current)) {
-					return method;
-				}
-			}
-			String baseName = current.getBaseClassName();
-			if (baseName == null || baseName.isEmpty()) {
-				break;
-			}
-			current = classIndex.findLastInFiles(baseName, visibleFiles);
-		}
-
-		return null;
-	}
-
-	private static @Nullable P3MethodDeclaration findMainMethodInVisibleFiles(
-			@NotNull com.intellij.openapi.project.Project project,
-			@NotNull String methodName,
-			@NotNull List<com.intellij.openapi.vfs.VirtualFile> visibleFiles,
-			@NotNull com.intellij.openapi.vfs.VirtualFile currentFile
-	) {
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		List<P3MethodDeclaration> mainMethods = new java.util.ArrayList<>();
-		for (P3MethodDeclaration method : methodIndex.findInFiles(methodName, visibleFiles)) {
-			if ("MAIN".equals(findClassNameForMethod(method, project))) {
-				mainMethods.add(method);
-			}
-		}
-		if (mainMethods.isEmpty()) {
-			return null;
-		}
-
-		mainMethods.sort((a, b) -> {
-			boolean aIsCurrent = a.getFile().equals(currentFile);
-			boolean bIsCurrent = b.getFile().equals(currentFile);
-			if (aIsCurrent && !bIsCurrent) return -1;
-			if (!aIsCurrent && bIsCurrent) return 1;
-
-			int aIndex = visibleFiles.indexOf(a.getFile());
-			int bIndex = visibleFiles.indexOf(b.getFile());
-			if (aIndex == -1) aIndex = Integer.MAX_VALUE;
-			if (bIndex == -1) bIndex = Integer.MAX_VALUE;
-			return Integer.compare(aIndex, bIndex);
-		});
-		return mainMethods.get(0);
-	}
-
-	private static boolean isMethodDirectlyInClass(
-			@NotNull P3MethodDeclaration method,
-			@NotNull ru.artlebedev.parser3.model.P3ClassDeclaration classDecl
-	) {
-		if (!method.getFile().equals(classDecl.getFile())) {
-			return false;
-		}
-		int methodOffset = method.getOffset();
-		return methodOffset >= classDecl.getStartOffset() && methodOffset < classDecl.getEndOffset();
-	}
-
-	private static @NotNull String findClassNameForMethod(
-			@NotNull P3MethodDeclaration method,
-			@NotNull com.intellij.openapi.project.Project project
-	) {
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		ru.artlebedev.parser3.model.P3ClassDeclaration classDecl = classIndex.findClassAtOffset(method.getFile(), method.getOffset());
-		return classDecl != null ? classDecl.getName() : "MAIN";
 	}
 
 	private static @Nullable P3MethodDeclaration findUserMethodBySignature(
@@ -655,25 +490,19 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 		}
 
 		if (".".equals(separator) && variableName != null && !variableName.isEmpty()) {
-			ru.artlebedev.parser3.index.P3VariableIndex varTypeIndex =
-					ru.artlebedev.parser3.index.P3VariableIndex.getInstance(project);
-
 			java.util.List<com.intellij.openapi.vfs.VirtualFile> visibleFiles =
 					getVisibleFilesForMethods(project, currentFile, element.getTextOffset());
 
-			// Определяем тип переменной (поддерживает цепочки var.prop)
-			ru.artlebedev.parser3.index.P3VariableIndex.ChainResolveInfo chainInfo =
-					varTypeIndex.resolveEffectiveChain(
-							variableName,
-							visibleFiles,
-							currentFile,
-							element.getTextOffset()
-					);
-			String varClassName = chainInfo != null ? chainInfo.className : null;
-
-			if (varClassName != null) {
-				// Ищем метод в классе переменной
-				return findMethodInClassHierarchy(project, varClassName, methodName, classIndex);
+			P3MethodDeclaration method = findObjectMethodByResolvedCallResult(
+					project,
+					currentFile,
+					element.getTextOffset(),
+					visibleFiles,
+					variableName,
+					methodName
+			);
+			if (method != null) {
+				return method;
 			}
 
 			// Для вызова вида ^var.method[] не повторяем fallback navigation в MAIN/current class:
@@ -705,6 +534,63 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 
 		// Потом в MAIN и видимых файлах
 		return findUserMethodInMainOrVisibleFiles(element, methodName);
+	}
+
+	private static @Nullable P3MethodDeclaration findObjectMethodByResolvedCallResult(
+			@NotNull com.intellij.openapi.project.Project project,
+			@NotNull com.intellij.openapi.vfs.VirtualFile currentFile,
+			int offset,
+			@NotNull List<com.intellij.openapi.vfs.VirtualFile> visibleFiles,
+			@NotNull String variableName,
+			@NotNull String methodName
+	) {
+		P3VariableIndex variableIndex = P3VariableIndex.getInstance(project);
+		P3ResolveResult result = variableIndex.resolveChainResult(
+				variableName + "." + methodName,
+				new P3ResolverContext(
+						project,
+						currentFile,
+						offset,
+						visibleFiles,
+						P3ResolverContext.Mode.DOCUMENTATION,
+						P3ResolverContext.LookupMode.CALL
+				)
+		);
+		if (result == null || result.resolvedSegments.isEmpty()) {
+			return null;
+		}
+		P3ResolvedSegment segment = result.resolvedSegments.get(result.resolvedSegments.size() - 1);
+		return findMethodDeclarationFromResolvedSource(
+				project,
+				segment.kind,
+				segment.navigationFile,
+				segment.navigationOffset,
+				methodName
+		);
+	}
+
+	private static @Nullable P3MethodDeclaration findMethodDeclarationFromResolvedSource(
+			@NotNull com.intellij.openapi.project.Project project,
+			@NotNull P3ResolvedElement.Kind kind,
+			@Nullable com.intellij.openapi.vfs.VirtualFile file,
+			int offset,
+			@NotNull String methodName
+	) {
+		if (kind != P3ResolvedElement.Kind.METHOD
+				&& kind != P3ResolvedElement.Kind.GETTER) {
+			return null;
+		}
+		if (file == null || offset < 0) {
+			return null;
+		}
+		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
+		for (P3MethodDeclaration method : methodIndex.findInFile(file)) {
+			if (method.getOffset() == offset
+					&& methodName.equals(method.getName())) {
+				return method;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -982,8 +868,9 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 		Matcher dotMatcher = DOT_CALL_PATTERN.matcher(line);
 		while (dotMatcher.find()) {
 			String name = dotMatcher.group(1);
-			// Извлекаем имя переменной перед точкой (идентификатор непосредственно до точки)
-			String varName = extractVarBeforeDot(line, dotMatcher.start());
+			// Документация должна передавать в резолвер тот же полный получатель,
+			// что автодополнение и навигация используют для цепочки доступа.
+			String varName = extractReceiverChainBeforeDot(line, dotMatcher.start());
 			if (name == null) {
 				continue;
 			}
@@ -1009,6 +896,18 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 				if (localOffset >= start && localOffset <= end) {
 					return new CallSignature(className, ":", fieldName, "property");
 				}
+			}
+		}
+
+		// $obj.field — свойства встроенного объекта по фактическому типу переменной
+		Matcher dollarDotMatcher = DOLLAR_DOT_PATTERN.matcher(line);
+		while (dollarDotMatcher.find()) {
+			String variableName = dollarDotMatcher.group(1);
+			String fieldName = dollarDotMatcher.group(2);
+			int start = dollarDotMatcher.start(1);
+			int end = dollarDotMatcher.end(2);
+			if (localOffset >= start && localOffset <= end) {
+				return new CallSignature("", ".", fieldName, "property", variableName);
 			}
 		}
 
@@ -1100,7 +999,7 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 			// Без скобок после имени — это не вызов метода (например file.p)
 			if (!hasBracketAfter(line, nameEnd)) continue;
 			lastName = name;
-			lastVarName = extractVarBeforeDot(line, dotMatcher.start());
+			lastVarName = extractReceiverChainBeforeDot(line, dotMatcher.start());
 		}
 		if (lastName != null) {
 			return new CallSignature("", ".", lastName, "method", lastVarName);
@@ -1114,6 +1013,14 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 			if (findBuiltinProperty(className, fieldName) != null) {
 				return new CallSignature(className, ":", fieldName, "property");
 			}
+		}
+
+		// $obj.field — свойства встроенного объекта по фактическому типу переменной
+		Matcher dollarDotMatcher = DOLLAR_DOT_PATTERN.matcher(line);
+		while (dollarDotMatcher.find()) {
+			String variableName = dollarDotMatcher.group(1);
+			String fieldName = dollarDotMatcher.group(2);
+			return new CallSignature("", ".", fieldName, "property", variableName);
 		}
 
 		return null;
@@ -1138,15 +1045,11 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 			return signature;
 		}
 
-		com.intellij.openapi.vfs.VirtualFile currentFile = file.getVirtualFile();
-		com.intellij.openapi.project.Project project = element.getProject();
-		java.util.List<com.intellij.openapi.vfs.VirtualFile> visibleFiles =
-				getVisibleFilesForMethods(project, currentFile, element.getTextOffset());
-		ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
-				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(project);
-		ru.artlebedev.parser3.index.P3VariableIndex.ChainResolveInfo chainInfo =
-				variableIndex.resolveEffectiveChain(signature.variableName, visibleFiles, currentFile, element.getTextOffset());
-		String className = chainInfo != null ? chainInfo.className : null;
+		String className = resolveBuiltinReceiverClassName(
+				element,
+				signature.variableName,
+				P3ResolverContext.LookupMode.CALL
+		);
 		if (className == null || className.isEmpty() || !Parser3BuiltinMethods.isBuiltinClass(className)) {
 			if (DEBUG) System.out.println("[Parser3DocumentationProvider] Не удалось уточнить тип для ^"
 					+ signature.variableName + "." + signature.name + " → " + className);
@@ -1156,6 +1059,66 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 		if (DEBUG) System.out.println("[Parser3DocumentationProvider] Уточнён тип для ^"
 				+ signature.variableName + "." + signature.name + " → " + className);
 		return new CallSignature(className, signature.separator, signature.name, signature.type, signature.variableName);
+	}
+
+	/**
+	 * Для $var.field уточняет класс встроенного объекта по типу переменной.
+	 */
+	private static @NotNull CallSignature enrichBuiltinObjectPropertySignature(
+			@NotNull PsiElement element,
+			@NotNull CallSignature signature
+	) {
+		if (!"property".equals(signature.type)
+				|| !".".equals(signature.separator)
+				|| signature.className != null && !signature.className.isEmpty()
+				|| signature.variableName == null
+				|| signature.variableName.isEmpty()) {
+			return signature;
+		}
+
+		String className = resolveBuiltinReceiverClassName(
+				element,
+				signature.variableName,
+				P3ResolverContext.LookupMode.READ
+		);
+		if (className == null || className.isEmpty() || !Parser3BuiltinMethods.isBuiltinClass(className)) {
+			if (DEBUG) System.out.println("[Parser3DocumentationProvider] Не удалось уточнить тип для $"
+					+ signature.variableName + "." + signature.name + " → " + className);
+			return signature;
+		}
+
+		if (DEBUG) System.out.println("[Parser3DocumentationProvider] Уточнён тип для $"
+				+ signature.variableName + "." + signature.name + " → " + className);
+		return new CallSignature(className, signature.separator, signature.name, signature.type, signature.variableName);
+	}
+
+	private static @Nullable String resolveBuiltinReceiverClassName(
+			@NotNull PsiElement element,
+			@NotNull String variableName,
+			@NotNull P3ResolverContext.LookupMode lookupMode
+	) {
+		PsiFile file = element.getContainingFile();
+		if (file == null || file.getVirtualFile() == null) {
+			return null;
+		}
+
+		com.intellij.openapi.vfs.VirtualFile currentFile = file.getVirtualFile();
+		com.intellij.openapi.project.Project project = element.getProject();
+		java.util.List<com.intellij.openapi.vfs.VirtualFile> visibleFiles =
+				getVisibleFilesForMethods(project, currentFile, element.getTextOffset());
+		P3VariableIndex variableIndex = P3VariableIndex.getInstance(project);
+		P3ResolveResult resolveResult = variableIndex.resolveChainResult(
+				variableName,
+				new P3ResolverContext(
+						project,
+						currentFile,
+						element.getTextOffset(),
+						visibleFiles,
+						P3ResolverContext.Mode.DOCUMENTATION,
+						lookupMode
+				)
+		);
+		return resolveResult != null ? resolveResult.currentShape.className : null;
 	}
 
 	private static @Nullable Parser3BuiltinMethods.BuiltinCallable findBuiltinCallable(@NotNull CallSignature signature) {
@@ -1173,11 +1136,6 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 			return null;
 		}
 
-		// Для методов объектов (.method) используем fallback, т.к. тип объекта неизвестен
-		// Для конструкторов (::) и статических методов (:) — только точное совпадение класса
-		boolean useFallback = ".".equals(signature.separator);
-		Parser3BuiltinMethods.BuiltinCallable fallback = null;
-
 		for (Parser3BuiltinMethods.CaretConstructor item : meta) {
 			Parser3BuiltinMethods.BuiltinCallable callable = item.callable;
 			if (!signature.name.equals(callable.name)) {
@@ -1191,13 +1149,9 @@ public class Parser3DocumentationProvider extends AbstractDocumentationProvider 
 			if (signature.className.equals(item.className)) {
 				return callable;
 			}
-			// Запоминаем fallback только для методов объектов
-			if (useFallback && fallback == null) {
-				fallback = callable;
-			}
 		}
 
-		return fallback;
+		return null;
 	}
 
 	private static final class CallSignature {

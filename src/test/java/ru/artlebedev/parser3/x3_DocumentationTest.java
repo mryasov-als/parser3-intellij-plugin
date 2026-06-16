@@ -175,11 +175,19 @@ public class x3_DocumentationTest extends Parser3TestCase {
 	// === Глубокая вложенность ===
 
 	public void testDeepNested_left() {
-		assertDocContains("^if(^data.left(^txt.pos(^text.le<caret>ft(5))))", "left");
+		assertDocContains(
+				"$text[${value}]\n" +
+						"^if(^data.left(^txt.pos(^text.le<caret>ft(5))))",
+				"left"
+		);
 	}
 
 	public void testDeepNested_mid() {
-		assertDocContains("$data.x.y[^process[(^txt.m<caret>id()]]", "mid");
+		assertDocContains(
+				"$txt[${value}]\n" +
+						"$data.x.y[^process[(^txt.m<caret>id()]]",
+				"mid"
+		);
 	}
 
 	// === Документация метода класса через переменную ===
@@ -203,6 +211,23 @@ public class x3_DocumentationTest extends Parser3TestCase {
 						"########################################\n" +
 						"@method[]\n",
 				"другой"
+		);
+	}
+
+	public void testUserMethod_nestedReceiverMethodDocUsesFullResolvedChain() {
+		assertDocContains(
+				"@main[]\n" +
+						"$data.item[^Item::create[]]\n" +
+						"$x[^data.item.sh<caret>ow[]]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Item\n" +
+						"\n" +
+						"########################################\n" +
+						"# показ элемента\n" +
+						"########################################\n" +
+						"@show[]\n",
+				"показ"
 		);
 	}
 
@@ -261,6 +286,102 @@ public class x3_DocumentationTest extends Parser3TestCase {
 		);
 	}
 
+	public void testBuiltinMethod_appendUsesVariableTypeDocAndUnknownReceiverFallback() {
+		String tableDoc = getDocumentation(
+				"@main[]\n" +
+						"$table[^table::create{id}]\n" +
+						"^table.app<caret>end{}\n"
+		);
+		assertNotNull("Документация не найдена для table.append", tableDoc);
+		assertTrue(
+				"Для ^table.append{} должна открываться документация table.append. Получено: " + tableDoc,
+				tableDoc.contains("append. Добавление строки")
+		);
+		assertFalse(
+				"Для ^table.append{} не должна открываться документация array.append. Получено: " + tableDoc,
+				tableDoc.contains("append. Добавление элементов в конец массива")
+		);
+
+		String arrayDoc = getDocumentation(
+				"@main[]\n" +
+						"$array[^array::create[]]\n" +
+						"^array.app<caret>end[]\n"
+		);
+		assertNotNull("Документация не найдена для array.append", arrayDoc);
+		assertTrue(
+				"Для ^array.append[] должна открываться документация array.append. Получено: " + arrayDoc,
+				arrayDoc.contains("append. Добавление элементов в конец массива")
+		);
+		assertFalse(
+				"Для ^array.append[] не должна открываться документация table.append. Получено: " + arrayDoc,
+				arrayDoc.contains("append. Добавление строки")
+		);
+
+		String unknownArrayDoc = getDocumentation(
+				"@main[]\n" +
+				"$some[]\n" +
+				"^some.app<caret>end[]\n"
+		);
+		assertNotNull("Документация не найдена для unknown.append[]", unknownArrayDoc);
+		assertTrue(
+				"Для ^some.append[] с неизвестным receiver-ом должна открываться первая документация append. Получено: " + unknownArrayDoc,
+				unknownArrayDoc.contains("append. Добавление элементов в конец массива")
+		);
+		assertTrue(
+				"Для ^some.append[] меню должно содержать вторую документацию table.append. Получено: " + unknownArrayDoc,
+				unknownArrayDoc.contains("Добавление строки в таблицу")
+		);
+
+		String unknownTableDoc = getDocumentation(
+				"@main[]\n" +
+				"$some[]\n" +
+				"^some.app<caret>end{}\n"
+		);
+		assertNotNull("Документация не найдена для unknown.append{}", unknownTableDoc);
+		assertTrue(
+				"Для ^some.append{} с неизвестным receiver-ом должна оставаться первая документация append. Получено: " + unknownTableDoc,
+				unknownTableDoc.contains("append. Добавление элементов в конец массива")
+		);
+		assertTrue(
+				"Для ^some.append{} меню должно содержать документацию table.append. Получено: " + unknownTableDoc,
+				unknownTableDoc.contains("Добавление строки в таблицу")
+		);
+	}
+
+	public void testBuiltinMethod_nestedTableReceiverUsesFullResolvedChainDoc() {
+		String doc = getDocumentation(
+				"@code[]\n" +
+						"$data.rows[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\t*\n" +
+						"\tFROM\n" +
+						"\t\tusers\n" +
+						"}]\n" +
+						"^data.rows.sa<caret>ve[]\n"
+		);
+		assertNotNull("Документация не найдена для table.save у вложенного получателя", doc);
+		assertTrue(
+				"Для ^data.rows.save[] receiver должен резолвиться как data.rows. Получено: " + doc,
+				doc.contains("<strong>Сохранение таблицы")
+		);
+		assertFalse(
+			"Вложенный получатель data.rows не должен деградировать до неизвестного rows/file.save. Получено: " + doc,
+				doc.contains("<strong>Сохранение файла")
+		);
+	}
+
+	public void testBuiltinMethod_unknownVariableUsesObjectMethodFallbackDoc() {
+		String doc = getDocumentation(
+				"@code[]\n" +
+						"^data.sa<caret>ve[]\n"
+		);
+		assertNotNull("Документация не найдена для unknown.save[]", doc);
+		assertTrue(
+				"Для ^data.save[] с неизвестным receiver-ом должна открываться первая документация save. Получено: " + doc,
+				doc.contains("<strong>Сохранение файла")
+		);
+	}
+
 	public void testBuiltinProp_envInIfWithUse() {
 		// Баг: ^use[file.p] содержит точку, DOT_CALL_PATTERN матчил "file.p"
 		// и возвращал раньше чем DOLLAR_PROP_PATTERN мог найти $env:HTTP_USER_AGENT
@@ -273,6 +394,19 @@ public class x3_DocumentationTest extends Parser3TestCase {
 
 	public void testBuiltinProp_envInIfWithMethod() {
 		assertDocContains("^if(!def $env:HTTP_USER_AG<caret>ENT){^method[]}", "HTTP_USER_AGENT");
+	}
+
+	public void testBuiltinDateFieldDoc_usesResolvedVariableType() {
+		String doc = getDocumentation(
+				"@main[]\n" +
+						"$now[^date::now[]]\n" +
+						"$now.year<caret>day\n"
+		);
+		assertNotNull("Документация не найдена для $now.yearday", doc);
+		assertTrue("Документация должна содержать поле yearday. Получено: " + doc,
+				doc.contains("$date.yearday"));
+		assertTrue("Документация должна содержать описание поля yearday. Получено: " + doc,
+				doc.contains("день года"));
 	}
 
 	// === Вспомогательные методы ===

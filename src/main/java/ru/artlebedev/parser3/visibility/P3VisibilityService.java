@@ -164,14 +164,27 @@ public final class P3VisibilityService {
 		for (VirtualFile visibleFile : cachedVisibleFiles) {
 			if (currentFile.equals(visibleFile)) continue;
 			hash = 1099511628211L * hash + visibleFile.getPath().hashCode();
-			hash = 1099511628211L * hash + visibleFile.getModificationStamp();
+			hash = 1099511628211L * hash + getFileContentStampForCache(visibleFile);
 		}
 		return hash;
 	}
 
+	private static long getFileContentStampForCache(@NotNull VirtualFile file) {
+		FileDocumentManager documentManager = FileDocumentManager.getInstance();
+		Document document = documentManager.getCachedDocument(file);
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
+			return document.getModificationStamp();
+		}
+		long stamp = file.getModificationStamp();
+		stamp = 31 * stamp + file.getTimeStamp();
+		stamp = 31 * stamp + file.getLength();
+		return stamp;
+	}
+
 	private static @NotNull String readFileTextSmart(@NotNull VirtualFile file) {
-		Document document = FileDocumentManager.getInstance().getDocument(file);
-		if (document != null) {
+		FileDocumentManager documentManager = FileDocumentManager.getInstance();
+		Document document = documentManager.getCachedDocument(file);
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
 			return document.getText();
 		}
 		try {

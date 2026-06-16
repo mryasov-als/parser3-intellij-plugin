@@ -12,6 +12,11 @@ import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.icons.Parser3Icons;
+import ru.artlebedev.parser3.index.P3ResolveResult;
+import ru.artlebedev.parser3.index.P3ResolverContext;
+import ru.artlebedev.parser3.index.P3ResolvedElement;
+import ru.artlebedev.parser3.index.P3ResolvedShape;
+import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.settings.Parser3PseudoHashCompletionService;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
@@ -154,6 +159,10 @@ public final class P3PseudoHashCompletionRegistry {
 					.withTypeText(scope.getPresentableTarget(), true)
 					.withTailText(param.comment == null || param.comment.isBlank() ? null : " " + param.comment, true)
 					.withInsertHandler(createInsertHandler(param, varCtx.needsClosingBrace));
+			element.putUserData(P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY,
+					P3ResolvedElement.builtin(param.name, P3ResolvedElement.Kind.UNKNOWN,
+							P3VariableFileIndex.UNKNOWN_TYPE,
+							scope.getPresentableTarget() + ".$." + param.name));
 
 			completionResult.addElement(PrioritizedLookupElement.withPriority(element, 130));
 		}
@@ -276,6 +285,10 @@ public final class P3PseudoHashCompletionRegistry {
 					.withTypeText(scope.getPresentableTarget(), true)
 					.withTailText(value.comment == null || value.comment.isBlank() ? null : " " + value.comment, true)
 					.withInsertHandler(createTextValueInsertHandler());
+			element.putUserData(P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY,
+					P3ResolvedElement.builtin(value.text, P3ResolvedElement.Kind.UNKNOWN,
+							P3VariableFileIndex.UNKNOWN_TYPE,
+							scope.getPresentableTarget() + "=" + value.text));
 
 			completionResult.addElement(PrioritizedLookupElement.withPriority(element, 125));
 		}
@@ -429,25 +442,32 @@ public final class P3PseudoHashCompletionRegistry {
 		List<VirtualFile> visibleFiles = getVisibleFiles(project, currentFile, cursorOffset);
 		String normalizedVarKey = Parser3ChainUtils.normalizeDynamicSegments(receiverVarKey);
 
-		P3VariableIndex.ChainResolveInfo resolved = variableIndex.resolveEffectiveChain(
+		P3ResolveResult resolved = variableIndex.resolveChainResult(
 				normalizedVarKey,
-				visibleFiles,
-				currentFile,
-				cursorOffset
+				new P3ResolverContext(
+						project,
+						currentFile,
+						cursorOffset,
+						visibleFiles,
+						P3ResolverContext.Mode.COMPLETION,
+						P3ResolverContext.LookupMode.READ
+				)
 		);
 		if (resolved == null) {
 			return null;
 		}
-		if (resolved.className != null && !resolved.className.isBlank()) {
-			return resolved.className;
+		P3ResolvedShape shape = resolved.currentShape;
+		if (!shape.className.isBlank()
+				&& !P3VariableFileIndex.UNKNOWN_TYPE.equals(shape.className)) {
+			return shape.className;
 		}
-		if (resolved.hashKeys != null && !resolved.hashKeys.isEmpty()) {
+		if (shape.hashKeys != null && !shape.hashKeys.isEmpty()) {
 			return "hash";
 		}
-		if (resolved.columns != null && !resolved.columns.isEmpty()) {
+		if (shape.columns != null && !shape.columns.isEmpty()) {
 			return "table";
 		}
-		return resolved.className;
+		return shape.className;
 	}
 
 	private static @NotNull List<VirtualFile> getVisibleFiles(

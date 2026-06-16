@@ -137,6 +137,64 @@ public class x8_FormattingTest extends Parser3TestCase {
 				result.contains("\t\t^process[]"));
 	}
 
+	public void testMultilineMethodArgumentAfterHashOptionKeepsCallerBlockIndent() {
+		String input = "^deals.foreach[k;v]{\n" +
+				"$text[s1]\n" +
+				"$text[$text^#0As2]\n" +
+				"$text[$text^#0As3]\n" +
+				"^if(def $a){\n" +
+				"$f[^create_form[\n" +
+				"$.options[^hash::create[]]\n" +
+				";3;$.notCreateLink(true)]]\n" +
+				"$text[s1]\n" +
+				"$text[$text^#0As2]\n" +
+				"$text[$text^#0As3]\n" +
+				"}\n" +
+				"}";
+
+		PsiFile file = createParser3File("test.p", input);
+
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			CodeStyleManager.getInstance(getProject()).reformat(file);
+		});
+
+		myFixture.checkResult(
+				"^deals.foreach[k;v]{\n" +
+						"\t$text[s1]\n" +
+						"\t$text[$text^#0As2]\n" +
+						"\t$text[$text^#0As3]\n" +
+						"\t^if(def $a){\n" +
+						"\t\t$f[^create_form[\n" +
+						"\t\t\t$.options[^hash::create[]]\n" +
+						"\t\t;3;$.notCreateLink(true)]]\n" +
+						"\t\t$text[s1]\n" +
+						"\t\t$text[$text^#0As2]\n" +
+						"\t\t$text[$text^#0As3]\n" +
+						"\t}\n" +
+				"}"
+		);
+	}
+
+	public void testPlainTextStartingWithSemicolonKeepsBlockIndent() {
+		String input = "^if(def $a){\n" +
+				";plain text\n" +
+				"$text[s1]\n" +
+				"}";
+
+		PsiFile file = createParser3File("test.p", input);
+
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			CodeStyleManager.getInstance(getProject()).reformat(file);
+		});
+
+		myFixture.checkResult(
+				"^if(def $a){\n" +
+						"\t;plain text\n" +
+						"\t$text[s1]\n" +
+						"}"
+		);
+	}
+
 	/**
 	 * Тест сохранения комментариев внутри выражений
 	 */

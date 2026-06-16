@@ -122,6 +122,50 @@ public class Parser3LexerRegressionTest {
 	}
 
 	@Test
+	public void expressionHashCommentKeepsNestedParenthesesLikeParser3() {
+		// Сверено с parser3/src/main/compile.y: LS_EXPRESSION_COMMENT считает вложенные () внутри комментария.
+		String input = "^if(\n" +
+				"\t$var == 1 # комментарий (скобки)\n" +
+				"){\n" +
+				"\tok\n" +
+				"}\n";
+
+		List<Parser3LexerCore.CoreToken> tokens = tokenize(input);
+		List<Parser3LexerCore.CoreToken> legacyTokens = tokenizeLegacy(input);
+
+		assertHasToken(tokens, "LINE_COMMENT", "# комментарий (скобки)");
+		assertHasToken(tokens, "RPAREN", ")");
+		assertHasToken(tokens, "TEMPLATE_DATA", "ok");
+		assertTokenOrderIsMonotonic(tokens);
+		assertHasToken(legacyTokens, "LINE_COMMENT", "# комментарий (скобки)");
+		assertHasToken(legacyTokens, "RPAREN", ")");
+		assertHasToken(legacyTokens, "TEMPLATE_DATA", "ok");
+		assertTokenOrderIsMonotonic(legacyTokens);
+	}
+
+	@Test
+	public void expressionHashCommentCaretDoesNotEscapeClosingParenLikeParser3() {
+		// В LS_EXPRESSION_COMMENT символ ^ остаётся внутри комментария и не экранирует закрывающую выражение ).
+		String input = "^if(\n" +
+				"\t$var # комментарий ^)\n" +
+				"{ok}\n";
+
+		List<Parser3LexerCore.CoreToken> tokens = tokenize(input);
+		List<Parser3LexerCore.CoreToken> legacyTokens = tokenizeLegacy(input);
+
+		assertHasToken(tokens, "LINE_COMMENT", "# комментарий ^");
+		assertHasToken(tokens, "RPAREN", ")");
+		assertHasToken(tokens, "TEMPLATE_DATA", "ok");
+		assertFalse(hasToken(tokens, "LINE_COMMENT", "# комментарий ^)"));
+		assertTokenOrderIsMonotonic(tokens);
+		assertHasToken(legacyTokens, "LINE_COMMENT", "# комментарий ^");
+		assertHasToken(legacyTokens, "RPAREN", ")");
+		assertHasToken(legacyTokens, "TEMPLATE_DATA", "ok");
+		assertFalse(hasToken(legacyTokens, "LINE_COMMENT", "# комментарий ^)"));
+		assertTokenOrderIsMonotonic(legacyTokens);
+	}
+
+	@Test
 	public void expressionIfBranchesKeepNumbersInsideHtmlMethod() {
 		// реальный минимальный regression-кейс Parser3; при расширении сверять с тестами Parser3.
 		String input = "@subMenu[][isActive;isUnlink]\n" +
@@ -223,6 +267,30 @@ public class Parser3LexerRegressionTest {
 	}
 
 	@Test
+	public void sqlBlockKeepsBracedColonVariableHighlighted() {
+		// Минимальный regression-кейс из SQL: ${form:type} отделяет имя переменной от суффикса.
+		String input = "^int:sql{SELECT id FROM users WHERE $form:type = 1 AND ${form:type}_confirmed = 1}\n";
+
+		List<Parser3LexerCore.CoreToken> tokens = tokenize(input);
+
+		assertHasToken(tokens, "METHOD", "^int");
+		assertHasToken(tokens, "METHOD", "sql");
+		List<String> dump = dumpTokens(tokens);
+		assertEquals("Обе SQL-переменные должны иметь отдельный $-токен: " + dump,
+				2, countTokenType(tokens, "DOLLAR_VARIABLE"));
+		assertEquals("Обе SQL-переменные должны подсветить form как VARIABLE: " + dump,
+				2, countTokensContaining(tokens, "VARIABLE", "form"));
+		assertEquals("Обе SQL-переменные должны подсветить type как VARIABLE: " + dump,
+				2, countTokensContaining(tokens, "VARIABLE", "type"));
+		assertHasToken(tokens, "LBRACE", "{");
+		assertHasToken(tokens, "RBRACE", "}");
+		assertHasToken(tokens, "SQL_BLOCK", "_confirmed =");
+		assertFalse("Фигурная SQL-переменная не должна оставаться цельным SQL_BLOCK",
+				hasToken(tokens, "SQL_BLOCK", "${form:type}"));
+		assertTokenOrderIsMonotonic(tokens);
+	}
+
+	@Test
 	public void unterminatedSquareBracketDoesNotSwallowFollowingLines() {
 		// реальный минимальный regression-кейс Parser3; при расширении сверять с тестами Parser3.
 		String input = "@main[]\n" +
@@ -313,6 +381,28 @@ public class Parser3LexerRegressionTest {
 	}
 
 	@Test
+	public void entityCacheDoesNotPromoteIndentedAtInsideIfBlockToMethod() {
+		String input = "@main[]\n" +
+				"^if($flag){\n" +
+				"\t@asdf[]\n" +
+				"}\n\n" +
+				"@real[]\n";
+
+		System.clearProperty("parser3.lexer.legacy");
+		Parser3LexerCore.setUserSqlInjectionPrefixesSupplier(List::of);
+
+		List<Parser3LexerCore.CoreToken> directTokens = Parser3LexerCore.tokenize(input, 0, input.length());
+		List<Parser3LexerCore.CoreToken> cachedTokens = new Parser3EntityCache().getTokens(input, 0, input.length());
+
+		assertFalse("Indented @asdf[] внутри ^if{} не должен быть методом в прямой токенизации",
+				hasToken(directTokens, "DEFINE_METHOD", "@asdf"));
+		assertFalse("Indented @asdf[] внутри ^if{} не должен быть методом в entity-cache токенизации",
+				hasToken(cachedTokens, "DEFINE_METHOD", "@asdf"));
+		assertHasToken(cachedTokens, "DEFINE_METHOD", "@real");
+		assertCoreTokensEqual(directTokens, cachedTokens);
+	}
+
+	@Test
 	public void quotedStringWithEmbeddedCaretMethodKeepsTokenOrder() {
 		// реальный минимальный regression-кейс Parser3; при расширении сверять с тестами Parser3.
 		String input = "@main[]\n" +
@@ -348,6 +438,34 @@ public class Parser3LexerRegressionTest {
 		assertFalse(hasToken(tokens, "STRING", "sort_key_5"));
 	}
 
+	@Test
+	public void multilineTextBracketKeepsJsonArrayAfterInnerClosingBracketAsString() {
+		// Минимальный regression-кейс из $prompt[]: JSON-массив внутри текстового блока не должен закрывать Parser3-скобку.
+		String input = "$prompt[\n" +
+				"Примеры формата:\n" +
+				"[\n" +
+				"{\n" +
+				"\t\"title\": \"Вопрос 1\",\n" +
+				"\t\"list\": [\n" +
+				"\t\t{\"title\": \"вариант 1\", \"checked\": false},\n" +
+				"\t\t{\"title\": \"вариант 2\", \"checked\": true}\n" +
+				"\t]\n" +
+				"},\n" +
+				"{\n" +
+				"\t\"title\": \"Вопрос 2\",\n" +
+				"\t\"type\": \"multi\"\n" +
+				"}\n" +
+				"]\n" +
+				"]\n";
+
+		List<Parser3LexerCore.CoreToken> tokens = tokenize(input);
+
+		assertHasToken(tokens, "STRING", "\"title\": \"Вопрос 2\",");
+		assertHasToken(tokens, "STRING", "\"type\": \"multi\"");
+		assertFalse(hasToken(tokens, "TEMPLATE_DATA", "\"title\": \"Вопрос 2\","));
+		assertFalse(hasToken(tokens, "TEMPLATE_DATA", "\"type\": \"multi\""));
+	}
+
 	private static List<Parser3LexerCore.CoreToken> tokenize(String input) {
 		return tokenize(input, List.of());
 	}
@@ -356,6 +474,16 @@ public class Parser3LexerRegressionTest {
 		System.clearProperty("parser3.lexer.legacy");
 		Parser3LexerCore.setUserSqlInjectionPrefixesSupplier(() -> sqlPrefixes);
 		return Parser3LexerCore.tokenize(input, 0, input.length());
+	}
+
+	private static List<Parser3LexerCore.CoreToken> tokenizeLegacy(String input) {
+		System.setProperty("parser3.lexer.legacy", "true");
+		try {
+			Parser3LexerCore.setUserSqlInjectionPrefixesSupplier(List::of);
+			return Parser3LexerCore.tokenize(input, 0, input.length());
+		} finally {
+			System.clearProperty("parser3.lexer.legacy");
+		}
 	}
 
 	private static void assertHasToken(List<Parser3LexerCore.CoreToken> tokens, String type, String textPart) {

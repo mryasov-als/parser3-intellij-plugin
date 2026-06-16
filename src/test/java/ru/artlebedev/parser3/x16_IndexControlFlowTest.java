@@ -25,6 +25,10 @@ import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -92,18 +96,20 @@ public class x16_IndexControlFlowTest extends Parser3TestCase {
 				new P3MethodFileIndex().getInputFilter().acceptInput(file));
 	}
 
-	public void testIndexableSetContributorAcceptsRegisteredParser3FilesOnly() {
+	public void testIndexableSetContributorDoesNotAddProjectBaseAsAdditionalRoot() {
 		P3IndexableSetContributor contributor = new P3IndexableSetContributor();
 		VirtualFile root = getProject().getBaseDir();
 		VirtualFile parser3File = createProjectBaseFile("sample.p", "@main[]\n");
 		VirtualFile textFile = createProjectBaseFile("sample.txt", "@main[]\n");
 
-		assertTrue("Дополнительный корень должен принимать зарегистрированный Parser3 file type",
+		assertTrue("Parser3-файл остаётся допустимым для точечного acceptFile, если IntelliJ запросит его явно",
 				contributor.acceptFile(parser3File, root, getProject()));
 		assertFalse("Обычные текстовые файлы не должны попадать в Parser3-индексацию",
 				contributor.acceptFile(textFile, root, getProject()));
-		assertTrue("Открытая папка проекта всегда должна добавляться в Parser3-индексацию",
+		assertFalse("Плагин не должен добавлять открытую папку проекта как дополнительный index root",
 				contributor.getAdditionalProjectRootsToIndex(getProject()).contains(getProject().getBaseDir()));
+		assertTrue("Дополнительные project roots должны быть пустыми, чтобы excluded/not indexed не поднимались обратно",
+				contributor.getAdditionalProjectRootsToIndex(getProject()).isEmpty());
 		assertTrue("Глобальные дополнительные корни не должны добавляться без проекта",
 				contributor.getAdditionalRootsToIndex().isEmpty());
 	}
@@ -123,6 +129,8 @@ public class x16_IndexControlFlowTest extends Parser3TestCase {
 				Parser3FileUtils.isProjectIndexableParser3File(getProject(), excludedFile));
 		assertFalse("Дополнительный корень индексации тоже должен уважать excluded-директории",
 				contributor.acceptFile(excludedFile, getProject().getBaseDir(), getProject()));
+		assertTrue("Дополнительные корни не должны обходить excluded-директории через project base",
+				contributor.getAdditionalProjectRootsToIndex(getProject()).isEmpty());
 		assertTrue("Обычный файл должен оставаться в общем списке Parser3-файлов",
 				Parser3FileUtils.getProjectParser3Files(getProject()).contains(visibleFile));
 		assertFalse("Excluded-файл не должен возвращаться прямым обходом project base",
@@ -225,6 +233,30 @@ public class x16_IndexControlFlowTest extends Parser3TestCase {
 
 		assertTrue("Файл с индексированным методом должен попадать в общий список Parser3 файлов",
 				P3IndexMaintenance.getIndexedParser3Files(getProject()).contains(file));
+	}
+
+	public void testStartupBootstrapDoesNotForceFullIndexRebuild() throws Exception {
+		Path maintenance = Paths.get(
+				System.getProperty("user.dir"),
+				"src",
+				"main",
+				"java",
+				"ru",
+				"artlebedev",
+				"parser3",
+				"index",
+				"P3IndexMaintenance.java"
+		);
+		String text = Files.readString(maintenance, StandardCharsets.UTF_8);
+		int start = text.indexOf("public static void bootstrapIndexesIfNeeded");
+		int end = text.indexOf("public static void requestParser3IndexRebuild", start);
+		assertTrue("В тесте должен быть найден startup bootstrap", start >= 0 && end > start);
+		String bootstrapBody = text.substring(start, end);
+
+		assertFalse("Startup bootstrap не должен вызывать full rebuild индексов: IntelliJ делает это по version bump",
+				bootstrapBody.contains("requestParser3IndexRebuild("));
+		assertFalse("Startup bootstrap не должен массово reindex-ить все Parser3-файлы при открытии проекта",
+				bootstrapBody.contains("requestParser3FileReindexAsync("));
 	}
 
 	private void assertIndexedMethod(VirtualFile file, String methodName) {

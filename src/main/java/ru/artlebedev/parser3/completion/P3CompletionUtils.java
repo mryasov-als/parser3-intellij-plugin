@@ -1,6 +1,7 @@
 package ru.artlebedev.parser3.completion;
 
 import com.intellij.codeInsight.completion.CompletionResultSet;
+import com.intellij.codeInsight.completion.PrioritizedLookupElement;
 import com.intellij.codeInsight.lookup.LookupElement;
 import com.intellij.codeInsight.lookup.LookupElementBuilder;
 import com.intellij.openapi.editor.Document;
@@ -11,6 +12,8 @@ import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.index.P3ClassIndex;
+import ru.artlebedev.parser3.index.P3SegmentAccessKind;
+import ru.artlebedev.parser3.index.P3VariableAccessExpression;
 import ru.artlebedev.parser3.lexer.Parser3LexerCore;
 import ru.artlebedev.parser3.utils.Parser3VariableTailUtils;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
@@ -22,13 +25,43 @@ public final class P3CompletionUtils {
 
 	private P3CompletionUtils() {}
 
+	private static final String[] SQL_KEYWORDS = {
+			"SELECT", "FROM", "WHERE", "AND", "OR", "ORDER", "GROUP", "BY", "HAVING", "LIMIT",
+			"JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "IN", "IS", "NOT", "NULL",
+			"AS", "INSERT", "UPDATE", "DELETE", "VALUES", "SET"
+	};
+
+	public static boolean isSqlKeywordAutoPopupContext(@NotNull CharSequence text, int offset) {
+		return isInsideSqlInjectionCallBody(text, offset)
+				&& !isParser3AutoPopupPrefixContext(text, offset)
+				&& !isEmbeddedParser3CallInsideSql(text, offset)
+				&& !isInsideParser3PrefixInSql(text, offset);
+	}
+
+	public static void addSqlKeywordCompletions(
+			@NotNull CompletionResultSet result,
+			@NotNull CharSequence text,
+			int offset
+	) {
+		String prefix = extractIdentifierPrefix(text, offset);
+		CompletionResultSet sqlResult = makeCaseInsensitive(result.withPrefixMatcher(prefix));
+		for (String keyword : SQL_KEYWORDS) {
+			sqlResult.addElement(PrioritizedLookupElement.withPriority(
+					LookupElementBuilder.create(keyword).withBoldness(true),
+					50.0
+			));
+		}
+	}
+
 	public static final class HashDeleteKeyContext {
 		public final @NotNull String receiverChain;
 		public final @NotNull String prefix;
+		public final int receiverStartOffset;
 
-		private HashDeleteKeyContext(@NotNull String receiverChain, @NotNull String prefix) {
+		private HashDeleteKeyContext(@NotNull String receiverChain, @NotNull String prefix, int receiverStartOffset) {
 			this.receiverChain = receiverChain;
 			this.prefix = prefix;
+			this.receiverStartOffset = receiverStartOffset;
 		}
 	}
 
@@ -145,7 +178,7 @@ public final class P3CompletionUtils {
 		String prefix = extractHashDeleteKeyPrefix(text, openOffset + 1, safeOffset);
 		if (prefix == null) return null;
 
-		return new HashDeleteKeyContext(receiverChain, prefix);
+		return new HashDeleteKeyContext(receiverChain, prefix, caretOffset);
 	}
 
 	public static boolean isHashDeleteKeyContext(@NotNull CharSequence text, int offset) {
@@ -189,9 +222,18 @@ public final class P3CompletionUtils {
 	 */
 	public static boolean shouldAutoPopupDollarVariablePrefix(@NotNull CharSequence text, int offset, char typedChar) {
 		if (!isVarIdentChar(typedChar)) return false;
+		return isDollarVariablePrefixCompletionContext(text, offset);
+	}
+
+	/**
+	 * Проверяет, что completion вызван внутри префикса Parser3-переменной:
+	 * $admin, $self.admin, $MAIN:admin, ${admin.
+	 * В этом контексте пользовательские шаблоны добавлять нельзя, иначе они смешиваются
+	 * с реальными переменными и могут ранжироваться выше нужного варианта.
+	 */
+	public static boolean isDollarVariablePrefixCompletionContext(@NotNull CharSequence text, int offset) {
 		int safeOffset = Math.max(0, Math.min(offset, text.length()));
 		if (safeOffset == 0) return false;
-
 		int searchStart = Math.max(0, safeOffset - 80);
 		for (int i = safeOffset - 1; i >= searchStart; i--) {
 			char ch = text.charAt(i);
@@ -200,15 +242,31 @@ public final class P3CompletionUtils {
 			}
 			if (ch == '$') {
 				if (i > 0 && text.charAt(i - 1) == '^') return false;
+				if (isBuiltinStaticPropertyPrefixTail(text, i + 1, safeOffset)) return false;
 				return isValidDollarVariablePrefixTail(text, i + 1, safeOffset);
 			}
 			if (ch == '{' && i > 0 && text.charAt(i - 1) == '$') {
 				if (i > 1 && text.charAt(i - 2) == '^') return false;
+				if (isBuiltinStaticPropertyPrefixTail(text, i + 1, safeOffset)) return false;
 				return isValidDollarVariablePrefixTail(text, i + 1, safeOffset);
 			}
 			return false;
 		}
 		return false;
+	}
+
+	private static boolean isBuiltinStaticPropertyPrefixTail(@NotNull CharSequence text, int from, int to) {
+		int colon = -1;
+		for (int i = from; i < to; i++) {
+			if (text.charAt(i) == ':') {
+				colon = i;
+				break;
+			}
+		}
+		if (colon <= from) return false;
+		String className = text.subSequence(from, colon).toString();
+		return ru.artlebedev.parser3.lang.Parser3BuiltinMethods.isBuiltinClass(className)
+				&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.supportsStaticPropertyAccess(className);
 	}
 
 	/**
@@ -361,12 +419,15 @@ public final class P3CompletionUtils {
 			normalized = normalized.substring(5);
 		}
 		if (normalized.isEmpty()) return false;
-		String[] parts = normalized.split("\\.");
-		for (String part : parts) {
-			if (part.isEmpty()) return false;
-			if (!isVarIdentChar(part.charAt(0))) return false;
-			for (int i = 1; i < part.length(); i++) {
-				if (!isVarIdentChar(part.charAt(i))) {
+		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(normalized);
+		for (int index = 0; index < expression.segments.size(); index++) {
+			String segment = expression.segments.get(index);
+			P3SegmentAccessKind kind = expression.segmentAccessKinds.get(index);
+			if (segment.isEmpty() || "*".equals(segment) || kind == P3SegmentAccessKind.DYNAMIC_KEY) {
+				return false;
+			}
+			for (int i = 0; i < segment.length(); i++) {
+				if (!isVarIdentChar(segment.charAt(i))) {
 					return false;
 				}
 			}
@@ -479,6 +540,10 @@ public final class P3CompletionUtils {
 		if (caretOffset < 0) {
 			return false;
 		}
+		int openingOffset = findFirstOpeningBracketAfterCaret(text, caretOffset + 1, safeOffset);
+		if (openingOffset < 0 || isSqlInjectionCallPrefix(text, caretOffset, openingOffset)) {
+			return false;
+		}
 
 		int depth = 0;
 		boolean hasOpening = false;
@@ -529,9 +594,37 @@ public final class P3CompletionUtils {
 				continue;
 			}
 			if (isSqlInjectionCallPrefix(text, caretOffset, openingOffset)) {
-				continue;
+				return false;
 			}
 			return true;
+		}
+		return false;
+	}
+
+	public static boolean isInsideSqlInjectionCallBody(@NotNull CharSequence text, int offset) {
+		int safeOffset = Math.max(0, Math.min(offset, text.length()));
+		if (safeOffset <= 0) {
+			return false;
+		}
+
+		int lineStart = safeOffset;
+		while (lineStart > 0) {
+			char ch = text.charAt(lineStart - 1);
+			if (ch == '\n' || ch == '\r') {
+				break;
+			}
+			lineStart--;
+		}
+
+		for (int caretOffset = safeOffset - 1; caretOffset >= lineStart; caretOffset--) {
+			if (text.charAt(caretOffset) != '^' || isEscapedByCaret(text, caretOffset)) {
+				continue;
+			}
+			int openingOffset = findFirstOpeningBracketAfterCaret(text, caretOffset + 1, safeOffset);
+			if (openingOffset < 0 || !isBracketOpenAtOffset(text, openingOffset, safeOffset)) {
+				continue;
+			}
+			return isSqlInjectionCallPrefix(text, caretOffset, openingOffset);
 		}
 		return false;
 	}
@@ -679,24 +772,7 @@ public final class P3CompletionUtils {
 			return false;
 		}
 
-		int nameEnd = openParen;
-		int nameStart = nameEnd;
-		while (nameStart > 0 && isVarIdentChar(text.charAt(nameStart - 1))) {
-			nameStart--;
-		}
-		if (nameStart == nameEnd) {
-			return false;
-		}
-
-		String name = text.subSequence(nameStart, nameEnd).toString();
-		int prefixPos = nameStart - 1;
-		if (prefixPos >= 0 && text.charAt(prefixPos) == '^') {
-			return "if".equals(name) || "while".equals(name);
-		}
-		if (prefixPos >= 0 && text.charAt(prefixPos) == '$') {
-			return prefixPos == 0 || text.charAt(prefixPos - 1) != '^';
-		}
-		return prefixPos >= 1 && text.charAt(prefixPos) == '.' && text.charAt(prefixPos - 1) == '$';
+		return isBooleanExpressionReceiver(text, openParen);
 	}
 
 	private static boolean hasOpeningParenBeforeBooleanPrefix(@NotNull CharSequence text, int offset) {
@@ -706,6 +782,81 @@ public final class P3CompletionUtils {
 			prefixStart--;
 		}
 		return prefixStart > 0 && text.charAt(prefixStart - 1) == '(';
+	}
+
+	private static boolean isBooleanExpressionReceiver(@NotNull CharSequence text, int openParen) {
+		int receiverStart = findBooleanExpressionReceiverStart(text, openParen);
+		if (receiverStart < 0) {
+			return false;
+		}
+
+		char prefix = text.charAt(receiverStart);
+		if (prefix == '^') {
+			String name = text.subSequence(receiverStart + 1, openParen).toString();
+			return "if".equals(name) || "while".equals(name);
+		}
+		if (prefix == '$') {
+			return receiverStart == 0 || text.charAt(receiverStart - 1) != '^';
+		}
+		return false;
+	}
+
+	private static int findBooleanExpressionReceiverStart(@NotNull CharSequence text, int openParen) {
+		int squareDepth = 0;
+		int roundDepth = 0;
+		int braceDepth = 0;
+		for (int i = openParen - 1; i >= 0; i--) {
+			char ch = text.charAt(i);
+			if (ch == '\n' || ch == '\r') {
+				return -1;
+			}
+
+			if (ch == ']' && roundDepth == 0 && braceDepth == 0) {
+				squareDepth++;
+				continue;
+			}
+			if (ch == ')' && squareDepth == 0 && braceDepth == 0) {
+				roundDepth++;
+				continue;
+			}
+			if (ch == '}' && squareDepth == 0 && roundDepth == 0) {
+				braceDepth++;
+				continue;
+			}
+			if (ch == '[' && roundDepth == 0 && braceDepth == 0) {
+				if (squareDepth == 0) {
+					return -1;
+				}
+				squareDepth--;
+				continue;
+			}
+			if (ch == '(' && squareDepth == 0 && braceDepth == 0) {
+				if (roundDepth == 0) {
+					return -1;
+				}
+				roundDepth--;
+				continue;
+			}
+			if (ch == '{' && squareDepth == 0 && roundDepth == 0) {
+				if (braceDepth == 0) {
+					return -1;
+				}
+				braceDepth--;
+				continue;
+			}
+
+			if (squareDepth > 0 || roundDepth > 0 || braceDepth > 0) {
+				continue;
+			}
+			if (ch == '$' || ch == '^') {
+				return i;
+			}
+			if (isVarIdentChar(ch) || ch == '.' || ch == ':') {
+				continue;
+			}
+			return -1;
+		}
+		return -1;
 	}
 
 	public static boolean shouldAutoPopupBooleanLiteral(@NotNull CharSequence text, int offset, char typedChar) {
@@ -758,7 +909,7 @@ public final class P3CompletionUtils {
 		return -1;
 	}
 
-	private static @NotNull String extractIdentifierPrefix(@NotNull CharSequence text, int offset) {
+	public static @NotNull String extractIdentifierPrefix(@NotNull CharSequence text, int offset) {
 		int safeOffset = Math.max(0, Math.min(offset, text.length()));
 		int start = safeOffset;
 		while (start > 0 && isVarIdentChar(text.charAt(start - 1))) {

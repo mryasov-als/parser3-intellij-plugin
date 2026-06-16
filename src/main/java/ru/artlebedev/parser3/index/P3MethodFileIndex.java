@@ -165,17 +165,29 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 				List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
 				List<Parser3ClassUtils.MethodBoundary> methods = Parser3ClassUtils.findMethodBoundaries(text, classes);
-				java.util.concurrent.atomic.AtomicReference<Map<String, List<P3VariableFileIndex.VariableTypeInfo>>> parsedVariablesRef =
+				java.util.concurrent.atomic.AtomicReference<Map<String, List<P3VariableFileIndex.VariableRecord>>> parsedVariablesRef =
 						new java.util.concurrent.atomic.AtomicReference<>();
-				java.util.function.Supplier<Map<String, List<P3VariableFileIndex.VariableTypeInfo>>> parsedVariablesSupplier = () -> {
-					Map<String, List<P3VariableFileIndex.VariableTypeInfo>> parsedVariables = parsedVariablesRef.get();
+				java.util.function.Supplier<Map<String, List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier = () -> {
+					Map<String, List<P3VariableFileIndex.VariableRecord>> parsedVariables = parsedVariablesRef.get();
 					if (parsedVariables != null) {
 						return parsedVariables;
 					}
 
-					Map<String, List<P3VariableFileIndex.VariableTypeInfo>> parsed = P3VariableFileIndex.parseVariablesFromText(text);
+					Map<String, List<P3VariableFileIndex.VariableRecord>> parsed = P3VariableFileIndex.parseVariablesFromText(text);
 					parsedVariablesRef.compareAndSet(null, parsed);
 					return parsedVariablesRef.get();
+				};
+				java.util.concurrent.atomic.AtomicReference<List<P3ParserOperation>> operationsRef =
+						new java.util.concurrent.atomic.AtomicReference<>();
+				java.util.function.Supplier<List<P3ParserOperation>> operationsSupplier = () -> {
+					List<P3ParserOperation> operations = operationsRef.get();
+					if (operations != null) {
+						return operations;
+					}
+
+					List<P3ParserOperation> parsed = P3VariableParser.parseOperations(text, classes, methods);
+					operationsRef.compareAndSet(null, parsed);
+					return operationsRef.get();
 				};
 
 				Matcher matcher = METHOD_PATTERN.matcher(text);
@@ -204,9 +216,15 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 					P3MethodDoc doc = P3MethodDoc.parseFromText(text, offset);
 					Parser3ClassUtils.MethodBoundary boundary =
 							findMethodBoundary(boundaryMethodName, offset, ownerClass, methods);
-					P3ResolvedValue inferredResult = boundary != null
-							? P3MethodResultResolver.inferResult(text, boundary, parsedVariablesSupplier)
+					P3MethodResultEffect resultEffect = boundary != null
+							? P3MethodResultResolver.inferResultEffectFromOperations(text, operationsSupplier.get(), boundary)
 							: null;
+					P3ResolvedValue compatibilityResult = boundary != null
+							? P3MethodResultResolver.inferCompatibilityResult(text, boundary, parsedVariablesSupplier)
+							: null;
+					P3ResolvedValue operationResult = resultEffect != null ? resultEffect.valueRef.shape.toResolvedValue() : null;
+					P3ResolvedValue inferredResult =
+							P3MethodResultResolver.combineResultEffectWithCompatibility(resultEffect, operationResult, compatibilityResult);
 
 					MethodInfo methodInfo = createMethodInfo(
 							offset,
@@ -415,8 +433,9 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 		} else {
 			out.writeInt(0);
 		}
+		writeNullableString(out, value.columnShape);
 
-		HashEntryInfo.writeMap(out, value.hashKeys);
+		P3HashEntry.writeMap(out, value.hashKeys);
 
 		if (value.hashSourceVars != null) {
 			out.writeInt(value.hashSourceVars.size());
@@ -443,8 +462,9 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 				columns.add(in.readUTF());
 			}
 		}
+		String columnShape = readNullableString(in);
 
-		Map<String, HashEntryInfo> hashKeys = HashEntryInfo.readMap(in);
+		Map<String, P3HashEntry> hashKeys = P3HashEntry.readMap(in);
 
 		int sourceVarsCount = in.readInt();
 		List<String> hashSourceVars = null;
@@ -455,7 +475,7 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 			}
 		}
 
-		return P3ResolvedValue.of(className, columns, sourceVarKey, hashKeys, hashSourceVars, methodName, targetClassName, receiverVarKey);
+		return P3ResolvedValue.of(className, columns, columnShape, sourceVarKey, hashKeys, hashSourceVars, methodName, targetClassName, receiverVarKey);
 	}
 
 	private static void writeNullableString(@NotNull DataOutput out, @Nullable String value) throws IOException {
@@ -471,7 +491,7 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 	@Override
 	public int getVersion() {
-		return 27; // v27: принудительный bootstrap перестройки после установки плагина
+		return 33; // v33: параметры методов сохраняются с unescape для ^;
 	}
 
 	@Override

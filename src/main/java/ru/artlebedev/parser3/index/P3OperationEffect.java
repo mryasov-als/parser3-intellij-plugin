@@ -1,0 +1,10 @@
+package ru.artlebedev.parser3.index;
+
+public enum P3OperationEffect {
+	READ_RECEIVER,
+	WRITE_RECEIVER,
+	CREATE_NEW_VALUE,
+	REFERENCE_EXISTING_VALUE,
+	MUTATE_CURRENT_VALUE,
+	BIND_ITERATOR_VALUE
+}

@@ -8,6 +8,7 @@ import com.intellij.psi.util.CachedValueProvider;
 import com.intellij.psi.util.CachedValuesManager;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
+import ru.artlebedev.parser3.utils.P3UsePathUtils;
 import ru.artlebedev.parser3.visibility.P3AutoChainService;
 
 import java.util.ArrayList;
@@ -178,6 +179,10 @@ public final class P3ClassPathEvaluator {
 			@NotNull String classPath,
 			@NotNull VirtualFile contextFile
 	) {
+		if (!P3UsePathUtils.isStaticallyResolvablePath(classPath)) {
+			return null;
+		}
+
 		Parser3ProjectSettings settings = Parser3ProjectSettings.getInstance(project);
 		VirtualFile documentRoot = settings.getDocumentRootWithFallback();
 
@@ -209,6 +214,10 @@ public final class P3ClassPathEvaluator {
 			@NotNull String filePath,
 			@NotNull VirtualFile contextFile
 	) {
+		if (!P3UsePathUtils.isStaticallyResolvablePath(filePath)) {
+			return null;
+		}
+
 		ClassPathResult classPathResult = evaluate(contextFile);
 
 		if (classPathResult.getConfidence() == ClassPathResult.Confidence.UNKNOWN) {

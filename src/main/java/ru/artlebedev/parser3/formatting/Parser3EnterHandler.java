@@ -51,8 +51,8 @@ public class Parser3EnterHandler extends EnterHandlerDelegateAdapter {
 			@NotNull DataContext dataContext,
 			@NotNull EditorActionHandler originalHandler
 	) {
-		// Работаем только в Parser3 файлах (включая injected HTML/CSS/JS внутри .p)
-		if (!ru.artlebedev.parser3.utils.Parser3PsiUtils.isParser3File(file)) {
+		// Работаем только в Parser3 файлах (включая injected HTML/CSS/JS/SQL внутри .p)
+		if (!isParser3Context(file, editor)) {
 			return Result.Continue;
 		}
 
@@ -105,6 +105,9 @@ public class Parser3EnterHandler extends EnterHandlerDelegateAdapter {
 			}
 
 			PsiFile hostFile = context.getContainingFile();
+			if (hostFile == null || hostFile == file) {
+				hostFile = PsiDocumentManager.getInstance(file.getProject()).getPsiFile(injectedDoc.getDelegate());
+			}
 			if (hostFile == null || hostFile.getFileType() != ru.artlebedev.parser3.Parser3FileType.INSTANCE) {
 				return Result.Continue;
 			}
@@ -130,6 +133,7 @@ public class Parser3EnterHandler extends EnterHandlerDelegateAdapter {
 			// Конвертируем offset в host координаты
 			int injectedOffset = caretOffsetRef.get();
 			int hostOffset = injectedDoc.injectedToHost(injectedOffset);
+			hostOffset = adjustInjectedSqlEnterHostOffset(hostDocument.getCharsSequence(), hostOffset);
 
 			document = hostDocument;
 			currentFile = hostFile;
@@ -903,6 +907,69 @@ public class Parser3EnterHandler extends EnterHandlerDelegateAdapter {
 
 		});
 		return Result.Stop;
+	}
+
+	private static boolean isParser3Context(@NotNull PsiFile file, @NotNull Editor editor) {
+		if (ru.artlebedev.parser3.utils.Parser3PsiUtils.isParser3File(file)) {
+			return true;
+		}
+		Document document = editor.getDocument();
+		if (!(document instanceof DocumentWindow)) {
+			return false;
+		}
+		Project project = file.getProject();
+		PsiFile hostFile = PsiDocumentManager.getInstance(project).getPsiFile(((DocumentWindow) document).getDelegate());
+		return ru.artlebedev.parser3.utils.Parser3PsiUtils.isParser3File(hostFile);
+	}
+
+	static int adjustInjectedSqlEnterHostOffset(@NotNull CharSequence text, int hostOffset) {
+		if (hostOffset <= 0 || hostOffset > text.length()) {
+			return hostOffset;
+		}
+		if (!hasOnlyWhitespaceUntilLineEnd(text, hostOffset)) {
+			return hostOffset;
+		}
+		int variableStart = findParser3VariableStartEndingAt(text, hostOffset);
+		if (variableStart < 0) {
+			return hostOffset;
+		}
+		if (variableStart == 0) {
+			return hostOffset;
+		}
+		char beforeVariable = text.charAt(variableStart - 1);
+		if (!Character.isLetterOrDigit(beforeVariable) && beforeVariable != '_') {
+			return hostOffset;
+		}
+		return variableStart;
+	}
+
+	private static boolean hasOnlyWhitespaceUntilLineEnd(@NotNull CharSequence text, int offset) {
+		for (int i = offset; i < text.length(); i++) {
+			char ch = text.charAt(i);
+			if (ch == '\n' || ch == '\r') {
+				return true;
+			}
+			if (ch != ' ' && ch != '\t') {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static int findParser3VariableStartEndingAt(@NotNull CharSequence text, int hostOffset) {
+		int start = hostOffset;
+		while (start > 0) {
+			char ch = text.charAt(start - 1);
+			if (Character.isLetterOrDigit(ch) || ch == '_' || ch == '.' || ch == ':') {
+				start--;
+				continue;
+			}
+			break;
+		}
+		if (start <= 0 || text.charAt(start - 1) != '$') {
+			return -1;
+		}
+		return start - 1;
 	}
 
 	/**

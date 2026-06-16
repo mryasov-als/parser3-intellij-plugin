@@ -652,7 +652,7 @@ public final class Parser3MethodCallAndVariblesLexerCore {
 				}
 				result.add(new Parser3LexerCore.CoreToken(start, start + 1, "DOLLAR_VARIABLE", substringSafely(text, start, start + 1)));
 				result.add(new Parser3LexerCore.CoreToken(braceStart, braceStart + 1, "LBRACE", "{"));
-				// Эмитируем содержимое: имя + точечную цепочку
+				// Эмитируем содержимое: имя + цепочку через точку или двоеточие
 				int cur = braceStart + 1;
 				// Первый идентификатор
 				int identEnd = scanIdentifier(text, cur, braceEnd);
@@ -662,12 +662,25 @@ public final class Parser3MethodCallAndVariblesLexerCore {
 					result.add(new Parser3LexerCore.CoreToken(cur, identEnd, identType, ident));
 					cur = identEnd;
 				}
-				// Точечная цепочка внутри {}
+				// Цепочка внутри {}
 				while (cur < braceEnd) {
 					char c = text.charAt(cur);
 					if (c == '.') {
 						result.add(new Parser3LexerCore.CoreToken(cur, cur + 1, "TEMPLATE_DATA", "."));
 						cur++;
+						int segEnd = scanIdentifier(text, cur, braceEnd);
+						if (segEnd > cur) {
+							result.add(new Parser3LexerCore.CoreToken(cur, segEnd, "VARIABLE", substringSafely(text, cur, segEnd)));
+							cur = segEnd;
+						}
+					} else if (c == ':') {
+						if (cur + 1 < braceEnd && text.charAt(cur + 1) == ':') {
+							result.add(new Parser3LexerCore.CoreToken(cur, cur + 2, "COLON", "::"));
+							cur += 2;
+						} else {
+							result.add(new Parser3LexerCore.CoreToken(cur, cur + 1, "COLON", ":"));
+							cur++;
+						}
 						int segEnd = scanIdentifier(text, cur, braceEnd);
 						if (segEnd > cur) {
 							result.add(new Parser3LexerCore.CoreToken(cur, segEnd, "VARIABLE", substringSafely(text, cur, segEnd)));

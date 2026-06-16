@@ -2,6 +2,7 @@ package ru.artlebedev.parser3;
 
 import com.intellij.codeInsight.completion.CompletionType;
 import com.intellij.codeInsight.lookup.LookupElement;
+import com.intellij.codeInsight.lookup.LookupElementPresentation;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.vfs.VirtualFile;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
@@ -50,6 +51,16 @@ public class x10_var_TableTest extends Parser3TestCase {
 		return Arrays.stream(elements)
 				.map(LookupElement::getLookupString)
 				.collect(Collectors.toList());
+	}
+
+	private LookupElement findCompletionElement(String lookupString) {
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть элементы автокомплита", elements);
+		return Arrays.stream(elements)
+				.filter(element -> lookupString.equals(element.getLookupString()))
+				.findFirst()
+				.orElseThrow(() -> new AssertionError("Не найден completion '" + lookupString + "', есть: " +
+						Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList())));
 	}
 
 	private void setSqlInjections(String... prefixes) {
@@ -200,6 +211,93 @@ public class x10_var_TableTest extends Parser3TestCase {
 				completions.contains("c1"));
 		assertTrue("Реальный Parser3 312: $t. должен содержать 'c3', есть: " + completions,
 				completions.contains("c3"));
+	}
+
+	public void testFileListStaticMethodReturnsDocumentedTableColumns() {
+		String source =
+				"@main[]\n" +
+						"# на основе parser3/tests/022.html и документации file:list\n" +
+						"$list[^file:list[/items;$.stat(true)]]\n";
+
+		List<String> dollarCompletions = doComplete("file_list_columns_dollar.p",
+				source + "$list.<caret>");
+
+		for (String column : List.of("name", "dir", "size", "cdate", "mdate", "adate")) {
+			assertTrue("$list. после ^file:list должен содержать колонку " + column + ", есть: " + dollarCompletions,
+					dollarCompletions.contains(column));
+		}
+		LookupElementPresentation namePresentation =
+				LookupElementPresentation.renderElement(findCompletionElement("name"));
+		assertEquals("string", namePresentation.getTypeText());
+		assertEquals("У колонки name должен быть только комментарий из документации file:list",
+				" имя файла", namePresentation.getTailText());
+
+		List<String> caretCompletions = doComplete("file_list_columns_caret.p",
+				source + "^list.<caret>");
+
+		for (String column : List.of("name.", "dir.", "size.", "cdate.", "mdate.", "adate.")) {
+			assertTrue("^list. после ^file:list должен содержать колонку " + column + ", есть: " + caretCompletions,
+					caretCompletions.contains(column));
+		}
+		LookupElementPresentation sizePresentation =
+				LookupElementPresentation.renderElement(findCompletionElement("size."));
+		assertEquals("string", sizePresentation.getTypeText());
+		assertEquals("У колонки size должен быть только комментарий из документации file:list",
+				" размер файла", sizePresentation.getTailText());
+	}
+
+	public void testTableColumnCommentsAreShownOnlyForDocumentedBuiltinShape() {
+		doComplete("plain_table_columns_without_file_list_comments.p",
+				"@main[]\n" +
+						"$list[^table::create{name^#09size}]\n" +
+						"$list.<caret>");
+
+		LookupElementPresentation namePresentation =
+				LookupElementPresentation.renderElement(findCompletionElement("name"));
+		assertEquals("string", namePresentation.getTypeText());
+		assertEquals("Обычная колонка table::create не должна получать описание file:list",
+				" column", namePresentation.getTailText());
+	}
+
+	public void testTableColumns_createHeaderParserEscapes() {
+		List<String> tabCompletions = doComplete("table_create_header_hex_tab.p",
+				"@main[]\n" +
+						"# реальный минимальный кейс: ^#09 в заголовке table::create означает TAB\n" +
+						"$companies[^table::create{id^#09main_id}]\n" +
+						"$companies.<caret>");
+
+		assertTrue("^#09 должен разделять колонки table::create, есть: " + tabCompletions,
+				tabCompletions.contains("id"));
+		assertTrue("^#09 должен разделять колонки table::create, есть: " + tabCompletions,
+				tabCompletions.contains("main_id"));
+		assertFalse("^#09 не должен оставаться частью имени колонки, есть: " + tabCompletions,
+				tabCompletions.contains("id^#09main_id"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				tabCompletions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+
+		List<String> newlineCompletions = doComplete("table_create_header_hex_newline.p",
+				"@main[]\n" +
+						"# реальный минимальный кейс: ^#0A в table::create начинает следующую строку данных\n" +
+						"$company_id[test_id]\n" +
+						"$companies[^table::create{id^#0A$company_id}]\n" +
+						"$companies.<caret>");
+
+		assertTrue("^#0A должен завершать строку заголовка table::create, есть: " + newlineCompletions,
+				newlineCompletions.contains("id"));
+		assertFalse("^#0A не должен оставаться частью имени колонки, есть: " + newlineCompletions,
+				newlineCompletions.contains("id^#0A$company_id"));
+
+		List<String> escapedCompletions = doComplete("table_create_header_escaped_hex_tab.p",
+				"@main[]\n" +
+						"# escaped ^^#09 должен остаться текстом, а не TAB-разделителем\n" +
+						"$companies[^table::create{id^^#09main_id}]\n" +
+						"$companies.<caret>");
+
+		assertTrue("escaped ^^#09 должен остаться в имени одной колонки, есть: " + escapedCompletions,
+				escapedCompletions.contains("id^#09main_id"));
+		assertFalse("escaped ^^#09 не должен создавать отдельную колонку main_id, есть: " + escapedCompletions,
+				escapedCompletions.contains("main_id"));
 	}
 
 	/**

@@ -4,7 +4,10 @@ import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
+import ru.artlebedev.parser3.classpath.P3ClassPathEvaluator;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
+import ru.artlebedev.parser3.use.P3UseResolver;
+import ru.artlebedev.parser3.utils.P3UsePathUtils;
 
 /**
  * Сложные тесты навигации ^use[] и @USE с CLASS_PATH.
@@ -340,6 +343,40 @@ public class x2_UseNavigationTestHard extends Parser3TestCase {
 
 	public void testNotFound_InnerNotFound() {
 		assertUseNavigationNotFound(DOC_ROOT, "inner_classes/not_found.p");
+	}
+
+	public void testDynamicUsePathWithMainVariableIsNotResolved() {
+		VirtualFile source = createParser3FileInDir(DOC_ROOT + "/dynamic_use.p",
+				"@main[]\n" +
+						"# реальный минимальный кейс динамического ^use[] пути\n" +
+						"^use[${MAIN:URI}_mod]\n");
+
+		VirtualFile resolved = P3UseResolver.getInstance(getProject()).resolve("${MAIN:URI}_mod", source);
+
+		assertNull("Динамический Parser3-путь не должен передаваться в VFS как файловый путь", resolved);
+		assertFalse("Динамический Parser3-путь должен считаться нестатическим",
+				P3UsePathUtils.isStaticallyResolvablePath("${MAIN:URI}_mod"));
+		assertTrue("Windows-путь с буквой диска должен оставаться статически допустимым",
+				P3UsePathUtils.isStaticallyResolvablePath("D:/test/classes/User.p"));
+	}
+
+	public void testDynamicClassPathEntryWithMainVariableIsIgnored() {
+		VirtualFile dynamicAuto = createParser3FileInDir(CGI + "/dynamic_auto.p",
+				"@auto[]\n" +
+						"# реальный минимальный кейс динамического CLASS_PATH\n" +
+						"$CLASS_PATH[^table::create{path\n" +
+						"/data/classes/${MAIN:URI}_mod\n" +
+						"}]\n");
+		Parser3ProjectSettings.getInstance(getProject()).setMainAuto(dynamicAuto);
+		VirtualFile source = createParser3FileInDir(DOC_ROOT + "/dynamic_classpath.p",
+				"@main[]\n" +
+						"^use[SomeClass.p]\n");
+
+		VirtualFile resolved = P3UseResolver.getInstance(getProject()).resolve("SomeClass.p", source);
+
+		assertNull("CLASS_PATH с Parser3-выражением должен игнорироваться при статическом резолве", resolved);
+		assertTrue("Динамический CLASS_PATH не должен превращаться в директорию VFS",
+				new P3ClassPathEvaluator(getProject()).getClassPathDirs(source).isEmpty());
 	}
 
 	public void testNotFound_DeepRelative() {

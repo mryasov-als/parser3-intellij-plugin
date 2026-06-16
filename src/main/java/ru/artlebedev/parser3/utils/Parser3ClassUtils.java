@@ -351,14 +351,47 @@ public final class Parser3ClassUtils {
 		}
 
 		List<String> result = new ArrayList<>();
-		String[] parts = paramsStr.split(";");
-		for (String part : parts) {
-			String param = part.trim();
-			if (!param.isEmpty()) {
-				result.add(param);
+		StringBuilder current = new StringBuilder();
+		boolean escaped = false;
+
+		for (int i = 0; i < paramsStr.length(); i++) {
+			char c = paramsStr.charAt(i);
+			if (escaped) {
+				if (c == ';') {
+					current.append(';');
+				} else {
+					current.append('^').append(c);
+				}
+				escaped = false;
+				continue;
 			}
+
+			if (c == '^') {
+				escaped = true;
+				continue;
+			}
+
+			if (c == ';') {
+				addParameterName(result, current);
+				current.setLength(0);
+				continue;
+			}
+
+			current.append(c);
 		}
+
+		if (escaped) {
+			current.append('^');
+		}
+		addParameterName(result, current);
 		return result;
+	}
+
+	private static void addParameterName(@NotNull List<String> result, @NotNull StringBuilder current) {
+		String param = current.toString().trim();
+		if (!param.isEmpty()) {
+			result.add(param);
+		}
 	}
 
 	/**

@@ -1,16 +1,19 @@
 package ru.artlebedev.parser3.navigation;
 
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.Editor;
-import com.intellij.openapi.editor.ScrollType;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.fileEditor.OpenFileDescriptor;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.platform.backend.navigation.NavigationRequest;
+import com.intellij.platform.backend.navigation.NavigationRequests;
 import com.intellij.pom.Navigatable;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
 import com.intellij.psi.impl.FakePsiElement;
+import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.icons.Parser3Icons;
 import ru.artlebedev.parser3.index.P3MethodCallFileIndex;
 import ru.artlebedev.parser3.index.P3MethodCallIndex;
@@ -67,6 +70,9 @@ final class P3NavigationTargets {
 
 		@Override
 		public PsiFile getContainingFile() { return target.getContainingFile(); }
+
+		@Override
+		public int getTextOffset() { return declaration.getOffset(); }
 
 		@Override
 		public String getName() { return methodName; }
@@ -338,19 +344,40 @@ final class P3NavigationTargets {
 
 		@Override
 		public void navigate(boolean requestFocus) {
-			if (tryNavigateWithoutScrollJump()) {
+			if (tryNavigateWithoutScrollJumpOnEdt()) {
 				return;
 			}
 			new OpenFileDescriptor(target.getProject(), file, offset).navigate(requestFocus);
 		}
 
+		@Override
+		public NavigationRequest navigationRequest() {
+			return NavigationRequests.getInstance().rawNavigationRequest(this);
+		}
+
+		private boolean tryNavigateWithoutScrollJumpOnEdt() {
+			if (ApplicationManager.getApplication().isDispatchThread()) {
+				return tryNavigateWithoutScrollJump();
+			}
+			return false;
+		}
+
 		private boolean tryNavigateWithoutScrollJump() {
 			Editor editor = FileEditorManager.getInstance(target.getProject()).getSelectedTextEditor();
+			if (!canNavigateWithoutScrollJump(editor)) {
+				return false;
+			}
+
+			int clampedOffset = Math.max(0, Math.min(offset, editor.getDocument().getTextLength()));
+			editor.getCaretModel().moveToOffset(clampedOffset);
+			return true;
+		}
+
+		private boolean canNavigateWithoutScrollJump(Editor editor) {
 			if (editor == null) {
 				return false;
 			}
-			VirtualFile editorFile = FileDocumentManager.getInstance().getFile(editor.getDocument());
-			if (editorFile == null || !editorFile.equals(file)) {
+			if (!isCurrentSelectedEditorForTargetFile(editor)) {
 				return false;
 			}
 
@@ -358,21 +385,41 @@ final class P3NavigationTargets {
 			if (!isOffsetVisible(editor, clampedOffset)) {
 				return false;
 			}
-
-			int oldVert = editor.getScrollingModel().getVerticalScrollOffset();
-			int oldHor = editor.getScrollingModel().getHorizontalScrollOffset();
-			editor.getCaretModel().moveToOffset(clampedOffset);
-			editor.getScrollingModel().scrollToCaret(ScrollType.MAKE_VISIBLE);
-			editor.getScrollingModel().scrollVertically(oldVert);
-			editor.getScrollingModel().scrollHorizontally(oldHor);
 			return true;
+		}
+
+		private boolean isCurrentSelectedEditorForTargetFile(Editor editor) {
+			if (editor == null) {
+				return false;
+			}
+			VirtualFile editorFile = FileDocumentManager.getInstance().getFile(editor.getDocument());
+			if (editorFile != null && !editorFile.equals(file)) {
+				return false;
+			}
+			if (editorFile == null && !isSelectedFile(file)) {
+				return false;
+			}
+			return true;
+		}
+
+		private boolean isSelectedFile(@NotNull VirtualFile targetFile) {
+			VirtualFile[] selectedFiles = FileEditorManager.getInstance(target.getProject()).getSelectedFiles();
+			for (VirtualFile selectedFile : selectedFiles) {
+				if (targetFile.equals(selectedFile)) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		private boolean isOffsetVisible(Editor editor, int targetOffset) {
 			java.awt.Rectangle visible = editor.getScrollingModel().getVisibleArea();
 			java.awt.Point point = editor.visualPositionToXY(editor.offsetToVisualPosition(targetOffset));
 			int lineHeight = editor.getLineHeight();
-			return point.y >= visible.y && (point.y + lineHeight) <= (visible.y + visible.height);
+			return point.x >= visible.x
+					&& point.x <= (visible.x + visible.width)
+					&& point.y >= visible.y
+					&& (point.y + lineHeight) <= (visible.y + visible.height);
 		}
 
 		@Override
@@ -394,7 +441,7 @@ final class P3NavigationTargets {
 		public int getTextOffset() { return offset; }
 
 		@Override
-		public PsiElement getNavigationElement() { return target; }
+		public PsiElement getNavigationElement() { return this; }
 
 		@Override
 		public String getName() { return target.getText(); }

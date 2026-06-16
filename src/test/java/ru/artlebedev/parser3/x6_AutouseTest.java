@@ -1,8 +1,14 @@
 package ru.artlebedev.parser3;
 
+import com.intellij.codeInsight.completion.CompletionType;
+import com.intellij.codeInsight.lookup.LookupElement;
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Тест режима с @autouse — автозагрузка классов.
@@ -189,6 +195,38 @@ public class x6_AutouseTest extends Parser3TestCase {
 	 */
 	public void testAutouse_LoggerCreate() {
 		assertNavigationWorks("www/index.p", "^Logger::create[]", "parser_classes/Logger.p");
+	}
+
+	/**
+	 * $logger. должен брать поля только из класса, реально подключаемого @autouse.
+	 */
+	public void testAutouseObjectCompletion_usesResolvedClassFileOnly() {
+		createParser3FileInDir("unrelated/Logger.p",
+				"# unrelated/Logger.p - класс с тем же именем, но не подключается через @autouse\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Logger\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.unrelated[]\n"
+		);
+
+		createParser3FileWithCaret("www/autouse_object_completion.p",
+				"# реальный минимальный кейс: completion объекта через @autouse не должен сканировать весь проект\n" +
+						"$logger[^Logger::create[]]\n" +
+						"$logger.<caret>\n"
+		);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Для $logger. должны быть completion-варианты", elements);
+		List<String> completions = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("Поле из autouse-класса должно быть видно: " + completions,
+				completions.contains("level"));
+		assertFalse("Поле из неподключённого одноимённого класса не должно быть видно: " + completions,
+				completions.contains("unrelated"));
 	}
 
 	/**

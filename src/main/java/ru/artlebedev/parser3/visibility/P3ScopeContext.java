@@ -1,12 +1,18 @@
 package ru.artlebedev.parser3.visibility;
 
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.roots.ProjectRootModificationTracker;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.psi.util.PsiModificationTracker;
 import com.intellij.util.indexing.FileBasedIndex;
+import com.intellij.psi.search.GlobalSearchScope;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.Parser3Language;
 import ru.artlebedev.parser3.index.P3ClassIndex;
+import ru.artlebedev.parser3.index.P3IndexMaintenance;
 import ru.artlebedev.parser3.index.P3MethodIndex;
+import ru.artlebedev.parser3.index.P3MethodCallIndex;
 import ru.artlebedev.parser3.index.P3UseFileIndex;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
@@ -16,12 +22,14 @@ import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,6 +44,16 @@ public final class P3ScopeContext {
 
 	private static final int MAX_USE_OFFSET_DEPTH = 10;
 	private static final boolean DEBUG_PERF = false;
+	private static final boolean DEBUG_REVERSE_CLASS_SEARCH = false;
+	private static final int REVERSE_CLASS_PROGRESS_STEP = 100;
+	private static final int REVERSE_CLASS_SLOW_MS = 25;
+	private static final int REVERSE_CLASS_CACHE_MAX_SIZE = 256;
+	private static final int MAX_REVERSE_USE_CONTEXT_DEPTH = 3;
+	private static final int MAX_REVERSE_USE_CONTEXTS = 64;
+	private static final @NotNull Object REVERSE_CLASS_SEARCH_CACHE_LOCK = new Object();
+	private static final @NotNull Map<ReverseClassSearchCacheKey, List<VirtualFile>> REVERSE_CLASS_SEARCH_CACHE = new ConcurrentHashMap<>();
+	private static final @NotNull Object REVERSE_CLASS_NAVIGATION_CACHE_LOCK = new Object();
+	private static final @NotNull Map<ReverseClassNavigationCacheKey, List<VirtualFile>> REVERSE_CLASS_NAVIGATION_CACHE = new ConcurrentHashMap<>();
 	private static final Pattern REPLACE_USE_PATTERN = Pattern.compile(
 			"\\^use\\s*\\[\\s*([^\\];]+)\\s*;[^\\]]*\\$\\.replace\\s*\\(\\s*true\\s*\\)[^\\]]*\\]",
 			Pattern.MULTILINE | Pattern.CASE_INSENSITIVE
@@ -55,9 +73,11 @@ public final class P3ScopeContext {
 	private final @NotNull List<VirtualFile> allProjectFiles;
 	private final @NotNull List<VirtualFile> methodSearchFiles;
 	private @Nullable List<VirtualFile> classSearchFiles;
+	private final @NotNull Map<String, List<VirtualFile>> classSearchFilesForClass = new HashMap<>();
 	private final @NotNull List<VirtualFile> variableSearchFiles;
 	private final @NotNull Map<VirtualFile, Integer> useOffsetMap;
 	private final @NotNull Map<VirtualFile, Integer> variableUseOffsetMap;
+	private final @NotNull Map<VirtualFile, Integer> variableSourceMaxOffsetMap;
 	private final @NotNull Map<VirtualFile, Boolean> inheritedMainLocalsMap;
 	private final @Nullable P3ClassDeclaration currentClass;
 	private final boolean hasAutouse;
@@ -100,7 +120,7 @@ public final class P3ScopeContext {
 				"methodSearchFiles=" + methodSearchFiles.size());
 		long inheritedStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		this.inheritedMainLocalsMap = P3EffectiveScopeService.getInstance(project)
-				.buildInheritedMainLocalsMap(positionallyVisibleFiles);
+				.buildInheritedMainLocalsMap(positionallyVisibleFiles, currentFile);
 		logPerf("buildInheritedMainLocalsMap", inheritedStart, currentFile, cursorOffset,
 				"inheritedMainLocals=" + inheritedMainLocalsMap.size());
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
@@ -113,14 +133,11 @@ public final class P3ScopeContext {
 		logPerf("hasAutouseInFiles", autouseStart, currentFile, cursorOffset,
 				"hasAutouse=" + hasAutouse);
 		long variableSearchStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		List<VirtualFile> variableClassSearchFiles = hasAutouse && !allMethodsMode
-				? getClassSearchFiles()
-				: List.of();
 		VariableSearchData variableSearchData = buildVariableSearchData(
-				project, currentFile, methodSearchFiles, hasAutouse && !allMethodsMode,
-				variableClassSearchFiles, useOffsetMap);
+				project, currentFile, methodSearchFiles, hasAutouse && !allMethodsMode, List.of(), useOffsetMap);
 		this.variableSearchFiles = variableSearchData.files;
 		this.variableUseOffsetMap = variableSearchData.useOffsetMap;
+		this.variableSourceMaxOffsetMap = variableSearchData.sourceMaxOffsetMap;
 		logPerf("buildVariableSearchFiles", variableSearchStart, currentFile, cursorOffset,
 				"variableSearchFiles=" + variableSearchFiles.size()
 						+ " variableUseOffsets=" + variableUseOffsetMap.size());
@@ -162,8 +179,8 @@ public final class P3ScopeContext {
 	}
 
 	private @NotNull List<VirtualFile> buildClassSearchFiles(@NotNull P3VisibilityService visibilityService) {
-		if (allMethodsMode || hasAutouse) {
-			return allMethodsMode ? allProjectFiles : visibilityService.getAllProjectFiles();
+		if (allMethodsMode) {
+			return allProjectFiles;
 		}
 		return methodSearchFiles;
 	}
@@ -212,17 +229,39 @@ public final class P3ScopeContext {
 	}
 
 	public @NotNull List<VirtualFile> getClassSearchFilesForClass(@NotNull String className) {
+		List<VirtualFile> cached = classSearchFilesForClass.get(className);
+		if (cached != null) {
+			if (DEBUG_PERF) {
+				System.out.println("[P3ScopeContext.PERF] getClassSearchFilesForClass cacheHit: "
+						+ " file=" + currentFile.getName()
+						+ " offset=" + cursorOffset
+						+ " class=" + className
+						+ " result=" + cached.size());
+			}
+			return cached;
+		}
+
 		List<VirtualFile> classSearchFiles = getClassSearchFiles();
-		if (allMethodsMode || hasAutouse) {
-			return classSearchFiles;
+		List<VirtualFile> result;
+		if (allMethodsMode) {
+			result = classSearchFiles;
+			classSearchFilesForClass.put(className, result);
+			return result;
+		}
+		if (hasAutouse) {
+			result = extendWithAutouseClassFiles(className, classSearchFiles);
+			classSearchFilesForClass.put(className, result);
+			return result;
 		}
 
 		int replaceOffset = findLastReplaceUseOffsetForClass(className);
 		if (replaceOffset < 0) {
-			return classSearchFiles;
+			result = classSearchFiles;
+			classSearchFilesForClass.put(className, result);
+			return result;
 		}
 
-		List<VirtualFile> result = new ArrayList<>();
+		result = new ArrayList<>();
 		for (VirtualFile file : classSearchFiles) {
 			if (file.equals(currentFile)) {
 				result.add(file);
@@ -234,7 +273,27 @@ public final class P3ScopeContext {
 				result.add(file);
 			}
 		}
+		classSearchFilesForClass.put(className, result);
 		return result;
+	}
+
+	private @NotNull List<VirtualFile> extendWithAutouseClassFiles(
+			@NotNull String className,
+			@NotNull List<VirtualFile> baseFiles
+	) {
+		LinkedHashSet<VirtualFile> result = new LinkedHashSet<>(baseFiles);
+		LinkedHashSet<VirtualFile> autouseFiles = resolveAutouseClassFiles(project, className, methodSearchFiles);
+		result.addAll(autouseFiles);
+		if (DEBUG_PERF) {
+			System.out.println("[P3ScopeContext.PERF] extendWithAutouseClassFiles: "
+					+ " file=" + currentFile.getName()
+					+ " offset=" + cursorOffset
+					+ " class=" + className
+					+ " baseFiles=" + baseFiles.size()
+					+ " autouseFiles=" + autouseFiles.size()
+					+ " result=" + result.size());
+		}
+		return new ArrayList<>(result);
 	}
 
 	public @NotNull List<VirtualFile> getVariableSearchFiles() {
@@ -260,12 +319,38 @@ public final class P3ScopeContext {
 		return getClassSearchFiles().contains(sourceFile);
 	}
 
+	private boolean canSeeClassSourceFile(
+			@NotNull VirtualFile sourceFile,
+			@NotNull List<String> classNames
+	) {
+		if (getClassSearchFiles().contains(sourceFile)) {
+			return true;
+		}
+		if (classNames.isEmpty()) {
+			return false;
+		}
+		for (String className : classNames) {
+			if (getClassSearchFilesForClass(className).contains(sourceFile)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	public int getUseOffset(@NotNull VirtualFile sourceFile) {
 		return useOffsetMap.getOrDefault(sourceFile, -1);
 	}
 
 	public int getVariableUseOffset(@NotNull VirtualFile sourceFile) {
 		return variableUseOffsetMap.getOrDefault(sourceFile, -1);
+	}
+
+	public int getVariableSourceMaxOffset(@NotNull VirtualFile sourceFile) {
+		return variableSourceMaxOffsetMap.getOrDefault(sourceFile, Integer.MAX_VALUE);
+	}
+
+	public boolean hasVariableUseOffset(@NotNull VirtualFile sourceFile) {
+		return variableUseOffsetMap.containsKey(sourceFile);
 	}
 
 	public boolean isSourceVisibleAtCursor(@NotNull VirtualFile sourceFile) {
@@ -298,18 +383,391 @@ public final class P3ScopeContext {
 			@NotNull Project project,
 			@NotNull VirtualFile sourceFile
 	) {
+		ReverseClassSearchCacheKey cacheKey = buildReverseClassSearchCacheKey(project, sourceFile);
+		List<VirtualFile> cached = REVERSE_CLASS_SEARCH_CACHE.get(cacheKey);
+		if (cached != null) {
+			if (DEBUG_REVERSE_CLASS_SEARCH) {
+				System.out.println("[P3ClassNav.PERF] reverseClassSearch CACHE HIT"
+						+ " source=" + sourceFile.getPath()
+						+ " result=" + cached.size());
+			}
+			return new ArrayList<>(cached);
+		}
+
+		long waitStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		synchronized (REVERSE_CLASS_SEARCH_CACHE_LOCK) {
+			cached = REVERSE_CLASS_SEARCH_CACHE.get(cacheKey);
+			if (cached != null) {
+				if (DEBUG_REVERSE_CLASS_SEARCH) {
+					System.out.println("[P3ClassNav.PERF] reverseClassSearch CACHE HIT_AFTER_WAIT"
+							+ " wait=" + (System.currentTimeMillis() - waitStart) + "ms"
+							+ " source=" + sourceFile.getPath()
+							+ " result=" + cached.size());
+				}
+				return new ArrayList<>(cached);
+			}
+			List<VirtualFile> computed = computeReverseClassSearchFiles(project, sourceFile);
+			if (REVERSE_CLASS_SEARCH_CACHE.size() >= REVERSE_CLASS_CACHE_MAX_SIZE) {
+				REVERSE_CLASS_SEARCH_CACHE.clear();
+			}
+			REVERSE_CLASS_SEARCH_CACHE.put(cacheKey, List.copyOf(computed));
+			return computed;
+		}
+	}
+
+	public static @NotNull List<VirtualFile> getReverseClassNavigationFiles(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile,
+			@NotNull String className
+	) {
+		ReverseClassNavigationCacheKey cacheKey = buildReverseClassNavigationCacheKey(project, sourceFile, className);
+		List<VirtualFile> cached = REVERSE_CLASS_NAVIGATION_CACHE.get(cacheKey);
+		if (cached != null) {
+			if (DEBUG_REVERSE_CLASS_SEARCH) {
+				System.out.println("[P3ClassNav.PERF] reverseClassNavigationSearch CACHE HIT"
+						+ " source=" + sourceFile.getPath()
+						+ " class=" + className
+						+ " result=" + cached.size());
+			}
+			return new ArrayList<>(cached);
+		}
+
+		long waitStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		synchronized (REVERSE_CLASS_NAVIGATION_CACHE_LOCK) {
+			cached = REVERSE_CLASS_NAVIGATION_CACHE.get(cacheKey);
+			if (cached != null) {
+				if (DEBUG_REVERSE_CLASS_SEARCH) {
+					System.out.println("[P3ClassNav.PERF] reverseClassNavigationSearch CACHE HIT_AFTER_WAIT"
+							+ " wait=" + (System.currentTimeMillis() - waitStart) + "ms"
+							+ " source=" + sourceFile.getPath()
+							+ " class=" + className
+							+ " result=" + cached.size());
+				}
+				return new ArrayList<>(cached);
+			}
+			List<VirtualFile> computed = computeReverseClassNavigationFiles(project, sourceFile, className);
+			if (REVERSE_CLASS_NAVIGATION_CACHE.size() >= REVERSE_CLASS_CACHE_MAX_SIZE) {
+				REVERSE_CLASS_NAVIGATION_CACHE.clear();
+			}
+			REVERSE_CLASS_NAVIGATION_CACHE.put(cacheKey, List.copyOf(computed));
+			return computed;
+		}
+	}
+
+	private static @NotNull List<VirtualFile> computeReverseClassNavigationFiles(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile,
+			@NotNull String className
+	) {
+		long totalStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
 		if (isAllMethodsMode(project)) {
 			return getAllProjectFiles(project);
 		}
 
+		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
+		P3MethodCallIndex callIndex = P3MethodCallIndex.getInstance(project);
+		LinkedHashSet<VirtualFile> candidateFiles = new LinkedHashSet<>();
+		candidateFiles.add(sourceFile);
+
+		long candidatesStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		for (P3ClassDeclaration declaration : classIndex.findByName(className)) {
+			candidateFiles.add(declaration.getFile());
+		}
+		candidateFiles.addAll(classIndex.findChildClassFiles(className));
+		candidateFiles.addAll(callIndex.findClassUsageFiles(className));
+		long candidatesElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - candidatesStart : 0;
+
+		long classNamesStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		List<String> sourceClassNames = getClassNamesFromFile(project, sourceFile);
+		long classNamesElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - classNamesStart : 0;
+		if (DEBUG_REVERSE_CLASS_SEARCH) {
+			System.out.println("[P3ClassNav.PERF] reverseClassNavigationSearch START"
+					+ " source=" + sourceFile.getPath()
+					+ " class=" + className
+					+ " sourceClasses=" + sourceClassNames
+					+ " candidates=" + candidateFiles.size()
+					+ " candidatesTime=" + candidatesElapsed + "ms"
+					+ " classNamesTime=" + classNamesElapsed + "ms");
+		}
+
 		List<VirtualFile> result = new ArrayList<>();
-		for (VirtualFile candidateFile : getAllProjectFiles(project)) {
+		int slowCandidates = 0;
+		for (VirtualFile candidateFile : candidateFiles) {
+			long candidateStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
 			P3ScopeContext candidateContext = new P3ScopeContext(project, candidateFile, getFileEndOffset(candidateFile));
-			if (candidateContext.canSeeClassSourceFile(sourceFile)) {
+			long contextElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - candidateStart : 0;
+			long visibleStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+			boolean visible = candidateContext.canSeeClassSourceFile(sourceFile, sourceClassNames);
+			long visibleElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - visibleStart : 0;
+			long candidateElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - candidateStart : 0;
+			if (visible) {
 				result.add(candidateFile);
 			}
+			if (DEBUG_REVERSE_CLASS_SEARCH && candidateElapsed >= REVERSE_CLASS_SLOW_MS) {
+				slowCandidates++;
+				System.out.println("[P3ClassNav.PERF] reverseClassNavigationSearch SLOW candidate: "
+						+ candidateElapsed + "ms"
+						+ " context=" + contextElapsed + "ms"
+						+ " canSee=" + visibleElapsed + "ms"
+						+ " visible=" + visible
+						+ " hasAutouse=" + candidateContext.hasAutouse()
+						+ " methodFiles=" + candidateContext.getMethodSearchFiles().size()
+						+ " file=" + candidateFile.getPath());
+			}
+		}
+
+		if (DEBUG_REVERSE_CLASS_SEARCH) {
+			System.out.println("[P3ClassNav.PERF] reverseClassNavigationSearch TOTAL: "
+					+ (System.currentTimeMillis() - totalStart) + "ms"
+					+ " source=" + sourceFile.getPath()
+					+ " class=" + className
+					+ " candidates=" + candidateFiles.size()
+					+ " result=" + result.size()
+					+ " slowCandidates=" + slowCandidates);
 		}
 		return result;
+	}
+
+	private static @NotNull List<VirtualFile> computeReverseClassSearchFiles(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile
+	) {
+		long totalStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		if (isAllMethodsMode(project)) {
+			List<VirtualFile> allFiles = getAllProjectFiles(project);
+			if (DEBUG_REVERSE_CLASS_SEARCH) {
+				System.out.println("[P3ClassNav.PERF] reverseClassSearch allMethodsMode: "
+						+ (System.currentTimeMillis() - totalStart) + "ms"
+						+ " source=" + sourceFile.getPath()
+						+ " result=" + allFiles.size());
+			}
+			return allFiles;
+		}
+
+		List<VirtualFile> result = new ArrayList<>();
+		long classNamesStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		List<String> sourceClassNames = getClassNamesFromFile(project, sourceFile);
+		long classNamesElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - classNamesStart : 0;
+		long allFilesStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+		List<VirtualFile> allFiles = getAllProjectFiles(project);
+		long allFilesElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - allFilesStart : 0;
+		if (DEBUG_REVERSE_CLASS_SEARCH) {
+			System.out.println("[P3ClassNav.PERF] reverseClassSearch START"
+					+ " source=" + sourceFile.getPath()
+					+ " sourceClasses=" + sourceClassNames
+					+ " allFiles=" + allFiles.size()
+					+ " classNamesTime=" + classNamesElapsed + "ms"
+					+ " allFilesTime=" + allFilesElapsed + "ms");
+		}
+
+		int processed = 0;
+		int slowCandidates = 0;
+		for (VirtualFile candidateFile : allFiles) {
+			processed++;
+			long candidateStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+			P3ScopeContext candidateContext = new P3ScopeContext(project, candidateFile, getFileEndOffset(candidateFile));
+			long contextElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - candidateStart : 0;
+			long visibleStart = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() : 0;
+			boolean visible = candidateContext.canSeeClassSourceFile(sourceFile, sourceClassNames);
+			long visibleElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - visibleStart : 0;
+			long candidateElapsed = DEBUG_REVERSE_CLASS_SEARCH ? System.currentTimeMillis() - candidateStart : 0;
+			if (visible) {
+				result.add(candidateFile);
+			}
+			if (DEBUG_REVERSE_CLASS_SEARCH) {
+				if (candidateElapsed >= REVERSE_CLASS_SLOW_MS) {
+					slowCandidates++;
+					System.out.println("[P3ClassNav.PERF] reverseClassSearch SLOW candidate: "
+							+ candidateElapsed + "ms"
+							+ " context=" + contextElapsed + "ms"
+							+ " canSee=" + visibleElapsed + "ms"
+							+ " visible=" + visible
+							+ " hasAutouse=" + candidateContext.hasAutouse()
+							+ " methodFiles=" + candidateContext.getMethodSearchFiles().size()
+							+ " file=" + candidateFile.getPath());
+				} else if (processed % REVERSE_CLASS_PROGRESS_STEP == 0) {
+					System.out.println("[P3ClassNav.PERF] reverseClassSearch progress"
+							+ " processed=" + processed + "/" + allFiles.size()
+							+ " matched=" + result.size()
+							+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+				}
+			}
+		}
+		if (DEBUG_REVERSE_CLASS_SEARCH) {
+			System.out.println("[P3ClassNav.PERF] reverseClassSearch TOTAL: "
+					+ (System.currentTimeMillis() - totalStart) + "ms"
+					+ " source=" + sourceFile.getPath()
+					+ " allFiles=" + allFiles.size()
+					+ " result=" + result.size()
+					+ " slowCandidates=" + slowCandidates);
+		}
+		return result;
+	}
+
+	private static @NotNull ReverseClassSearchCacheKey buildReverseClassSearchCacheKey(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile
+	) {
+		Parser3ProjectSettings settings = Parser3ProjectSettings.getInstance(project);
+		return new ReverseClassSearchCacheKey(
+				project.getLocationHash(),
+				sourceFile.getPath(),
+				PsiModificationTracker.getInstance(project)
+						.forLanguage(Parser3Language.INSTANCE)
+						.getModificationCount(),
+				ProjectRootModificationTracker.getInstance(project).getModificationCount(),
+				settings.getMethodCompletionMode(),
+				settings.getDocumentRootPath(),
+				settings.getMainAutoPath()
+		);
+	}
+
+	private static @NotNull ReverseClassNavigationCacheKey buildReverseClassNavigationCacheKey(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile,
+			@NotNull String className
+	) {
+		Parser3ProjectSettings settings = Parser3ProjectSettings.getInstance(project);
+		return new ReverseClassNavigationCacheKey(
+				project.getLocationHash(),
+				sourceFile.getPath(),
+				className,
+				PsiModificationTracker.getInstance(project)
+						.forLanguage(Parser3Language.INSTANCE)
+						.getModificationCount(),
+				ProjectRootModificationTracker.getInstance(project).getModificationCount(),
+				settings.getMethodCompletionMode(),
+				settings.getDocumentRootPath(),
+				settings.getMainAutoPath()
+		);
+	}
+
+	private static final class ReverseClassSearchCacheKey {
+		private final @NotNull String projectLocationHash;
+		private final @NotNull String sourcePath;
+		private final long parser3ModificationCount;
+		private final long rootModificationCount;
+		private final @NotNull Parser3ProjectSettings.MethodCompletionMode completionMode;
+		private final @NotNull String documentRootPath;
+		private final @NotNull String mainAutoPath;
+
+		private ReverseClassSearchCacheKey(
+				@Nullable String projectLocationHash,
+				@NotNull String sourcePath,
+				long parser3ModificationCount,
+				long rootModificationCount,
+				@NotNull Parser3ProjectSettings.MethodCompletionMode completionMode,
+				@Nullable String documentRootPath,
+				@Nullable String mainAutoPath
+		) {
+			this.projectLocationHash = projectLocationHash != null ? projectLocationHash : "";
+			this.sourcePath = sourcePath;
+			this.parser3ModificationCount = parser3ModificationCount;
+			this.rootModificationCount = rootModificationCount;
+			this.completionMode = completionMode;
+			this.documentRootPath = documentRootPath != null ? documentRootPath : "";
+			this.mainAutoPath = mainAutoPath != null ? mainAutoPath : "";
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) return true;
+			if (!(other instanceof ReverseClassSearchCacheKey)) return false;
+			ReverseClassSearchCacheKey key = (ReverseClassSearchCacheKey) other;
+			return parser3ModificationCount == key.parser3ModificationCount
+					&& rootModificationCount == key.rootModificationCount
+					&& projectLocationHash.equals(key.projectLocationHash)
+					&& sourcePath.equals(key.sourcePath)
+					&& completionMode == key.completionMode
+					&& documentRootPath.equals(key.documentRootPath)
+					&& mainAutoPath.equals(key.mainAutoPath);
+		}
+
+		@Override
+		public int hashCode() {
+			int result = projectLocationHash.hashCode();
+			result = 31 * result + sourcePath.hashCode();
+			result = 31 * result + Long.hashCode(parser3ModificationCount);
+			result = 31 * result + Long.hashCode(rootModificationCount);
+			result = 31 * result + completionMode.hashCode();
+			result = 31 * result + documentRootPath.hashCode();
+			result = 31 * result + mainAutoPath.hashCode();
+			return result;
+		}
+	}
+
+	private static final class ReverseClassNavigationCacheKey {
+		private final @NotNull String projectLocationHash;
+		private final @NotNull String sourcePath;
+		private final @NotNull String className;
+		private final long parser3ModificationCount;
+		private final long rootModificationCount;
+		private final @NotNull Parser3ProjectSettings.MethodCompletionMode completionMode;
+		private final @NotNull String documentRootPath;
+		private final @NotNull String mainAutoPath;
+
+		private ReverseClassNavigationCacheKey(
+				@Nullable String projectLocationHash,
+				@NotNull String sourcePath,
+				@NotNull String className,
+				long parser3ModificationCount,
+				long rootModificationCount,
+				@NotNull Parser3ProjectSettings.MethodCompletionMode completionMode,
+				@Nullable String documentRootPath,
+				@Nullable String mainAutoPath
+		) {
+			this.projectLocationHash = projectLocationHash != null ? projectLocationHash : "";
+			this.sourcePath = sourcePath;
+			this.className = className;
+			this.parser3ModificationCount = parser3ModificationCount;
+			this.rootModificationCount = rootModificationCount;
+			this.completionMode = completionMode;
+			this.documentRootPath = documentRootPath != null ? documentRootPath : "";
+			this.mainAutoPath = mainAutoPath != null ? mainAutoPath : "";
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) return true;
+			if (!(other instanceof ReverseClassNavigationCacheKey)) return false;
+			ReverseClassNavigationCacheKey key = (ReverseClassNavigationCacheKey) other;
+			return parser3ModificationCount == key.parser3ModificationCount
+					&& rootModificationCount == key.rootModificationCount
+					&& projectLocationHash.equals(key.projectLocationHash)
+					&& sourcePath.equals(key.sourcePath)
+					&& className.equals(key.className)
+					&& completionMode == key.completionMode
+					&& documentRootPath.equals(key.documentRootPath)
+					&& mainAutoPath.equals(key.mainAutoPath);
+		}
+
+		@Override
+		public int hashCode() {
+			int result = projectLocationHash.hashCode();
+			result = 31 * result + sourcePath.hashCode();
+			result = 31 * result + className.hashCode();
+			result = 31 * result + Long.hashCode(parser3ModificationCount);
+			result = 31 * result + Long.hashCode(rootModificationCount);
+			result = 31 * result + completionMode.hashCode();
+			result = 31 * result + documentRootPath.hashCode();
+			result = 31 * result + mainAutoPath.hashCode();
+			return result;
+		}
+	}
+
+	private static @NotNull List<String> getClassNamesFromFile(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile
+	) {
+		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
+		LinkedHashSet<String> result = new LinkedHashSet<>();
+		for (P3ClassDeclaration declaration : classIndex.findInFile(sourceFile)) {
+			String name = declaration.getName();
+			if (name != null && !name.isEmpty() && !"MAIN".equals(name)) {
+				result.add(name);
+			}
+		}
+		return new ArrayList<>(result);
 	}
 
 	public static @NotNull List<VirtualFile> filterFilesThatCanSeeMethod(
@@ -363,9 +821,10 @@ public final class P3ScopeContext {
 	}
 
 	private static @NotNull String readFileTextSmart(@NotNull VirtualFile file) {
-		com.intellij.openapi.editor.Document document =
-				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(file);
-		if (document != null) {
+		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
+		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
 			return document.getText();
 		}
 		try {
@@ -376,9 +835,10 @@ public final class P3ScopeContext {
 	}
 
 	private static int getFileEndOffset(@NotNull VirtualFile file) {
-		com.intellij.openapi.editor.Document document =
-				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(file);
-		if (document != null) {
+		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
+		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
 			return document.getTextLength();
 		}
 		try {
@@ -447,11 +907,8 @@ public final class P3ScopeContext {
 	) {
 		Map<VirtualFile, Integer> useOffsetMap = buildUseOffsetMap(project, currentFile);
 		boolean hasAutouse = !isAllMethodsMode(project) && hasAutouseInFiles(project, baseSearchFiles);
-		List<VirtualFile> classSearchFiles = hasAutouse
-				? P3VisibilityService.getInstance(project).getAllProjectFiles()
-				: baseSearchFiles;
 		return buildVariableSearchData(
-				project, currentFile, baseSearchFiles, hasAutouse, classSearchFiles, useOffsetMap);
+				project, currentFile, baseSearchFiles, hasAutouse, List.of(), useOffsetMap);
 	}
 
 	private static @NotNull VariableSearchData buildVariableSearchData(
@@ -463,12 +920,134 @@ public final class P3ScopeContext {
 			@NotNull Map<VirtualFile, Integer> baseUseOffsetMap
 	) {
 		Map<VirtualFile, Integer> variableUseOffsetMap = new HashMap<>(baseUseOffsetMap);
+		Map<VirtualFile, Integer> sourceMaxOffsetMap = new HashMap<>();
 		LinkedHashSet<VirtualFile> files = new LinkedHashSet<>(baseSearchFiles);
 		if (hasAutouse) {
 			addAutouseClassLoadedFiles(project, currentFile, baseSearchFiles, classSearchFiles,
 					variableUseOffsetMap, files);
 		}
-		return new VariableSearchData(new ArrayList<>(files), variableUseOffsetMap);
+		addReverseUseCallerContexts(project, currentFile, variableUseOffsetMap, sourceMaxOffsetMap, files);
+		return new VariableSearchData(new ArrayList<>(files), variableUseOffsetMap, sourceMaxOffsetMap);
+	}
+
+	private static void addReverseUseCallerContexts(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			@NotNull Map<VirtualFile, Integer> variableUseOffsetMap,
+			@NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap,
+			@NotNull LinkedHashSet<VirtualFile> resultFiles
+	) {
+		P3UseResolver useResolver = P3UseResolver.getInstance(project);
+		P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
+		FileBasedIndex index = FileBasedIndex.getInstance();
+		GlobalSearchScope scope = P3IndexMaintenance.getParser3IndexScope(project);
+		Set<String> visitedEdges = new HashSet<>();
+		int[] contextCount = {0};
+		addReverseUseCallerContexts(
+				project,
+				currentFile,
+				useResolver,
+				visibilityService,
+				index,
+				scope,
+				variableUseOffsetMap,
+				sourceMaxOffsetMap,
+				resultFiles,
+				visitedEdges,
+				contextCount,
+				0);
+	}
+
+	private static void addReverseUseCallerContexts(
+			@NotNull Project project,
+			@NotNull VirtualFile targetFile,
+			@NotNull P3UseResolver useResolver,
+			@NotNull P3VisibilityService visibilityService,
+			@NotNull FileBasedIndex index,
+			@NotNull GlobalSearchScope scope,
+			@NotNull Map<VirtualFile, Integer> variableUseOffsetMap,
+			@NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap,
+			@NotNull LinkedHashSet<VirtualFile> resultFiles,
+			@NotNull Set<String> visitedEdges,
+			@NotNull int[] contextCount,
+			int depth
+	) {
+		if (depth >= MAX_REVERSE_USE_CONTEXT_DEPTH || contextCount[0] >= MAX_REVERSE_USE_CONTEXTS) return;
+
+		Collection<VirtualFile> candidateFiles = index.getContainingFiles(
+				P3UseFileIndex.NAME,
+				targetFile.getName(),
+				scope
+		);
+		for (VirtualFile callerFile : candidateFiles) {
+			if (contextCount[0] >= MAX_REVERSE_USE_CONTEXTS) return;
+			if (!callerFile.isValid() || callerFile.equals(targetFile)) continue;
+
+			Map<String, List<P3UseFileIndex.UseInfo>> fileData =
+					index.getFileData(P3UseFileIndex.NAME, callerFile, project);
+			List<P3UseFileIndex.UseInfo> useInfos = fileData.get(targetFile.getName());
+			if (useInfos == null || useInfos.isEmpty()) continue;
+
+			for (P3UseFileIndex.UseInfo useInfo : useInfos) {
+				if (contextCount[0] >= MAX_REVERSE_USE_CONTEXTS) return;
+				if (useInfo.inComment) continue;
+				VirtualFile resolved = useResolver.resolve(useInfo.fullPath, callerFile);
+				if (!targetFile.equals(resolved)) continue;
+
+				String edgeKey = callerFile.getPath() + "\n" + useInfo.offset + "\n" + targetFile.getPath();
+				if (!visitedEdges.add(edgeKey)) continue;
+				contextCount[0]++;
+				addReverseUseCallerPrefix(
+						project,
+						callerFile,
+						useInfo.offset,
+						visibilityService,
+						variableUseOffsetMap,
+						sourceMaxOffsetMap,
+						resultFiles);
+				addReverseUseCallerContexts(
+						project,
+						callerFile,
+						useResolver,
+						visibilityService,
+						index,
+						scope,
+						variableUseOffsetMap,
+						sourceMaxOffsetMap,
+						resultFiles,
+						visitedEdges,
+						contextCount,
+						depth + 1);
+			}
+		}
+	}
+
+	private static void addReverseUseCallerPrefix(
+			@NotNull Project project,
+			@NotNull VirtualFile callerFile,
+			int useOffset,
+			@NotNull P3VisibilityService visibilityService,
+			@NotNull Map<VirtualFile, Integer> variableUseOffsetMap,
+			@NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap,
+			@NotNull LinkedHashSet<VirtualFile> resultFiles
+	) {
+		Map<VirtualFile, Integer> callerUseOffsetMap = buildUseOffsetMap(project, callerFile);
+		List<VirtualFile> callerVisiblePrefix = filterPositionallyVisibleFiles(
+				visibilityService.getVisibleFiles(callerFile),
+				callerFile,
+				callerUseOffsetMap,
+				useOffset
+		);
+		for (VirtualFile visibleFile : callerVisiblePrefix) {
+			resultFiles.add(visibleFile);
+			variableUseOffsetMap.putIfAbsent(visibleFile, -1);
+			if (visibleFile.equals(callerFile)) {
+				Integer existingMaxOffset = sourceMaxOffsetMap.get(visibleFile);
+				if (existingMaxOffset == null || useOffset < existingMaxOffset) {
+					sourceMaxOffsetMap.put(visibleFile, useOffset);
+				}
+			}
+		}
 	}
 
 	private static void addAutouseClassLoadedFiles(
@@ -481,6 +1060,7 @@ public final class P3ScopeContext {
 	) {
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 		Set<VirtualFile> classSearchFileSet = new HashSet<>(classSearchFiles);
+		boolean filterByClassSearchFiles = !classSearchFiles.isEmpty();
 
 		for (VirtualFile sourceFile : sourceFiles) {
 			if (!sourceFile.isValid()) continue;
@@ -498,7 +1078,8 @@ public final class P3ScopeContext {
 						: variableUseOffsetMap.getOrDefault(sourceFile, -1);
 				for (P3ClassDeclaration declaration : classIndex.findByName(className)) {
 					VirtualFile classFile = declaration.getFile();
-					if (!classFile.isValid() || !classSearchFileSet.contains(classFile)) continue;
+					if (!classFile.isValid()) continue;
+					if (filterByClassSearchFiles && !classSearchFileSet.contains(classFile)) continue;
 					resultFiles.add(classFile);
 					Integer existingOffset = variableUseOffsetMap.get(classFile);
 					if (existingOffset == null || loadOffset < existingOffset) {
@@ -509,16 +1090,139 @@ public final class P3ScopeContext {
 		}
 	}
 
+	private static @NotNull LinkedHashSet<VirtualFile> resolveAutouseClassFiles(
+			@NotNull Project project,
+			@NotNull String className,
+			@NotNull List<VirtualFile> sourceFiles
+	) {
+		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
+		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
+		P3UseResolver useResolver = P3UseResolver.getInstance(project);
+		P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
+		LinkedHashSet<VirtualFile> result = new LinkedHashSet<>();
+		boolean hasVisibleAutouse = false;
+
+		for (VirtualFile file : sourceFiles) {
+			if (!file.isValid()) continue;
+			List<P3MethodDeclaration> methods = methodIndex.findInFiles("autouse", java.util.Collections.singletonList(file));
+			for (P3MethodDeclaration method : methods) {
+				P3ClassDeclaration clazz = classIndex.findClassAtOffset(method.getFile(), method.getOffset());
+				if (clazz != null && !clazz.isMainClass() && !"MAIN".equals(clazz.getName())) {
+					continue;
+				}
+				hasVisibleAutouse = true;
+				for (String usePath : extractAutouseUsePaths(method, className)) {
+					VirtualFile resolved = useResolver.resolve(usePath, method.getFile());
+					if (resolved == null || !resolved.isValid()) {
+						continue;
+					}
+					result.add(resolved);
+					result.addAll(visibilityService.getVisibleFiles(resolved));
+				}
+			}
+		}
+
+		if (result.isEmpty() && hasVisibleAutouse) {
+			for (P3ClassDeclaration declaration : classIndex.findByName(className)) {
+				VirtualFile classFile = declaration.getFile();
+				if (classFile == null || !classFile.isValid()) {
+					continue;
+				}
+				result.add(classFile);
+				result.addAll(visibilityService.getVisibleFiles(classFile));
+			}
+		}
+
+		return result;
+	}
+
+	private static @NotNull List<String> extractAutouseUsePaths(
+			@NotNull P3MethodDeclaration method,
+			@NotNull String className
+	) {
+		String text = readFileTextSmart(method.getFile());
+		if (text.isEmpty() || method.getOffset() < 0 || method.getOffset() >= text.length()) {
+			return List.of();
+		}
+		int end = findNextMethodOffset(text, method.getOffset() + 1);
+		String body = text.substring(method.getOffset(), end);
+		List<String> result = new ArrayList<>();
+		int pos = 0;
+		while (pos < body.length()) {
+			int start = body.indexOf("^use[", pos);
+			if (start < 0) {
+				break;
+			}
+			int pathStart = start + "^use[".length();
+			int pathEnd = body.indexOf(']', pathStart);
+			if (pathEnd < 0) {
+				break;
+			}
+			String path = body.substring(pathStart, pathEnd).trim();
+			String resolvedPath = substituteAutouseClassName(path, method.getParameterNames(), className);
+			if (!resolvedPath.isEmpty() && resolvedPath.indexOf('$') < 0) {
+				result.add(resolvedPath);
+			}
+			pos = pathEnd + 1;
+		}
+		return result;
+	}
+
+	private static int findNextMethodOffset(@NotNull String text, int startOffset) {
+		int pos = startOffset;
+		while (pos < text.length()) {
+			int lineStart = text.indexOf('\n', pos);
+			if (lineStart < 0 || lineStart + 1 >= text.length()) {
+				return text.length();
+			}
+			int candidate = lineStart + 1;
+			if (text.charAt(candidate) == '@'
+					&& candidate + 1 < text.length()
+					&& (Character.isLetter(text.charAt(candidate + 1)) || text.charAt(candidate + 1) == '_')) {
+				return candidate;
+			}
+			pos = candidate;
+		}
+		return text.length();
+	}
+
+	private static @NotNull String substituteAutouseClassName(
+			@NotNull String path,
+			@NotNull List<String> parameterNames,
+			@NotNull String className
+	) {
+		String result = stripQuotes(path);
+		for (String parameterName : parameterNames) {
+			result = result.replace("${" + parameterName + "}", className);
+			result = result.replace("$" + parameterName, className);
+		}
+		return result;
+	}
+
+	private static @NotNull String stripQuotes(@NotNull String value) {
+		if (value.length() >= 2) {
+			char first = value.charAt(0);
+			char last = value.charAt(value.length() - 1);
+			if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+				return value.substring(1, value.length() - 1);
+			}
+		}
+		return value;
+	}
+
 	public static final class VariableSearchData {
 		public final @NotNull List<VirtualFile> files;
 		public final @NotNull Map<VirtualFile, Integer> useOffsetMap;
+		public final @NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap;
 
 		private VariableSearchData(
 				@NotNull List<VirtualFile> files,
-				@NotNull Map<VirtualFile, Integer> useOffsetMap
+				@NotNull Map<VirtualFile, Integer> useOffsetMap,
+				@NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap
 		) {
 			this.files = files;
 			this.useOffsetMap = useOffsetMap;
+			this.sourceMaxOffsetMap = sourceMaxOffsetMap;
 		}
 	}
 

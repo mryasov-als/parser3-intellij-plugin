@@ -10,6 +10,7 @@ import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 /**
@@ -281,13 +282,18 @@ public final class P3MethodCallIndex {
 		List<VirtualFile> visibleFiles = new P3ScopeContext(project, callResult.file, call.offset)
 				.getVariableSearchFiles();
 		P3VariableIndex variableIndex = P3VariableIndex.getInstance(project);
-		P3VariableIndex.ChainResolveInfo chainInfo = variableIndex.resolveEffectiveChain(
+		P3ResolveResult resolveResult = variableIndex.resolveChainResult(
 				call.receiverVarKey,
-				visibleFiles,
-				callResult.file,
-				call.offset
+				new P3ResolverContext(
+						project,
+						callResult.file,
+						call.offset,
+						visibleFiles,
+						P3ResolverContext.Mode.NAVIGATION,
+						P3ResolverContext.LookupMode.CALL
+				)
 		);
-		String receiverClassName = chainInfo != null ? chainInfo.className : null;
+		String receiverClassName = resolveResult != null ? resolveResult.currentShape.className : null;
 
 		if (DEBUG) System.out.println("[P3MethodCallIndex] receiverVarKey=" + call.receiverVarKey
 				+ " receiverClassName=" + receiverClassName
@@ -382,6 +388,30 @@ public final class P3MethodCallIndex {
 		}
 
 		return results;
+	}
+
+	/**
+	 * Быстро находит файлы, где класс явно используется в вызовах ^Class:method[] или ^Class::method[].
+	 */
+	public @NotNull List<VirtualFile> findClassUsageFiles(@NotNull String className) {
+		LinkedHashSet<VirtualFile> results = new LinkedHashSet<>();
+		FileBasedIndex index = FileBasedIndex.getInstance();
+
+		for (VirtualFile file : P3ScopeContext.getAllProjectFiles(project)) {
+			java.util.Map<String, List<P3MethodCallFileIndex.MethodCallInfo>> fileData =
+					index.getFileData(P3MethodCallFileIndex.NAME, file, project);
+
+			for (List<P3MethodCallFileIndex.MethodCallInfo> calls : fileData.values()) {
+				for (P3MethodCallFileIndex.MethodCallInfo call : calls) {
+					if (className.equals(call.targetClassName)) {
+						results.add(file);
+						break;
+					}
+				}
+			}
+		}
+
+		return new ArrayList<>(results);
 	}
 
 	/**

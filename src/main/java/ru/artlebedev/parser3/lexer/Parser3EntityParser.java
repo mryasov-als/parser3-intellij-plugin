@@ -108,11 +108,11 @@ public class Parser3EntityParser {
 			}
 
 			// === Проверка на @method (принудительный конец сущности) ===
-			// @method в начале строки ВСЕГДА начинает новую сущность,
+			// @method в колонке 0 ВСЕГДА начинает новую сущность,
 			// независимо от баланса скобок (несбалансированные скобки — ошибка в предыдущем коде)
 			if (c == '@' && !inRemBlock) {
-				// Проверяем что это начало строки (или после пробелов)
-				if (isAtLineStart(text, i)) {
+				// Не отрезаем ведущий отступ: он влияет на состояние single-pass лексера.
+				if (isAtColumnStart(text, i)) {
 					// Заканчиваем текущую сущность перед @method
 					if (i > entityStart && hasNonWhitespace(text, entityStart, i)) {
 						int hash = computeHash(text, entityStart, i);
@@ -279,6 +279,10 @@ public class Parser3EntityParser {
 			}
 		}
 		return true;
+	}
+
+	private static boolean isAtColumnStart(@NotNull CharSequence text, int pos) {
+		return pos == 0 || text.charAt(pos - 1) == '\n';
 	}
 
 	private static boolean isEscaped(@NotNull CharSequence text, int pos) {

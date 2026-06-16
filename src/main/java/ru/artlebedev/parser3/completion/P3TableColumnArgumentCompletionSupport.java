@@ -11,9 +11,13 @@ import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.icons.Parser3Icons;
+import ru.artlebedev.parser3.index.P3ResolveResult;
+import ru.artlebedev.parser3.index.P3ResolverContext;
+import ru.artlebedev.parser3.index.P3ResolvedElement;
 import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -55,7 +59,7 @@ public final class P3TableColumnArgumentCompletionSupport {
 		}
 
 		long resolveStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		List<String> columns = resolveColumns(project, currentFile, cursorOffset, context);
+		List<P3ResolvedElement> columns = resolveColumnElements(project, currentFile, cursorOffset, context);
 		if (DEBUG_PERF) {
 			System.out.println("[P3TableColumnCompletion.PERF] resolveColumns: "
 					+ (System.currentTimeMillis() - resolveStart) + "ms"
@@ -74,16 +78,17 @@ public final class P3TableColumnArgumentCompletionSupport {
 		}
 
 		CompletionResultSet columnResult = result.withPrefixMatcher(context.typedPrefix);
-		for (String column : columns) {
+		for (P3ResolvedElement column : columns) {
 			LookupElementBuilder element = LookupElementBuilder
-					.create(column)
+					.create(column.lookupName)
 					.withIcon(Parser3Icons.FileVariable)
 					.withTypeText("колонка table", true);
 			if (context.pseudoHashKey) {
 				element = element
-						.withPresentableText("$." + column + "[]")
+						.withPresentableText("$." + column.lookupName + "[]")
 						.withInsertHandler(createPseudoHashKeyInsertHandler());
 			}
+			element.putUserData(P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY, column);
 			columnResult.addElement(PrioritizedLookupElement.withPriority(element, COLUMN_ARGUMENT_PRIORITY));
 		}
 		if (DEBUG_PERF) {
@@ -126,7 +131,7 @@ public final class P3TableColumnArgumentCompletionSupport {
 	) {
 		long startTime = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		TableColumnArgumentContext context = findContext(text, cursorOffset);
-		boolean result = context != null && !resolveColumns(project, currentFile, cursorOffset, context).isEmpty();
+		boolean result = context != null && !resolveColumnElements(project, currentFile, cursorOffset, context).isEmpty();
 		if (DEBUG_PERF) {
 			System.out.println("[P3TableColumnCompletion.PERF] isColumnArgumentContext: "
 					+ (System.currentTimeMillis() - startTime) + "ms"
@@ -137,7 +142,7 @@ public final class P3TableColumnArgumentCompletionSupport {
 		return result;
 	}
 
-	private static @NotNull List<String> resolveColumns(
+	private static @NotNull List<P3ResolvedElement> resolveColumnElements(
 			@NotNull Project project,
 			@NotNull VirtualFile currentFile,
 			int cursorOffset,
@@ -155,17 +160,26 @@ public final class P3TableColumnArgumentCompletionSupport {
 					+ " file=" + currentFile.getName());
 		}
 		long chainStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		P3VariableIndex.ChainResolveInfo receiver =
-				variableIndex.resolveEffectiveChain(context.receiverVarKey, visibleFiles, currentFile, cursorOffset);
+		P3ResolveResult receiver = variableIndex.resolveChainResult(
+				context.receiverVarKey,
+				new P3ResolverContext(
+						project,
+						currentFile,
+						cursorOffset,
+						visibleFiles,
+						P3ResolverContext.Mode.COMPLETION,
+						P3ResolverContext.LookupMode.READ
+				)
+		);
 		if (DEBUG_PERF) {
-			System.out.println("[P3TableColumnCompletion.PERF] resolveColumns resolveEffectiveChain: "
+			System.out.println("[P3TableColumnCompletion.PERF] resolveColumns resolveChainResult: "
 					+ (System.currentTimeMillis() - chainStart) + "ms"
 					+ " receiver=" + context.receiverVarKey
 					+ " resolved=" + (receiver != null)
-					+ " columns=" + (receiver != null && receiver.columns != null ? receiver.columns.size() : 0)
+					+ " columns=" + (receiver != null && receiver.currentShape.columns != null ? receiver.currentShape.columns.size() : 0)
 					+ " file=" + currentFile.getName());
 		}
-		if (receiver == null || receiver.columns == null || receiver.columns.isEmpty()) {
+		if (receiver == null || receiver.currentShape.columns == null || receiver.currentShape.columns.isEmpty()) {
 			if (DEBUG_PERF) {
 				System.out.println("[P3TableColumnCompletion.PERF] resolveColumns TOTAL: "
 						+ (System.currentTimeMillis() - startTime) + "ms"
@@ -175,14 +189,20 @@ public final class P3TableColumnArgumentCompletionSupport {
 			}
 			return List.of();
 		}
+		ArrayList<P3ResolvedElement> result = new ArrayList<>();
+		for (P3ResolvedElement element : receiver.completionItems) {
+			if (element.kind == P3ResolvedElement.Kind.TABLE_COLUMN) {
+				result.add(element);
+			}
+		}
 		if (DEBUG_PERF) {
 			System.out.println("[P3TableColumnCompletion.PERF] resolveColumns TOTAL: "
 					+ (System.currentTimeMillis() - startTime) + "ms"
-					+ " result=" + receiver.columns.size()
+					+ " result=" + result.size()
 					+ " receiver=" + context.receiverVarKey
 					+ " file=" + currentFile.getName());
 		}
-		return receiver.columns;
+		return result;
 	}
 
 	private static boolean isAutoPopupChar(char ch) {
@@ -210,6 +230,9 @@ public final class P3TableColumnArgumentCompletionSupport {
 
 		int prefixStart = findTypedPrefixStart(text, openPos + 1, cursorOffset);
 		boolean pseudoHashKey = "rename".equals(callContext.methodName) && isAfterPseudoHashKeyPrefix(text, openPos + 1, prefixStart);
+		if (!pseudoHashKey && isAfterPseudoHashKeyPrefix(text, openPos + 1, prefixStart)) {
+			return null;
+		}
 		String typedPrefix = text.substring(prefixStart, cursorOffset);
 		return new TableColumnArgumentContext(callContext.receiverVarKey, typedPrefix, pseudoHashKey);
 	}

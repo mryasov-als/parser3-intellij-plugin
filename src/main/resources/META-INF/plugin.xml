@@ -185,6 +185,7 @@
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3UseFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3MethodCallFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3VariableFileIndex"/>
+		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3OperationFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3CssClassFileIndex"/>
 
 		<!-- форматирование -->

@@ -14,6 +14,7 @@ import com.intellij.codeInsight.lookup.LookupFocusDegree;
 import com.intellij.codeInsight.lookup.LookupManager;
 import com.intellij.codeInsight.lookup.impl.LookupImpl;
 import com.intellij.injected.editor.DocumentWindow;
+import com.intellij.injected.editor.EditorWindow;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.EditorFactory;
@@ -44,13 +45,14 @@ import com.intellij.util.Alarm;
 public final class P3VariableInsertHandler implements InsertHandler<LookupElement> {
 
 	public static final P3VariableInsertHandler INSTANCE = new P3VariableInsertHandler();
+	private static final boolean DEBUG_POPUP = false;
 	private static final Key<Boolean> SUPPRESS_EXPLICIT_USER_TEMPLATES_ONCE =
 			Key.create("Parser3.variable.dot.auto.popup.suppress.explicit.user.templates.once");
 
 	@Override
 	public void handleInsert(@NotNull InsertionContext context, @NotNull LookupElement item) {
 		suppressDuplicateCompletionDot(context, item);
-		Document doc = resolveHostDocument(context);
+		Document doc = context.getDocument();
 		int tailOffset = context.getTailOffset();
 		CharSequence text = doc.getCharsSequence();
 		int textLength = text.length();
@@ -93,7 +95,7 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 				suppressDuplicateCompletionDot(context, item);
 				INSTANCE.handleInsert(context, item);
 				if (suffix != null && !suffix.isEmpty()) {
-					Document doc = resolveHostDocument(context);
+					Document doc = context.getDocument();
 					int tail = context.getTailOffset();
 					doc.insertString(tail, suffix);
 					context.getEditor().getCaretModel().moveToOffset(tail + suffix.length());
@@ -106,7 +108,8 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 
 		int varEnd = skipIdentifierChars(originalText, safeCaretOffset, originalText.length());
 		final int restoreLineStart = lineStart;
-		String linePrefix = originalText.substring(lineStart, dollarPos + 1);
+		int prefixEnd = computeVariableInsertPrefixEnd(originalText, dollarPos, safeCaretOffset);
+		String linePrefix = originalText.substring(lineStart, prefixEnd);
 		String lineSuffix = originalText.substring(varEnd, lineEnd);
 		String insertSuffix = suffix != null ? suffix : "";
 		final boolean needsDeferredRestore = linePrefix.indexOf('<') != -1 || lineSuffix.indexOf('>') != -1;
@@ -121,7 +124,9 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 			Runnable finishCaretAndPopup = () -> {
 				moveCaretToHostOffset(editor, doc, caretTarget);
 				if (openPopupAfterInsert && !needsDeferredRestore) {
-					showBasicCompletionLater(context.getProject(), editor);
+					Editor popupEditor = resolveHostCompletionEditor(context.getProject(), editor, doc);
+					moveCaretToHostOffset(popupEditor, doc, caretTarget);
+					showBasicCompletionLater(context.getProject(), popupEditor);
 				}
 			};
 			Runnable restoreHostLine = () -> {
@@ -133,18 +138,48 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 				context.getOffsetMap().addOffset(CompletionInitializationContext.IDENTIFIER_END_OFFSET, caretTarget);
 				finishCaretAndPopup.run();
 			};
+			Runnable restoreHostLineWithoutContext = () -> {
+				replaceCurrentLine(doc, restoreLineStart, expectedLine);
+				PsiDocumentManager.getInstance(context.getProject()).commitDocument(doc);
+				finishCaretAndPopup.run();
+			};
 			Runnable restoreHostLineFinally = () -> {
 				replaceCurrentLine(doc, restoreLineStart, expectedLine);
 				moveCaretToHostOffset(editor, doc, caretTarget);
 			};
 
 			if (hasInjectedDocument) {
+				boolean[] restored = {false};
+				Runnable restoreHostLineWithContextOnce = () -> {
+					if (restored[0]) {
+						return;
+					}
+					restored[0] = true;
+					restoreHostLine.run();
+				};
+				Runnable restoreHostLineWithoutContextOnce = () -> {
+					if (restored[0]) {
+						return;
+					}
+					restored[0] = true;
+					restoreHostLineWithoutContext.run();
+				};
 				Runnable previous = context.getLaterRunnable();
 				context.setLaterRunnable(() -> {
 					if (previous != null) {
 						previous.run();
 					}
-					restoreHostLine.run();
+					restoreHostLineWithContextOnce.run();
+				});
+				ApplicationManager.getApplication().invokeLater(() -> {
+					if (context.getProject().isDisposed() || restored[0]) {
+						return;
+					}
+					CommandProcessor.getInstance().executeCommand(context.getProject(), () ->
+									CommandProcessor.getInstance().runUndoTransparentAction(() ->
+											ApplicationManager.getApplication().runWriteAction(restoreHostLineWithoutContextOnce)),
+							"Parser3 Restore Injected Variable Completion",
+							null);
 				});
 			} else {
 				restoreHostLine.run();
@@ -167,13 +202,34 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 							if (context.getProject().isDisposed()) {
 								return;
 							}
-							moveCaretToHostOffset(editor, doc, Math.min(caretTarget, doc.getTextLength()));
-							showBasicCompletion(context.getProject(), editor);
+							Editor popupEditor = resolveHostCompletionEditor(context.getProject(), editor, doc);
+							moveCaretToHostOffset(popupEditor, doc, Math.min(caretTarget, doc.getTextLength()));
+							showBasicCompletion(context.getProject(), popupEditor);
 						});
 					}
 				});
 			}
 		};
+	}
+
+	private static int computeVariableInsertPrefixEnd(
+			@NotNull String originalText,
+			int dollarPos,
+			int safeCaretOffset
+	) {
+		int prefixEnd = dollarPos + 1 < safeCaretOffset && originalText.charAt(dollarPos + 1) == '{'
+				? dollarPos + 2
+				: dollarPos + 1;
+		String[] scopedPrefixes = {"self.", "MAIN:", "BASE:"};
+		for (String scopedPrefix : scopedPrefixes) {
+			int scopedEnd = prefixEnd + scopedPrefix.length();
+			if (scopedEnd <= safeCaretOffset
+					&& scopedEnd <= originalText.length()
+					&& originalText.startsWith(scopedPrefix, prefixEnd)) {
+				return scopedEnd;
+			}
+		}
+		return prefixEnd;
 	}
 
 	static void suppressDuplicateCompletionDot(@NotNull InsertionContext context, @NotNull LookupElement item) {
@@ -187,8 +243,35 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 			if (project.isDisposed() || editor instanceof EditorEx && ((EditorEx) editor).isDisposed()) {
 				return;
 			}
+			if (!isCurrentDollarVariableDot(editor)) {
+				if (DEBUG_POPUP) {
+					System.out.println("[P3VariableInsertHandler] skip dot popup: editor=" + editor
+							+ " offset=" + editor.getCaretModel().getOffset()
+							+ " text=" + debugAroundCaret(editor));
+				}
+				return;
+			}
+			if (DEBUG_POPUP) {
+				System.out.println("[P3VariableInsertHandler] show dot popup: editor=" + editor
+						+ " offset=" + editor.getCaretModel().getOffset()
+						+ " text=" + debugAroundCaret(editor));
+			}
 			showBasicCompletion(project, editor);
 		});
+	}
+
+	private static boolean isCurrentDollarVariableDot(@NotNull Editor editor) {
+		CharSequence text = editor.getDocument().getCharsSequence();
+		int offset = Math.max(0, Math.min(editor.getCaretModel().getOffset(), text.length()));
+		return P3CompletionUtils.isDollarVariableDotCompletionContext(text, offset);
+	}
+
+	private static @NotNull String debugAroundCaret(@NotNull Editor editor) {
+		CharSequence text = editor.getDocument().getCharsSequence();
+		int offset = Math.max(0, Math.min(editor.getCaretModel().getOffset(), text.length()));
+		int from = Math.max(0, offset - 40);
+		int to = Math.min(text.length(), offset + 40);
+		return text.subSequence(from, to).toString().replace("\n", "\\n");
 	}
 
 	private static void replaceCurrentLine(@NotNull Document doc, int lineAnchorOffset, @NotNull String expectedLine) {
@@ -235,6 +318,29 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 		return currentEditor;
 	}
 
+	static @NotNull Editor resolveHostCompletionEditor(
+			@NotNull Project project,
+			@NotNull Editor editor,
+			@NotNull Document hostDocument
+	) {
+		if (editor instanceof EditorWindow) {
+			Editor delegate = ((EditorWindow) editor).getDelegate();
+			if (delegate.getDocument() == hostDocument) {
+				return delegate;
+			}
+		}
+		if (editor.getDocument() == hostDocument) {
+			return editor;
+		}
+
+		Editor[] editors = EditorFactory.getInstance().getEditors(hostDocument, project);
+		if (editors.length > 0) {
+			return editors[0];
+		}
+
+		return editor;
+	}
+
 	static void moveCaretToHostOffset(
 			@NotNull Editor editor,
 			@NotNull Document hostDocument,
@@ -255,6 +361,7 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 
 	static void showBasicCompletion(@NotNull Project project, @NotNull Editor editor) {
 		markVariableDotAutoPopup(editor);
+		PsiDocumentManager.getInstance(project).commitAllDocuments();
 		new CodeCompletionHandlerBase(CompletionType.BASIC, false, true, false)
 				.invokeCompletion(project, editor);
 		selectFirstItemInAsyncLookup(project, editor);
@@ -263,6 +370,19 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 	static void scheduleBasicAutoPopup(@NotNull Project project, @NotNull Editor editor) {
 		markVariableDotAutoPopup(editor);
 		AutoPopupController.getInstance(project).scheduleAutoPopup(editor);
+		showBasicCompletionIfAutoPopupDidNotStart(project, editor);
+	}
+
+	private static void showBasicCompletionIfAutoPopupDidNotStart(@NotNull Project project, @NotNull Editor editor) {
+		ApplicationManager.getApplication().invokeLater(() -> {
+			if (project.isDisposed() || editor instanceof EditorEx && ((EditorEx) editor).isDisposed()) {
+				return;
+			}
+			if (LookupManager.getActiveLookup(editor) != null || !isCurrentDollarVariableDot(editor)) {
+				return;
+			}
+			showBasicCompletion(project, editor);
+		});
 	}
 
 	public static boolean consumeVariableDotAutoPopupUserTemplateSuppression(@NotNull Editor editor) {

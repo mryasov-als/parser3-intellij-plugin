@@ -35,6 +35,8 @@ public final class Parser3BuiltinMethods {
 		public final @Nullable String returnType;
 		/** Суффикс для присваивания (например "[]" или "{}"). null — свойство только для чтения. */
 		public final @Nullable String assignSuffix;
+		/** Вложенные поля значения свойства, если свойство возвращает документированный хеш. */
+		public final @NotNull List<BuiltinField> fields;
 
 		private BuiltinCallable(@NotNull String name, @Nullable String description, @Nullable String url, @NotNull String suffix, @Nullable String template) {
 			this(name, description, url, suffix, template, null, null);
@@ -45,6 +47,19 @@ public final class Parser3BuiltinMethods {
 		}
 
 		private BuiltinCallable(@NotNull String name, @Nullable String description, @Nullable String url, @NotNull String suffix, @Nullable String template, @Nullable String returnType, @Nullable String assignSuffix) {
+			this(name, description, url, suffix, template, returnType, assignSuffix, Collections.emptyList());
+		}
+
+		private BuiltinCallable(
+				@NotNull String name,
+				@Nullable String description,
+				@Nullable String url,
+				@NotNull String suffix,
+				@Nullable String template,
+				@Nullable String returnType,
+				@Nullable String assignSuffix,
+				@NotNull List<BuiltinField> fields
+		) {
 			this.name = name;
 			this.description = description;
 			this.suffix = suffix;
@@ -52,6 +67,26 @@ public final class Parser3BuiltinMethods {
 			this.template = template;
 			this.returnType = returnType;
 			this.assignSuffix = assignSuffix;
+			this.fields = Collections.unmodifiableList(new ArrayList<>(fields));
+		}
+	}
+
+	public static final class BuiltinField {
+		public final @NotNull String name;
+		public final @Nullable String description;
+		public final @Nullable String url;
+		public final @NotNull String returnType;
+
+		private BuiltinField(
+				@NotNull String name,
+				@Nullable String description,
+				@Nullable String url,
+				@NotNull String returnType
+		) {
+			this.name = name;
+			this.description = description;
+			this.url = url;
+			this.returnType = returnType;
 		}
 	}
 
@@ -559,6 +594,18 @@ public final class Parser3BuiltinMethods {
 		registerBuiltinInheritance("file-sql", "file");
 		registerBuiltinInheritance("xdoc", "xnode");
 
+		registerStaticMethods("int",
+				ctor("sql", "Получение числа из базы данных", "https://www.parser.ru/docs/lang/intdoublesql.htm", "{}", "")
+		);
+
+		registerStaticMethods("double",
+				ctor("sql", "Получение числа из базы данных", "https://www.parser.ru/docs/lang/intdoublesql.htm", "{}", "")
+		);
+
+		registerStaticMethods("void",
+				ctor("sql", "Выполнение SQL-запроса без результата", "https://www.parser.ru/docs/lang/voidsql.htm", "{}", "")
+		);
+
 		registerMethods("int",
 				ctor("format", "Вывод числа в заданном формате", "https://www.parser.ru/docs/lang/intdoubleformat.htm", "[]", ""),
 				ctor("inc", "Метод увеличивает значение переменной на 1 или число", "https://www.parser.ru/docs/lang/intdoubleincetc.htm", "()", ""),
@@ -671,6 +718,7 @@ public final class Parser3BuiltinMethods {
 				prop("body-file", "Тело содержимого запроса", "https://www.parser.ru/docs/lang/requestpostbody.htm", "file"),
 				prop("post-body", "Тело содержимого запроса", "https://www.parser.ru/docs/lang/requestpostbody.htm", "file"),
 				prop("charset", "Задание кодировки документов на сервере", "https://www.parser.ru/docs/lang/requestcharset.htm", "string"),
+				prop("document-root", "Корень веб-пространства", "https://www.parser.ru/docs/lang/requestdocroot.htm", "string"),
 				prop("headers", "Получение заголовков HTTP-запроса", "https://www.parser.ru/docs/lang/requestheaders.htm", "hash"),
 				prop("method", "Получение метода HTTP-запроса", "https://www.parser.ru/docs/lang/requestmethod.htm", "string"),
 				prop("path", "Получение пути запроса", "https://www.parser.ru/docs/lang/requestpath.htm", "string"),
@@ -702,11 +750,29 @@ public final class Parser3BuiltinMethods {
 		);
 
 		registerProperties("status",
-				prop("memory", "Информация о памяти под контролем сборщика мусора", "https://www.parser.ru/docs/lang/statusmemory.htm", "hash"),
+				prop("memory", "Информация о памяти под контролем сборщика мусора", "https://www.parser.ru/docs/lang/statusmemory.htm", "hash",
+						field("used", "Объем занятой памяти", null, "int"),
+						field("free", "Объем свободной памяти", null, "int"),
+						field("ever_allocated_since_compact", "Объем выделенной памяти с момента последней сборки мусора", null, "int"),
+						field("ever_allocated_since_start", "Объем выделенной памяти за все время обработки запроса", null, "int")),
 				prop("log-filename", "Путь к журналу ошибок", "https://www.parser.ru/docs/lang/statuslogfilename.htm", "string"),
 				prop("mode", "Режим работы", "https://www.parser.ru/docs/lang/statusmode.htm", "string"),
 				prop("pid", "Идентификатор процесса", "https://www.parser.ru/docs/lang/statuspid.htm", "int"),
-				prop("rusage", "Информация о затраченных ресурсах", "https://www.parser.ru/docs/lang/statusrusage.htm", "hash"),
+				prop("rusage", "Информация о затраченных ресурсах", "https://www.parser.ru/docs/lang/statusrusage.htm", "hash",
+						field("utime", "Чистое время, затраченное текущим процессом", null, "double"),
+						field("stime", "Время считывания системой пользовательских файлов, каталогов и библиотек", null, "double"),
+						field("maxrss", "Память, занимаемая процессом", null, "int"),
+						field("tv_sec", "Целые секунды с Epoch", null, "int"),
+						field("tv_usec", "Микросекунды с Epoch", null, "int"),
+						field("ReadOperationCount", "Количество операций чтения с диска", null, "int"),
+						field("ReadTransferCount", "Количество считанных байтов", null, "int"),
+						field("WriteOperationCount", "Количество операций записи на диск", null, "int"),
+						field("WriteTransferCount", "Количество записанных байтов", null, "int"),
+						field("OtherOperationCount", "Количество других операций с диском", null, "int"),
+						field("OtherTransferCount", "Количество байтов других операций с диском", null, "int"),
+						field("PeakPagefileUsage", "Максимальное количество памяти в файле подкачки", null, "int"),
+						field("QuotaPeakNonPagedPoolUsage", "Максимальное количество памяти в non-paged pool", null, "int"),
+						field("QuotaPeakPagedPoolUsage", "Максимальное количество памяти в paged pool", null, "int")),
 				prop("tid", "Идентификатор потока", "https://www.parser.ru/docs/lang/statustid.htm", "int")
 		);
 
@@ -772,6 +838,18 @@ public final class Parser3BuiltinMethods {
 
 	public static @NotNull List<BuiltinCallable> getStaticPropertiesForClass(@NotNull String className) {
 		return Collections.unmodifiableList(collectBuiltinProperties(className, false));
+	}
+
+	public static @NotNull List<BuiltinField> getStaticPropertyFieldsForClass(
+			@NotNull String className,
+			@NotNull String propertyName
+	) {
+		for (BuiltinCallable property : collectBuiltinProperties(className, false)) {
+			if (property.name.equals(propertyName)) {
+				return property.fields;
+			}
+		}
+		return Collections.emptyList();
 	}
 
 	public static boolean supportsStaticPropertyAccess(@NotNull String className) {
@@ -1014,6 +1092,19 @@ public final class Parser3BuiltinMethods {
 		return new BuiltinCallable(name, description, url, "", null, returnType, null);
 	}
 
+	// Создание записи свойства с типом и вложенными полями документированного хеша
+	private static @NotNull BuiltinCallable prop(
+			@NotNull String name,
+			@NotNull String description,
+			@Nullable String url,
+			@NotNull String returnType,
+			@NotNull BuiltinField... fields
+	) {
+		List<BuiltinField> fieldList = new ArrayList<>();
+		Collections.addAll(fieldList, fields);
+		return new BuiltinCallable(name, description, url, "", null, returnType, null, fieldList);
+	}
+
 	// Создание записи свойства с типом и суффиксом для присваивания (например "[]")
 	private static @NotNull BuiltinCallable prop(
 			@NotNull String name,
@@ -1023,6 +1114,15 @@ public final class Parser3BuiltinMethods {
 			@NotNull String assignSuffix
 	) {
 		return new BuiltinCallable(name, description, url, "", null, returnType, assignSuffix);
+	}
+
+	private static @NotNull BuiltinField field(
+			@NotNull String name,
+			@Nullable String description,
+			@Nullable String url,
+			@NotNull String returnType
+	) {
+		return new BuiltinField(name, description, url, returnType);
 	}
 
 	// добавление одного

@@ -8,6 +8,7 @@ import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.completion.P3PathCompletionSupport;
 import ru.artlebedev.parser3.classpath.P3ClassPathEvaluator;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
+import ru.artlebedev.parser3.utils.P3UsePathUtils;
 
 /**
  * Resolves use paths to VirtualFile.
@@ -44,6 +45,9 @@ public final class P3UseResolver {
 			return null;
 		}
 
+		if (!P3UsePathUtils.isStaticallyResolvablePath(usePath)) {
+			return null;
+		}
 
 		// 1. Absolute path
 		if (usePath.startsWith("/")) {

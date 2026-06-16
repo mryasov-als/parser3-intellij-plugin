@@ -31,6 +31,9 @@ final class P3UseNavigationHandler {
 
 	private P3UseNavigationHandler() {}
 
+	private static final boolean DEBUG_CLASS_NAV = false;
+	private static final int CLASS_USAGE_SLOW_MS = 25;
+
 	// ========== USE-навигация ==========
 
 	/**
@@ -424,9 +427,15 @@ final class P3UseNavigationHandler {
 			@NotNull List<VirtualFile> visibleFiles,
 			@NotNull P3GotoDeclarationHandler handler
 	) {
+		long totalStart = DEBUG_CLASS_NAV ? System.currentTimeMillis() : 0;
 		String className = sourceElement.getText().trim();
 		if (className.isEmpty()) {
 			return null;
+		}
+		if (DEBUG_CLASS_NAV) {
+			System.out.println("[P3ClassNav.PERF] handleClassDeclaration START"
+					+ " class=" + className
+					+ " visibleFiles=" + visibleFiles.size());
 		}
 
 		Project project = sourceElement.getProject();
@@ -438,17 +447,39 @@ final class P3UseNavigationHandler {
 		List<PsiElement> targets = new ArrayList<>();
 
 		// 1. Классы-наследники
+		long childStart = DEBUG_CLASS_NAV ? System.currentTimeMillis() : 0;
 		List<P3ClassDeclaration> childClasses = classIndex.findChildClasses(className, visibleFiles);
+		if (DEBUG_CLASS_NAV) {
+			System.out.println("[P3ClassNav.PERF] handleClassDeclaration childClasses: "
+					+ (System.currentTimeMillis() - childStart) + "ms"
+					+ " class=" + className
+					+ " count=" + childClasses.size());
+		}
 		for (P3ClassDeclaration childClass : childClasses) {
 			targets.add(new P3NavigationTargets.ChildClassTarget(sourceElement, childClass, className));
 		}
 
 		// 2. Вызовы класса
+		long targetClassStart = DEBUG_CLASS_NAV ? System.currentTimeMillis() : 0;
 		P3ClassDeclaration targetClass = classIndex.findLastInFiles(className, visibleFiles);
+		if (DEBUG_CLASS_NAV) {
+			System.out.println("[P3ClassNav.PERF] handleClassDeclaration targetClass: "
+					+ (System.currentTimeMillis() - targetClassStart) + "ms"
+					+ " class=" + className
+					+ " found=" + (targetClass != null));
+		}
+		long classUsageStart = DEBUG_CLASS_NAV ? System.currentTimeMillis() : 0;
 		List<P3MethodCallIndex.ClassUsageResult> usages = new ArrayList<>(callIndex.findClassUsages(className, visibleFiles));
+		if (DEBUG_CLASS_NAV) {
+			System.out.println("[P3ClassNav.PERF] handleClassDeclaration classUsages: "
+					+ (System.currentTimeMillis() - classUsageStart) + "ms"
+					+ " class=" + className
+					+ " usages=" + usages.size());
+		}
 
 		// 3. ^BASE: и ^self. вызовы в наследниках
 		for (P3ClassDeclaration childClass : childClasses) {
+			long childUsageStart = DEBUG_CLASS_NAV ? System.currentTimeMillis() : 0;
 			usages.addAll(callIndex.findBaseCallsInClass(childClass.getName(), visibleFiles));
 
 			List<P3MethodCallIndex.ClassUsageResult> selfCalls =
@@ -459,9 +490,22 @@ final class P3UseNavigationHandler {
 					usages.add(selfCall);
 				}
 			}
+			if (DEBUG_CLASS_NAV) {
+				long childUsageElapsed = System.currentTimeMillis() - childUsageStart;
+				if (childUsageElapsed >= CLASS_USAGE_SLOW_MS) {
+					System.out.println("[P3ClassNav.PERF] handleClassDeclaration SLOW childUsage: "
+							+ childUsageElapsed + "ms"
+							+ " class=" + className
+							+ " child=" + childClass.getName()
+							+ " selfCalls=" + selfCalls.size());
+				}
+			}
 		}
 
 		List<PsiElement> commentTargets = new ArrayList<>();
+		long usageFilterStart = DEBUG_CLASS_NAV ? System.currentTimeMillis() : 0;
+		int skippedWithoutMethod = 0;
+		int psiMisses = 0;
 
 		for (P3MethodCallIndex.ClassUsageResult usage : usages) {
 			if (targetClass != null) {
@@ -474,6 +518,7 @@ final class P3UseNavigationHandler {
 					}
 				}
 				if (!methodExists) {
+					skippedWithoutMethod++;
 					continue;
 				}
 			}
@@ -489,12 +534,33 @@ final class P3UseNavigationHandler {
 						targets.add(navTarget);
 					}
 				}
+			} else {
+				psiMisses++;
 			}
+		}
+		if (DEBUG_CLASS_NAV) {
+			System.out.println("[P3ClassNav.PERF] handleClassDeclaration usageFilter: "
+					+ (System.currentTimeMillis() - usageFilterStart) + "ms"
+					+ " class=" + className
+					+ " usagesBeforeFilter=" + usages.size()
+					+ " skippedWithoutMethod=" + skippedWithoutMethod
+					+ " psiMisses=" + psiMisses
+					+ " activeTargets=" + targets.size()
+					+ " commentTargets=" + commentTargets.size());
 		}
 
 		targets.addAll(commentTargets);
 
-		return targets.isEmpty() ? PsiElement.EMPTY_ARRAY : targets.toArray(new PsiElement[0]);
+		PsiElement[] result = targets.isEmpty() ? PsiElement.EMPTY_ARRAY : targets.toArray(new PsiElement[0]);
+		if (DEBUG_CLASS_NAV) {
+			System.out.println("[P3ClassNav.PERF] handleClassDeclaration TOTAL: "
+					+ (System.currentTimeMillis() - totalStart) + "ms"
+					+ " class=" + className
+					+ " visibleFiles=" + visibleFiles.size()
+					+ " usages=" + usages.size()
+					+ " targets=" + result.length);
+		}
+		return result;
 	}
 
 	// ========== CLASS_PATH навигация ==========

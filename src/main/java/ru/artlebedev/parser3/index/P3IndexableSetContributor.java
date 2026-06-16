@@ -11,23 +11,18 @@ import java.util.Collections;
 import java.util.Set;
 
 /**
- * Добавляет открытую папку проекта в обычную индексацию IntelliJ для Parser3-файлов.
+ * Не добавляет дополнительные корни поверх ProjectFileIndex.
+ * Parser3-файлы должны индексироваться из обычных content roots через InputFilter индексов.
  */
 public final class P3IndexableSetContributor extends IndexableSetContributor {
 	private static final boolean DEBUG = false;
 
 	@Override
 	public @NotNull Set<VirtualFile> getAdditionalProjectRootsToIndex(@NotNull Project project) {
-		VirtualFile baseDir = project.getBaseDir();
-		if (baseDir == null || !baseDir.isValid()) {
-			return Collections.emptySet();
-		}
-
 		if (DEBUG) {
-			System.out.println("[P3IndexableSetContributor] addProjectRoot project=" + project.getName()
-					+ " root=" + baseDir.getPath());
+			System.out.println("[P3IndexableSetContributor] noAdditionalProjectRoots project=" + project.getName());
 		}
-		return Set.of(baseDir);
+		return Collections.emptySet();
 	}
 
 	@Override

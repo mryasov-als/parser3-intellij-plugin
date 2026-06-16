@@ -93,11 +93,30 @@ public abstract class Parser3TestCase extends BasePlatformTestCase {
 		ApplicationManager.getApplication().runWriteAction(() -> {
 			try {
 				VfsUtil.saveText(existing, content);
+				existing.contentsToByteArray();
 			} catch (IOException e) {
 				throw new RuntimeException(e);
 			}
 		});
-		return existing;
+		com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().reloadFiles(existing);
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		ru.artlebedev.parser3.index.P3IndexMaintenance.requestParser3FileReindex(
+				getProject(),
+				java.util.Collections.singleton(existing),
+				"test replaceParser3FileInDir"
+		);
+		com.intellij.testFramework.IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		com.intellij.testFramework.PlatformTestUtil.dispatchAllEventsInIdeEventQueue();
+		VirtualFile updated = myFixture.findFileInTempDir(path);
+		if (updated == null) {
+			return existing;
+		}
+		try {
+			updated.contentsToByteArray();
+		} catch (IOException e) {
+			throw new RuntimeException(e);
+		}
+		return updated;
 	}
 
 	/**

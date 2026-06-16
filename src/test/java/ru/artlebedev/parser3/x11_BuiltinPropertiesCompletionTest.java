@@ -1,12 +1,17 @@
 package ru.artlebedev.parser3;
 
+import com.intellij.codeInsight.AutoPopupController;
 import com.intellij.codeInsight.completion.CompletionType;
+import com.intellij.codeInsight.editorActions.CompletionAutoPopupHandler;
+import com.intellij.codeInsight.lookup.Lookup;
 import com.intellij.codeInsight.lookup.LookupElement;
 import com.intellij.codeInsight.lookup.LookupElementPresentation;
+import com.intellij.testFramework.TestModeFlags;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -207,6 +212,21 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContains(completions, "now", "^date:: должен содержать now");
 		assertContains(completions, "today", "^date:: должен содержать today");
 		assertContains(completions, "unix-timestamp", "^date:: должен содержать unix-timestamp");
+		assertFalse("^date:: не должен показывать обычный метод double: " + completions, completions.contains("double"));
+		assertFalse("^date:: не должен показывать обычный метод int: " + completions, completions.contains("int"));
+		assertFalse("^date:: не должен показывать обычный метод iso-string: " + completions, completions.contains("iso-string"));
+		assertFalse("^date:: не должен показывать статический метод calendar: " + completions, completions.contains("calendar"));
+		assertFalse("^date:: не должен показывать статический метод last-day: " + completions, completions.contains("last-day"));
+	}
+
+	public void testHashConstructorCompletion_showsOnlyConstructors() {
+		List<String> completions = getCompletions("@main[]\n$h[^hash::<caret>]\n");
+		assertContains(completions, "create", "^hash:: должен содержать create");
+		assertContains(completions, "sql", "^hash:: должен содержать sql");
+		assertFalse("^hash:: не должен показывать обычный метод add: " + completions, completions.contains("add"));
+		assertFalse("^hash:: не должен показывать обычный метод foreach: " + completions, completions.contains("foreach"));
+		assertFalse("^hash:: не должен показывать обычный метод contains: " + completions, completions.contains("contains"));
+		assertFalse("^hash:: не должен показывать обычный метод keys: " + completions, completions.contains("keys"));
 	}
 
 	public void testDateStaticMethodCompletion_showsPdfStaticMethods() {
@@ -228,6 +248,90 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContains(completions, "weekyear", "$date. должен содержать weekyear");
 		assertContains(completions, "daylightsaving", "$date. должен содержать daylightsaving");
 		assertContains(completions, "TZ", "$date. должен содержать TZ");
+	}
+
+	public void testDateVariableDollarDotAfterDotExpressionShowsDateFields() {
+		createParser3File("test.p",
+				"@main[]\n" +
+						"$now[^date::now[]]\n" +
+						"${now.day}.$now.<caret>\n"
+		);
+		myFixture.complete(CompletionType.BASIC);
+
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть варианты completion для $now. после точки перед $", elements);
+		List<String> completions = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertContains(completions, "year", "$now. после точки перед $ должен содержать year");
+		assertContains(completions, "day", "$now. после точки перед $ должен содержать day");
+		assertContains(completions, "yearday", "$now. после точки перед $ должен содержать yearday");
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				elements[0].getLookupString(), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testDateVariableDollarDotShowsFieldDescriptionInLookup() {
+		LookupElementPresentation yearday = findLookupElementPresentation(
+				parser274RealDateBase("$now.<caret>"),
+				"yearday"
+		);
+		assertEquals("yearday должен показывать описание поля date прямо в popup",
+				" день года (0 - 1 января, 1 - 2 января, …)", yearday.getTailText());
+	}
+
+	public void testDateVariableDollarDotAfterDotExpressionAutoPopupShowsDateFields() {
+		createParser3File("test.p",
+				"@main[]\n" +
+						"$now[^date::now[]]\n" +
+						"${now.day}.$now<caret>\n"
+		);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type(".");
+			lookupHolder[0] = waitForActiveLookupWithItems();
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("Auto-popup должен открыть completion для $now. после точки перед $", lookup);
+		List<LookupElement> elements = lookup.getItems();
+		List<String> completions = elements.stream()
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertContains(completions, "year", "Auto-popup для $now. после точки перед $ должен содержать year");
+		assertContains(completions, "day", "Auto-popup для $now. после точки перед $ должен содержать day");
+		assertContains(completions, "yearday", "Auto-popup для $now. после точки перед $ должен содержать yearday");
+		assertNotNull("Первый lookup item в auto-popup должен быть выбран", lookup.getCurrentItem());
+		assertEquals("Первый lookup item в auto-popup должен совпадать с первым элементом списка",
+				elements.get(0).getLookupString(), lookup.getCurrentItem().getLookupString());
+	}
+
+	private Lookup waitForActiveLookupWithItems() {
+		for (int i = 0; i < 30; i++) {
+			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+			Lookup lookup = myFixture.getLookup();
+			if (lookup != null && !lookup.getItems().isEmpty()) {
+				return lookup;
+			}
+			try {
+				AutoPopupController.getInstance(getProject()).waitForDelayedActions(1, TimeUnit.SECONDS);
+			} catch (java.util.concurrent.TimeoutException ignored) {
+			}
+			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+			lookup = myFixture.getLookup();
+			if (lookup != null && !lookup.getItems().isEmpty()) {
+				return lookup;
+			}
+			try {
+				Thread.sleep(30);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new AssertionError("Прервали ожидание auto-popup для $now.", e);
+			}
+		}
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+		return myFixture.getLookup();
 	}
 
 	public void testDateVariableDollarDot_deduplicatesBuiltinFieldAndReadChain() {
@@ -321,9 +425,9 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 				completions.contains("date:"));
 	}
 
-	public void testDateAppearsAsBuiltinClassAfterCaret() {
+	public void testDateDoesNotAppearAsBuiltinClassAfterCaret() {
 		List<String> completions = getPresentableTexts(parser274RealDateBase("^date<caret>"));
-		assertTrue("^date должен предлагать builtin-class date: " + completions,
+		assertFalse("^date не должен предлагать отдельный builtin-class receiver date: " + completions,
 				completions.contains("date:"));
 
 		List<String> lookupStrings = getCompletions(parser274RealDateBase("^date<caret>"));
@@ -359,21 +463,15 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContains(completions, "stat", "^file:: должен содержать stat");
 	}
 
-	public void testCaretBuiltinClassReceiverTailShowsMethodsNotFields() {
-		LookupElementPresentation presentation = findLookupElementPresentation(
-				parser152RealFileBase("^file<caret>"),
-				"file:"
-		);
-		String tailText = presentation.getTailText();
-		assertNotNull("^file receiver должен иметь описание", tailText);
-		assertTrue("^file receiver должен описывать методы, а не поля: " + tailText,
-				tailText.contains("методы:"));
-		assertTrue("^file receiver должен перечислять методы класса: " + tailText,
-				tailText.contains("base64") || tailText.contains("load") || tailText.contains("stat"));
-		assertFalse("^file receiver не должен показывать поля name/size: " + tailText,
-				tailText.contains("name, size"));
-		assertFalse("^file receiver не должен показывать поля text/mode: " + tailText,
-				tailText.contains("text, mode"));
+	public void testCaretFileDoesNotShowBuiltinClassReceiver() {
+		List<String> completions = getCompletions(parser152RealFileBase("^file<caret>"));
+		assertFalse("^file не должен содержать отдельный file: receiver: " + completions,
+				completions.contains("file:"));
+
+		List<String> colonCompletions = getCompletions(parser152RealFileBase("^file:<caret>"));
+		assertContains(colonCompletions, "find", "^file: должен продолжать показывать методы класса");
+		assertFalse("^file: не должен показывать instance fields: " + colonCompletions,
+				colonCompletions.contains("name"));
 	}
 
 	public void testFileVariableDot_showsDocumentedFields() {
@@ -647,6 +745,21 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContains(completions, "query", "$request: должен содержать query");
 		assertContains(completions, "body", "$request: должен содержать body");
 		assertContains(completions, "charset", "$request: должен содержать charset");
+		assertContains(completions, "document-root", "$request: должен содержать document-root");
+	}
+
+	public void testDollarRequestDocumentRootCompletionSelectsFirstItem() {
+		createParser3File("test.p", parser097RealHttpGlobalsBase("$request:doc<caret>"));
+		myFixture.complete(CompletionType.BASIC);
+
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть варианты completion для $request:doc", elements);
+		assertTrue("$request:doc должен предлагать document-root: " +
+						Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList()),
+				Arrays.stream(elements).anyMatch(e -> "document-root".equals(e.getLookupString())));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				elements[0].getLookupString(), myFixture.getLookup().getCurrentItem().getLookupString());
 	}
 
 	/**
@@ -660,15 +773,124 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContainsAny(completions, "status", "$response: должен содержать status");
 	}
 
+	public void testDollarRootCompletion_hidesBuiltinStaticPropertiesUnderReceiver() {
+		List<String> completions = getPresentableTexts(parser075RealResponseBase("$respon<caret>"));
+
+		assertTrue("$respon должен предлагать сам receiver response, а не его поля: " + completions,
+				completions.stream().anyMatch(s -> s.equals("response") || s.equals("response:") || s.equals("response.")));
+		assertFalse("$respon не должен показывать response:charset на root-уровне: " + completions,
+				completions.contains("response:charset"));
+		assertFalse("$respon не должен показывать response:content-type на root-уровне: " + completions,
+				completions.contains("response:content-type"));
+		assertFalse("$respon не должен показывать response:status на root-уровне: " + completions,
+				completions.contains("response:status"));
+
+		List<String> nestedCompletions = getCompletions(parser075RealResponseBase("$response:<caret>"));
+		assertContains(nestedCompletions, "charset", "$response: должен продолжать показывать charset");
+		assertContains(nestedCompletions, "content-type", "$response: должен продолжать показывать content-type");
+		assertContains(nestedCompletions, "status", "$response: должен продолжать показывать status");
+	}
+
 	/**
 	 * $status:<caret> — показывает свойства status
 	 */
 	public void testDollarStatusColon_showsProperties() {
 		List<String> completions = getCompletions(parser208RealStatusBase("$status:<caret>"));
-		assertContains(completions, "pid", "$status: должен содержать pid");
-		assertContains(completions, "tid", "$status: должен содержать tid");
 		assertContains(completions, "memory", "$status: должен содержать memory");
+		assertContains(completions, "log-filename", "$status: должен содержать log-filename");
+		assertContains(completions, "mode", "$status: должен содержать mode");
+		assertContains(completions, "pid", "$status: должен содержать pid");
 		assertContains(completions, "rusage", "$status: должен содержать rusage");
+		assertContains(completions, "tid", "$status: должен содержать tid");
+	}
+
+	public void testCaretStatusColon_showsProperties() {
+		List<String> completions = getCompletions(parser208RealStatusBase("^status:<caret>"));
+		assertContains(completions, "memory", "^status: должен содержать memory");
+		assertContains(completions, "log-filename", "^status: должен содержать log-filename");
+		assertContains(completions, "mode", "^status: должен содержать mode");
+		assertContains(completions, "pid", "^status: должен содержать pid");
+		assertContains(completions, "rusage", "^status: должен содержать rusage");
+		assertContains(completions, "tid", "^status: должен содержать tid");
+	}
+
+	public void testStatusPropertyTypesDriveDotCompletion() {
+		List<String> memoryCompletions = getCompletions(parser208RealStatusBase("^status:memory.<caret>"));
+		assertContainsAny(memoryCompletions, "contains", "^status:memory. должен видеть hash-методы");
+		assertNotContainsAny(memoryCompletions, "trim", "^status:memory. не должен видеть string-методы");
+
+		List<String> modeCompletions = getCompletions(parser208RealStatusBase("^status:mode.<caret>"));
+		assertContainsAny(modeCompletions, "trim", "^status:mode. должен видеть string-методы");
+		assertNotContainsAny(modeCompletions, "contains", "^status:mode. не должен видеть hash-методы");
+	}
+
+	public void testStatusMemoryDotShowsDocumentedFields() {
+		List<String> completions = getCompletions(parser208RealStatusBase("^status:memory.<caret>"));
+		assertContains(completions, "used.", "^status:memory. должен содержать used");
+		assertContains(completions, "free.", "^status:memory. должен содержать free");
+		assertContains(completions, "ever_allocated_since_compact.", "^status:memory. должен содержать ever_allocated_since_compact");
+		assertContains(completions, "ever_allocated_since_start.", "^status:memory. должен содержать ever_allocated_since_start");
+	}
+
+	public void testStatusRusageDotShowsDocumentedFields() {
+		List<String> completions = getCompletions(parser208RealStatusBase("^status:rusage.<caret>"));
+		assertContains(completions, "utime.", "^status:rusage. должен содержать utime");
+		assertContains(completions, "stime.", "^status:rusage. должен содержать stime");
+		assertContains(completions, "maxrss.", "^status:rusage. должен содержать maxrss");
+		assertContains(completions, "tv_sec.", "^status:rusage. должен содержать tv_sec");
+		assertContains(completions, "tv_usec.", "^status:rusage. должен содержать tv_usec");
+		assertContains(completions, "ReadOperationCount.", "^status:rusage. должен содержать ReadOperationCount");
+		assertContains(completions, "ReadTransferCount.", "^status:rusage. должен содержать ReadTransferCount");
+		assertContains(completions, "WriteOperationCount.", "^status:rusage. должен содержать WriteOperationCount");
+		assertContains(completions, "WriteTransferCount.", "^status:rusage. должен содержать WriteTransferCount");
+		assertContains(completions, "OtherOperationCount.", "^status:rusage. должен содержать OtherOperationCount");
+		assertContains(completions, "OtherTransferCount.", "^status:rusage. должен содержать OtherTransferCount");
+		assertContains(completions, "PeakPagefileUsage.", "^status:rusage. должен содержать PeakPagefileUsage");
+		assertContains(completions, "QuotaPeakNonPagedPoolUsage.", "^status:rusage. должен содержать QuotaPeakNonPagedPoolUsage");
+		assertContains(completions, "QuotaPeakPagedPoolUsage.", "^status:rusage. должен содержать QuotaPeakPagedPoolUsage");
+	}
+
+	public void testDollarStatusHashFieldsMatchCaretStatusHashFields() {
+		List<String> memoryCompletions = getCompletions(parser208RealStatusBase("$status:memory.<caret>"));
+		assertContains(memoryCompletions, "used", "$status:memory. должен содержать used");
+		assertContains(memoryCompletions, "free", "$status:memory. должен содержать free");
+
+		List<String> rusageCompletions = getCompletions(parser208RealStatusBase("$status:rusage.<caret>"));
+		assertContains(rusageCompletions, "utime", "$status:rusage. должен содержать utime");
+		assertContains(rusageCompletions, "tv_usec", "$status:rusage. должен содержать tv_usec");
+		assertContains(rusageCompletions, "ReadOperationCount", "$status:rusage. должен содержать ReadOperationCount");
+	}
+
+	public void testStatusHashFieldsShowDocumentedDescriptions() {
+		LookupElementPresentation maxrss = findLookupElementPresentation(
+				parser208RealStatusBase("$status:rusage.<caret>"),
+				"maxrss"
+		);
+		assertEquals("maxrss должен показывать описание из документации",
+				" Память, занимаемая процессом", maxrss.getTailText());
+
+		LookupElementPresentation used = findLookupElementPresentation(
+				parser208RealStatusBase("$status:memory.<caret>"),
+				"used"
+		);
+		assertEquals("used должен показывать описание из документации",
+				" Объем занятой памяти", used.getTailText());
+	}
+
+	public void testStatusHashFieldAliasKeepsNestedShape() {
+		List<String> rusageCompletions = getCompletions(parser208RealStatusBase(
+				"$stat[$status:rusage]\n" +
+				"$stat.<caret>"
+		));
+		assertContains(rusageCompletions, "maxrss", "$stat[$status:rusage] должен сохранить поля rusage");
+		assertContains(rusageCompletions, "ReadOperationCount", "$stat[$status:rusage] должен сохранить поля rusage");
+
+		List<String> memoryCompletions = getCompletions(parser208RealStatusBase(
+				"$mem[$status:memory]\n" +
+				"$mem.<caret>"
+		));
+		assertContains(memoryCompletions, "used", "$mem[$status:memory] должен сохранить поля memory");
+		assertContains(memoryCompletions, "ever_allocated_since_start", "$mem[$status:memory] должен сохранить поля memory");
 	}
 
 	/**
@@ -754,11 +976,12 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 	}
 
 	/**
-	 * ^fo<caret> — предлагает form: среди методов
+	 * ^fo<caret> — не предлагает отдельный form:, свойства остаются доступны через ^form:
 	 */
-	public void testCaretFo_showsFormClass() {
+	public void testCaretFo_hidesFormClassReceiver() {
 		List<String> completions = getCompletions(parser102RealFormBase("^fo<caret>"));
-		assertContainsAny(completions, "form:", "^fo должен содержать form:");
+		assertFalse("^fo не должен содержать отдельный form: receiver: " + completions,
+				completions.contains("form:"));
 	}
 
 	// =============================================================================

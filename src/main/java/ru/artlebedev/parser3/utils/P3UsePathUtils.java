@@ -231,6 +231,42 @@ public final class P3UsePathUtils {
 	}
 
 	/**
+	 * Проверяет, можно ли безопасно отдавать путь в VFS как статический путь к файлу.
+	 * Parser3-выражения вида ${MAIN:URI}_mod не являются файловыми путями на этапе анализа.
+	 */
+	public static boolean isStaticallyResolvablePath(@NotNull String path) {
+		String trimmed = path.trim();
+		if (trimmed.isEmpty()) {
+			return false;
+		}
+		for (int i = 0; i < trimmed.length(); i++) {
+			char ch = trimmed.charAt(i);
+			if (ch == '$' || ch == '^' || ch == '{' || ch == '}') {
+				return false;
+			}
+			if (ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*') {
+				return false;
+			}
+			if (ch == ':') {
+				if (!isWindowsDriveColon(trimmed, i)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static boolean isWindowsDriveColon(@NotNull String path, int colonIndex) {
+		if (colonIndex != 1 || path.length() < 3) {
+			return false;
+		}
+		char driveLetter = path.charAt(0);
+		char next = path.charAt(2);
+		return ((driveLetter >= 'A' && driveLetter <= 'Z') || (driveLetter >= 'a' && driveLetter <= 'z'))
+				&& (next == '/' || next == '\\');
+	}
+
+	/**
 	 * Вычисляет новый путь для use-директивы после перемещения файла.
 	 *
 	 * ЕДИНАЯ ФУНКЦИЯ для вычисления нового пути — используется во всех местах:

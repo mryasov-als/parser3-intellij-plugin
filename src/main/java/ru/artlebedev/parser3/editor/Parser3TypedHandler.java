@@ -5,12 +5,14 @@ import com.intellij.codeInsight.completion.CompletionType;
 import com.intellij.codeInsight.editorActions.TypedHandlerDelegate;
 import com.intellij.codeInsight.lookup.LookupManager;
 import com.intellij.injected.editor.DocumentWindow;
+import com.intellij.injected.editor.EditorWindow;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.command.CommandProcessor;
 import com.intellij.openapi.fileTypes.FileType;
 import com.intellij.openapi.util.Key;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.Editor;
+import com.intellij.openapi.editor.ex.EditorEx;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.psi.PsiElement;
@@ -143,9 +145,8 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		}
 		if (shouldScheduleSqlInjectedAutoPopup(c, editor, file)) {
 			ApplicationManager.getApplication().invokeLater(() -> {
-				if (!project.isDisposed() && LookupManager.getActiveLookup(editor) == null) {
-					new CodeCompletionHandlerBase(CompletionType.BASIC, false, false, true)
-							.invokeCompletion(project, editor);
+				if (canInvokeSqlInjectedCompletion(project, editor)) {
+					invokeSqlInjectedCompletion(project, editor);
 				}
 			});
 			return Result.CONTINUE;
@@ -279,7 +280,12 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		}
 		Document document = editor.getDocument();
 		if (!(document instanceof DocumentWindow)) {
-			return false;
+			if (!Parser3PsiUtils.isParser3File(file)) {
+				return false;
+			}
+			CharSequence hostText = document.getCharsSequence();
+			int hostOffset = clampOffset(hostText, editor.getCaretModel().getOffset());
+			return P3CompletionUtils.isSqlKeywordAutoPopupContext(hostText, hostOffset);
 		}
 		PsiFile injectedFile = PsiDocumentManager.getInstance(file.getProject()).getPsiFile(document);
 		if (injectedFile == null) {
@@ -301,6 +307,56 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		boolean parser3Call = P3CompletionUtils.isEmbeddedParser3CallInsideSql(hostText, hostOffset);
 		boolean insideParser3 = P3CompletionUtils.isInsideParser3PrefixInSql(hostText, hostOffset);
 		return !parser3Prefix && !parser3Call && !insideParser3;
+	}
+
+	private static boolean canInvokeSqlInjectedCompletion(@NotNull Project project, @NotNull Editor editor) {
+		if (project.isDisposed()) {
+			return false;
+		}
+		if (editor instanceof EditorEx && ((EditorEx) editor).isDisposed()) {
+			return false;
+		}
+		if (editor instanceof EditorWindow && !((EditorWindow) editor).isValid()) {
+			return false;
+		}
+		if (editor.isViewer()) {
+			return false;
+		}
+		return LookupManager.getActiveLookup(editor) == null;
+	}
+
+	private static void invokeSqlInjectedCompletion(@NotNull Project project, @NotNull Editor editor) {
+		try {
+			PsiDocumentManager.getInstance(project).commitDocument(editor.getDocument());
+			new CodeCompletionHandlerBase(CompletionType.BASIC, false, false, true)
+					.invokeCompletion(project, editor);
+		} catch (AssertionError e) {
+			// Отложенный auto-popup мог пережить injected editor из старой сессии или уже закрытой вкладки.
+			if (isStaleInjectedEditorCompletionAssertion(editor, e)) {
+				return;
+			}
+			throw e;
+		}
+	}
+
+	private static boolean isStaleInjectedEditorCompletionAssertion(@NotNull Editor editor, @NotNull AssertionError error) {
+		if (!(editor instanceof EditorWindow)) {
+			return false;
+		}
+		if (((EditorWindow) editor).isValid()) {
+			return false;
+		}
+		return isCompletionEditorValidityAssertion(error);
+	}
+
+	private static boolean isCompletionEditorValidityAssertion(@NotNull AssertionError error) {
+		for (StackTraceElement element : error.getStackTrace()) {
+			if ("com.intellij.codeInsight.completion.CompletionAssertions".equals(element.getClassName())
+					&& "checkEditorValid".equals(element.getMethodName())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static int clampOffset(@NotNull CharSequence text, int offset) {

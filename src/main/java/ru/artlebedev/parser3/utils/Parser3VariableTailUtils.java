@@ -37,7 +37,15 @@ public final class Parser3VariableTailUtils {
 			int dotChainSize
 	) {
 		int pos = from;
+		boolean hasHorizontalWhitespaceTerminator = false;
+		boolean hasLineBreak = false;
 		while (pos < limit && Character.isWhitespace(text.charAt(pos))) {
+			char whitespace = text.charAt(pos);
+			if (isLineBreak(whitespace)) {
+				hasLineBreak = true;
+			} else if (isHorizontalWhitespace(whitespace)) {
+				hasHorizontalWhitespaceTerminator = true;
+			}
 			pos++;
 		}
 
@@ -47,6 +55,35 @@ public final class Parser3VariableTailUtils {
 			return false;
 		}
 
-		return isTailStopChar(text.charAt(pos));
+		char ch = text.charAt(pos);
+		if (hasHorizontalWhitespaceTerminator && !hasLineBreak) return true;
+		if (isTailStopChar(ch)) return true;
+		if (!Parser3IdentifierUtils.isIdentifierStart(ch)) return false;
+
+		int wordEnd = pos + 1;
+		while (wordEnd < limit && isVariableIdentifierChar(text.charAt(wordEnd))) {
+			wordEnd++;
+		}
+		return isParser3WordOperator(text.subSequence(pos, wordEnd).toString());
+	}
+
+	private static boolean isParser3WordOperator(@NotNull String word) {
+		return "def".equals(word)
+				|| "is".equals(word)
+				|| "eq".equals(word)
+				|| "ne".equals(word)
+				|| "lt".equals(word)
+				|| "gt".equals(word)
+				|| "le".equals(word)
+				|| "ge".equals(word)
+				|| "in".equals(word);
+	}
+
+	private static boolean isHorizontalWhitespace(char ch) {
+		return ch == ' ' || ch == '\t' || ch == '\f';
+	}
+
+	private static boolean isLineBreak(char ch) {
+		return ch == '\n' || ch == '\r';
 	}
 }

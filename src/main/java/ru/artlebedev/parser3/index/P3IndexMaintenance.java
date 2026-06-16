@@ -24,7 +24,7 @@ import java.util.Set;
  * Обслуживание Parser3-индексов после установки и обновления плагина.
  */
 public final class P3IndexMaintenance {
-	public static final String BOOTSTRAP_VERSION = "parser3-index-bootstrap-2026-05-08-5";
+	public static final String BOOTSTRAP_VERSION = "parser3-index-bootstrap-2026-05-30-operations-2";
 	private static final boolean DEBUG = false;
 
 	private static final List<ID<?, ?>> PARSER3_INDEXES = List.of(
@@ -33,6 +33,7 @@ public final class P3IndexMaintenance {
 			P3UseFileIndex.NAME,
 			P3MethodCallFileIndex.NAME,
 			P3VariableFileIndex.NAME,
+			P3OperationFileIndex.NAME,
 			P3CssClassFileIndex.NAME
 	);
 
@@ -54,9 +55,11 @@ public final class P3IndexMaintenance {
 					+ " oldVersion=" + settings.getIndexBootstrapVersion()
 					+ " newVersion=" + BOOTSTRAP_VERSION);
 		}
-		requestParser3IndexRebuild(project, "startup bootstrap");
-		requestParser3FileReindexAsync(project, "startup bootstrap", () ->
-				settings.setIndexBootstrapVersion(BOOTSTRAP_VERSION));
+		// На старте не запрашиваем rebuild/reindex вручную: IntelliJ сама
+		// пересобирает индексы при смене getVersion(), а ручной rebuild доступен
+		// из настроек. Иначе большой проект получает повторную тяжёлую индексацию
+		// и шумные FileBasedIndex health-check warnings.
+		settings.setIndexBootstrapVersion(BOOTSTRAP_VERSION);
 	}
 
 	public static void requestParser3IndexRebuild(@NotNull Project project, @NotNull String reason) {

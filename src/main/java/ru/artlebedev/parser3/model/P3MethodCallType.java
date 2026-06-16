@@ -6,7 +6,8 @@ package ru.artlebedev.parser3.model;
 public enum P3MethodCallType {
 	ANY,
 	STATIC,
-	DYNAMIC;
+	DYNAMIC,
+	CONSTRUCTOR;
 
 	public boolean allowsStaticCall() {
 		return this == ANY || this == STATIC;

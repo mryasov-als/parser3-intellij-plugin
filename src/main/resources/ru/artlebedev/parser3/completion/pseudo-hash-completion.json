@@ -2254,8 +2254,8 @@
 				"type": "colon"
 			},
 			{
-				"class": "hash",
-				"staticMethod": "sql",
+				"class": "array",
+				"constructor": "sql",
 				"type": "colon"
 			}
 		],
@@ -2303,6 +2303,61 @@
 				"name": "sparse",
 				"brackets": "()",
 				"comment": "Создать разрежённый массив по первому столбцу."
+			}
+		]
+	},
+	{
+		"targets": [
+			{
+				"class": "hash",
+				"staticMethod": "sql",
+				"type": "colon"
+			},
+			{
+				"class": "hash",
+				"constructor": "sql",
+				"type": "colon"
+			}
+		],
+		"params": [
+			{
+				"name": "limit",
+				"brackets": "()",
+				"comment": "Ограничить число строк выборки."
+			},
+			{
+				"name": "offset",
+				"brackets": "()",
+				"comment": "Отбросить первые строки выборки."
+			},
+			{
+				"name": "bind",
+				"brackets": "[]",
+				"comment": "Хеш связанных переменных."
+			},
+			{
+				"name": "distinct",
+				"brackets": "()",
+				"comment": "Разрешить дубликаты ключей."
+			},
+			{
+				"name": "type",
+				"brackets": "[]",
+				"paramText": [
+					{
+						"text": "hash",
+						"comment": "Значение как hash."
+					},
+					{
+						"text": "string",
+						"comment": "Значение как string."
+					},
+					{
+						"text": "table",
+						"comment": "Значение как table."
+					}
+				],
+				"comment": "Тип значения: hash, string или table."
 			}
 		]
 	},

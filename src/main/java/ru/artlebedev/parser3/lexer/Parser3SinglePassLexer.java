@@ -106,16 +106,7 @@ final class Parser3SinglePassLexer {
 				return false;
 			}
 			int start = pos;
-			while (pos < length) {
-				char c = text.charAt(pos);
-				if (c == '\n' || c == '\r') {
-					break;
-				}
-				if (c == ')' && !Parser3LexerUtils.isEscapedByCaret(text, pos)) {
-					break;
-				}
-				pos++;
-			}
+			pos = Parser3LexerUtils.findExpressionCommentEnd(text, pos);
 			add(start, pos, "LINE_COMMENT");
 			lineStart = false;
 			return true;
@@ -765,7 +756,7 @@ final class Parser3SinglePassLexer {
 			pos++;
 			String previousSignificantType = null;
 			while (pos < limit) {
-				if (pos < length && text.charAt(pos) == ']' && !Parser3LexerUtils.isEscapedByCaret(text, pos)) {
+				if (pos == closePos && pos < length && text.charAt(pos) == ']' && !Parser3LexerUtils.isEscapedByCaret(text, pos)) {
 					break;
 				}
 				if (!inSql && matchRemComment()) {
@@ -804,7 +795,8 @@ final class Parser3SinglePassLexer {
 			add(pos, pos + 1, "LPAREN");
 			pos++;
 			while (pos < limit) {
-				if (pos < length && text.charAt(pos) == ')' && !Parser3LexerUtils.isEscapedByCaret(text, pos)) {
+				if (pos < length && text.charAt(pos) == ')'
+						&& (pos == closePos || !Parser3LexerUtils.isEscapedByCaret(text, pos))) {
 					break;
 				}
 				if (!inSql && matchRemComment()) {

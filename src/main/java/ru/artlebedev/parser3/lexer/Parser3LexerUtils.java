@@ -102,6 +102,20 @@ public final class Parser3LexerUtils {
 				continue;
 			}
 
+			if (openCh == '(' && closeCh == ')' && c == '#' && depth > 0) {
+				int commentEnd = findExpressionCommentEnd(text, i);
+				if (commentEnd < length && commentEnd < limit && text.charAt(commentEnd) == ')') {
+					depth--;
+					if (depth == 0) {
+						return commentEnd;
+					}
+					i = commentEnd;
+				} else {
+					i = commentEnd - 1;
+				}
+				continue;
+			}
+
 			if (c == openCh) {
 				depth++;
 			} else if (c == closeCh) {
@@ -300,7 +314,7 @@ public final class Parser3LexerUtils {
 	 * - Экранирования ^( ^) ^{ ^} и т.д.
 	 * - Строковых литералов '...' и "..."
 	 * - SQL-блоков (после :sql{ или ::sql{ скобки внутри {...} не считаются)
-	 * - Комментариев # внутри выражений (после # до конца строки игнорируется)
+	 * - Комментариев # внутри выражений (после # до конца строки или закрывающей выражение ')' игнорируется)
 	 *
 	 * @param text анализируемый текст (обычно одна строка)
 	 * @return баланс скобок
@@ -314,7 +328,7 @@ public final class Parser3LexerUtils {
 	 * - Экранирования ^( ^) ^{ ^} и т.д.
 	 * - Строковых литералов '...' и "..."
 	 * - SQL-блоков (после :sql{ или ::sql{ скобки внутри {...} не считаются)
-	 * - Комментариев # внутри выражений (после # до конца строки игнорируется)
+	 * - Комментариев # внутри выражений (после # до конца строки или закрывающей выражение ')' игнорируется)
 	 *
 	 * @param text анализируемый текст (обычно одна строка)
 	 * @param initialParenDepth начальная глубина вложенности () (для многострочных выражений)
@@ -352,12 +366,15 @@ public final class Parser3LexerUtils {
 				continue;
 			}
 
-			// Комментарий # внутри выражения () — игнорируем до конца строки
+			// Комментарий # внутри выражения () — игнорируем по правилам Parser3 LS_EXPRESSION_COMMENT.
 			// Согласно документации: "Внутри круглых скобок (в выражениях) можно использовать # для комментариев"
 			if (c == '#' && parenDepth > 0 && !inSingleQuote && !inDoubleQuote && sqlBraceDepth == 0) {
-				// Ищем конец строки
-				while (i < length && text.charAt(i) != '\n' && text.charAt(i) != '\r') {
-					i++;
+				int commentEnd = findExpressionCommentEnd(text, i);
+				if (commentEnd < length && text.charAt(commentEnd) == ')') {
+					parenDepth--;
+					i = commentEnd;
+				} else {
+					i = commentEnd - 1;
 				}
 				continue;
 			}
@@ -452,5 +469,36 @@ public final class Parser3LexerUtils {
 		System.out.println("[BracketBalance] RESULT: parenDelta=" + parenDelta + ", bracketDelta=" + bracketDelta +
 				", braceDelta=" + braceDelta + ", leadingCloses=" + leadingCloses);
 		return new BracketBalance(parenDelta, bracketDelta, braceDelta, leadingCloses);
+	}
+
+	/**
+	 * Ищет конец комментария # внутри круглого выражения по семантике Parser3.
+	 * В parser3/src/main/compile.y состояние LS_EXPRESSION_COMMENT считает вложенные '(' внутри комментария:
+	 * закрывающая ')' завершает комментарий только когда возвращает глубину выражения к нулю.
+	 *
+	 * @param text текст Parser3
+	 * @param hashOffset позиция '#', который уже признан началом комментария внутри выражения
+	 * @return offset первого символа после комментария: перевод строки, закрывающая выражение ')' или конец текста
+	 */
+	public static int findExpressionCommentEnd(@NotNull CharSequence text, int hashOffset) {
+		int length = text.length();
+		int parenDepth = 1;
+		int pos = hashOffset + 1;
+		while (pos < length) {
+			char c = text.charAt(pos);
+			if (c == '\n' || c == '\r') {
+				break;
+			}
+			if (c == '(') {
+				parenDepth++;
+			} else if (c == ')') {
+				parenDepth--;
+				if (parenDepth == 0) {
+					break;
+				}
+			}
+			pos++;
+		}
+		return pos;
 	}
 }

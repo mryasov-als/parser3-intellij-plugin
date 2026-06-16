@@ -1,4 +1,4 @@
-# Parser3 IntelliJ Plugin — Architecture
+﻿# Parser3 IntelliJ Plugin — Architecture
 
 ## Индексы (FileBasedIndex)
 
@@ -45,12 +45,12 @@
     - `CLASS_STATIC` — `^ClassName:method[]`
     - `CLASS_CONSTRUCTOR` — `^ClassName::method[]`
 
-### P3VariableTypeFileIndex
-- **Путь**: `ru.artlebedev.parser3.index.P3VariableTypeFileIndex`
-- **ID**: `parser3.variableTypes`
+### P3VariableFileIndex
+- **Путь**: `ru.artlebedev.parser3.index.P3VariableFileIndex`
+- **ID**: `parser3.variables`
 - **Назначение**: Индексирует присваивания переменных с определением типа
 - **Ключ**: полное имя переменной с префиксом (`var`, `self.var`, `MAIN:var`)
-- **Значение**: `List<VariableTypeInfo>` (offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, columns, sourceVarKey)
+- **Значение**: `List<VariableRecord>` (offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, columns, sourceVarKey, hashKeys)
 
 #### P3VariableParser — единственный источник парсинга переменных
 
@@ -72,7 +72,7 @@
 5. Ожидает скобку: `[` `(` `{`
 6. Смотрит внутри на `^className::` или `^className:` или `^method[`
 7. Для table типов: вызывает `extractTableColumnsResult()` для парсинга колонок
-8. Создаёт `VariableTypeInfo` со всеми метаданными
+8. Создаёт `VariableRecord` со всеми метаданными
 
 **Вызывается из:**
 - `P3VariableFileIndex.parseVariablesFromText()` → `P3VariableParser.parse()`
@@ -82,7 +82,7 @@
 
 #### Поле isLocal
 
-`VariableTypeInfo.isLocal` — `true` если переменная локальна в своём методе. Вычисляется при индексации через `computeIsLocal()`:
+`VariableRecord.isLocal` — `true` если переменная локальна в своём методе. Вычисляется при индексации через `computeIsLocal()`:
 - `$self.var` и `$MAIN:var` → всегда `false` (глобальные)
 - `$var` вне метода → `false`
 - `$var` в методе с `@OPTIONS locals` → `true`
@@ -93,7 +93,7 @@
 
 #### Поле columns
 
-`VariableTypeInfo.columns` — список колонок таблицы (для `className="table"`). Парсится при индексации:
+`VariableRecord.columns` — список колонок таблицы (для `className="table"`). Парсится при индексации:
 - `$list[^table::create{name\turi}]` → columns = `["name", "uri"]` (из первой строки TSV)
 - `$list[^table::sql{SELECT name, uri FROM menu}]` → columns = `["name", "uri"]` (из SQL SELECT)
 - `$list[^table:sql{SELECT id FROM t}]` → columns = `["id"]` (одно двоеточие тоже работает)
@@ -111,7 +111,7 @@
 
 #### Поле sourceVarKey
 
-`VariableTypeInfo.sourceVarKey` — ключ переменной-источника. Используется в двух разных смыслах:
+`VariableRecord.sourceVarKey` — ключ переменной-источника. Используется в двух разных смыслах:
 
 **1. Копирование таблицы:**
 - `$copy[^table::create[$list]]` → sourceVarKey = `"list"`, колонки наследуются от `$list`
@@ -128,11 +128,10 @@
 - `$var[^hash::create[$data.key1]]` — `$var` это новый объект (копия), ключи НЕ разделяются
 
 **Резолв псевдонимов:**
-- `$data.key1.` → `mergeAliasHashKeys("data.key1")` находит все `$var` у которых `sourceVarKey="data.key1"`, собирает их hashKeys
-- `$data.` → `enrichWithAliasKeys(hashKeys, "data")` — для каждого ключа проверяет алиасы через `mergeAliasHashKeys("data.keyN")`
-- Поиск алиасов: текущий файл (с проверкой offset) + видимые файлы через use (без ограничения offset)
-- Ключи псевдонима видны только если добавлены ПОСЛЕ объявления псевдонима (offset псевдонима < offset ключа)
-- Dotpath `sourceVarKey` у конкретного присваивания всегда резолвится на позиции перед этим присваиванием (`offset - 1`). Это важно для самоприсваиваний вида `$data[^data.at[first]]`: ссылка `data.*` должна смотреть на предыдущее состояние `$data`, а не снова находить текущее присваивание и зацикливать completion.
+- `sourceVarKey` хранится в индексе как строковый формат сериализации source/provenance; semantic source читается через `P3SourceRef`, `P3ValueEdge`, `P3Provenance` и общий `resolveChainResult()`.
+- `$data.key1.` и `$data.` не должны добирать ключи отдельными alias/helper ветками поверх resolver-а. Completion/navigation/type inference получают shape и navigation target из `P3ResolveResult.currentShape`, `P3ResolvedElement` и `P3ResolvedSegment`.
+- Поиск алиасов учитывает текущий файл с offset-видимостью и видимые файлы через use, но winner/source выбирается общим resolver/value graph, а не отдельным текстовым поиском по `sourceVarKey`.
+- Dotpath `sourceVarKey` у конкретного присваивания всегда трактуется на позиции перед этим присваиванием (`offset - 1`). Это важно для самоприсваиваний вида `$data[^data.at[first]]`: ссылка `data.*` должна смотреть на предыдущее состояние `$data`, а не снова находить текущее присваивание и зацикливать completion.
 - Сегменты dot-chain используют правила имени переменной, включая дефис: `$SQL.connect-string[...]` должен регистрировать additive-ключ `connect-string`, а не обрываться на `connect`.
 - Для переменных из видимых внешних файлов (`main_auto`, auto.p chain, use-файлы) применяется та же `P3VariableEffectiveShape`, что и для текущего файла: полное присваивание задаёт базовую структуру, все последующие additive-записи мержатся. Нельзя брать только последнее присваивание из auto.p, иначе реальный `$SQL` сводится к последнему `$SQL.connect-string-clickhouse[...]`.
 
@@ -469,7 +468,7 @@ $var[^hash::create[]]
     - поиска table columns
     - `analyzeVariableCompletion()`
     - любых дальнейших capability-checks для variable completion
-- `HashEntryInfo.offset` всегда должен трактоваться только вместе с `HashEntryInfo.file`.
+- `P3HashEntry.offset` всегда должен трактоваться только вместе с `P3HashEntry.file`.
   При чтении текущего файла и индексированных видимых файлов `P3VariableIndex` привязывает все `hashKeys` к их `VirtualFile`;
   navigation не должна угадывать файл ключа по текущему файлу или root-переменной.
 - Ключи, выведенные только из read-chain (`$data.key` без присваивания), являются синтетическими:
@@ -1029,9 +1028,9 @@ int realIndentLen = indentLen - addedByIDE;  // Для первой строки
 @CLASS\s*[\r\n]+\s*([\p{L}_][\p{L}0-9_]*)
 ```
 
-### Типы переменных (P3VariableTypeFileIndex)
+### Типы переменных (P3VariableFileIndex)
 
-**ВАЖНО**: Ранее использовались regex-паттерны. Теперь заменены на посимвольный парсер `P3VariableParser.parse()` — см. секцию P3VariableTypeFileIndex выше.
+**ВАЖНО**: Ранее использовались regex-паттерны. Теперь заменены на посимвольный парсер `P3VariableParser.parse()` — см. секцию P3VariableFileIndex выше.
 
 ## Автокомплит
 

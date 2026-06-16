@@ -161,7 +161,11 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 				if (!isCurrentDollarVariableDot(completionEditor)) {
 					return;
 				}
-				P3VariableInsertHandler.showBasicCompletion(project, completionEditor);
+				if (LookupManager.getActiveLookup(completionEditor) != null) {
+					P3VariableInsertHandler.showBasicCompletion(project, completionEditor);
+					return;
+				}
+				P3VariableInsertHandler.scheduleBasicAutoPopup(project, completionEditor);
 				return;
 			}
 			if (LookupManager.getActiveLookup(completionEditor) != null) {

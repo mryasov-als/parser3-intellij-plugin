@@ -508,6 +508,32 @@ public class x14_PseudoHashCompletionTest extends Parser3TestCase {
 		assertContainsCompletion(completions, "bind", "Для table::sql в блоке опций должен предлагаться bind");
 	}
 
+	public void testHashSqlPseudoHashCompletionInOptionsBlock() {
+		List<String> completions = getCompletions(
+				parser388RealTableSql("$h[^hash::sql{select * from users}[$.<caret>]]")
+		);
+
+		assertContainsCompletion(completions, "limit", "Для hash::sql в блоке опций должен предлагаться limit");
+		assertContainsCompletion(completions, "offset", "Для hash::sql в блоке опций должен предлагаться offset");
+		assertContainsCompletion(completions, "bind", "Для hash::sql в блоке опций должен предлагаться bind");
+		assertContainsCompletion(completions, "distinct", "Для hash::sql в блоке опций должен предлагаться distinct");
+		assertContainsCompletion(completions, "type", "Для hash::sql в блоке опций должен предлагаться type");
+		assertNotContainsCompletion(completions, "sparse", "Для hash::sql в блоке опций не должен предлагаться sparse");
+	}
+
+	public void testArraySqlPseudoHashCompletionInOptionsBlock() {
+		List<String> completions = getCompletions(
+				parser388RealTableSql("$a[^array::sql{select id, name from users}[$.<caret>]]")
+		);
+
+		assertContainsCompletion(completions, "limit", "Для array::sql в блоке опций должен предлагаться limit");
+		assertContainsCompletion(completions, "offset", "Для array::sql в блоке опций должен предлагаться offset");
+		assertContainsCompletion(completions, "bind", "Для array::sql в блоке опций должен предлагаться bind");
+		assertContainsCompletion(completions, "distinct", "Для array::sql в блоке опций должен предлагаться distinct");
+		assertContainsCompletion(completions, "type", "Для array::sql в блоке опций должен предлагаться type");
+		assertContainsCompletion(completions, "sparse", "Для array::sql в блоке опций должен предлагаться sparse");
+	}
+
 	public void testTableSqlPseudoHashCompletionInsideCurlyBlockAfterSemicolon() {
 		List<String> completions = getCompletions(
 				parser388RealTableSql("$t[^table::sql{select pet from pets; $.<caret>}]")
@@ -725,6 +751,34 @@ public class x14_PseudoHashCompletionTest extends Parser3TestCase {
 		assertContainsCompletion(completions, "offset", "Реальный Parser3 426: для table::create при копировании таблицы должен предлагаться offset");
 		assertContainsCompletion(completions, "limit", "Реальный Parser3 426: для table::create при копировании таблицы должен предлагаться limit");
 		assertContainsCompletion(completions, "reverse", "Реальный Parser3 426: для table::create при копировании таблицы должен предлагаться reverse");
+	}
+
+	public void testTableHashDynamicMethodPseudoHashCompletionFromVariable() {
+		List<String> secondArgumentCompletions = getCompletions(
+				"@main[]\n" +
+						"# реальный минимальный кейс из errors/6.p\n" +
+						"$list[^table::create{id\tname}]\n" +
+						"$list[^list.hash[id][$.<caret>]]"
+		);
+
+		assertContainsCompletion(secondArgumentCompletions, "distinct", "Для table.hash во втором аргументе должен предлагаться distinct");
+		assertContainsCompletion(secondArgumentCompletions, "type", "Для table.hash во втором аргументе должен предлагаться type");
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				secondArgumentCompletions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+
+		List<String> thirdArgumentCompletions = getCompletions(
+				"@main[]\n" +
+						"# table2hash.htm: ^table.hash[ключ][столбец значений][опции]\n" +
+						"$list[^table::create{id\tname}]\n" +
+						"$hash[^list.hash[id][name][$.<caret>]]"
+		);
+
+		assertContainsCompletion(thirdArgumentCompletions, "distinct", "Для table.hash в третьем аргументе должен предлагаться distinct");
+		assertContainsCompletion(thirdArgumentCompletions, "type", "Для table.hash в третьем аргументе должен предлагаться type");
+		assertNotNull("Первый lookup item в третьем аргументе должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item в третьем аргументе должен совпадать с первым элементом списка",
+				thirdArgumentCompletions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
 	}
 
 	public void testXdocStringPseudoHashCompletion() {

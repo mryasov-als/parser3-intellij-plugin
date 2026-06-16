@@ -1,4 +1,4 @@
-# Область видимости в плагине IntelliJ IDEA для Parser3
+﻿# Область видимости в плагине IntelliJ IDEA для Parser3
 
 ## 1. Режимы автодополнения методов
 
@@ -301,7 +301,7 @@ $user[^User::create[]]          # или $self.user[...] или $MAIN:user[...]
 ```
 
 **Реализация:**
-- Индекс: `P3VariableTypeFileIndex` — индексирует присваивания `$var[^Class::]`, `$self.var[^Class::]`, `$MAIN:var[^Class::]`
+- Индекс: `P3VariableFileIndex` — индексирует присваивания `$var[^Class::]`, `$self.var[^Class::]`, `$MAIN:var[^Class::]`
 - Сервис: `P3VariableIndex` — обёртка для поиска типа по имени переменной
 - Автокомплит: `P3VariableMethodCompletionContributor.addClassMethods()` — методы + переменные с точкой
 - Координация: `P3MethodCompletionContributor` — срезает `self.`/`MAIN:` из имени и вызывает поиск типа

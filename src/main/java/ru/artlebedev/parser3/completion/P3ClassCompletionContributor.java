@@ -13,8 +13,13 @@ import com.intellij.util.ProcessingContext;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.icons.Parser3Icons;
 import ru.artlebedev.parser3.index.P3ClassIndex;
+import ru.artlebedev.parser3.index.P3ResolvedElement;
+import ru.artlebedev.parser3.index.P3ResolverContext;
+import ru.artlebedev.parser3.index.P3ValueId;
+import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
+import ru.artlebedev.parser3.model.P3MethodCallType;
 import ru.artlebedev.parser3.utils.Parser3BuiltinStaticPropertyUsageUtils;
 import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
@@ -28,7 +33,7 @@ import java.util.*;
  *
  * Двухэтапный подход (как у builtin классов):
  * 1. При вводе "^Us" — показываем только "User" с insertHandler → вставляет "User:" + popup
- * 2. При вводе "^User:" или "^User::" — показываем только методы "create", "method"
+ * 2. При вводе "^User:" или "^User::" — показываем только методы пользовательского класса "create", "method"
  *
  * restartCompletionOnPrefixChange(contains(":")) обеспечивает переход между этапами.
  */
@@ -429,7 +434,6 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 		}
 
 		Project project = file.getProject();
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 
 		// Извлекаем что пользователь ввёл после двоеточия (или двух двоеточий)
 		CharSequence text = parameters.getEditor().getDocument().getCharsSequence();
@@ -448,61 +452,57 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 
 		CompletionResultSet resultWithPrefix = result.withPrefixMatcher(methodPrefix);
 
-		// Находим класс
-		P3ClassDeclaration classDecl = classIndex.findLastInFiles(className, visibleFiles);
-		if (classDecl == null) {
+		if (ru.artlebedev.parser3.lang.Parser3BuiltinMethods.isBuiltinClass(className)
+				&& P3ClassIndex.getInstance(project).findInFiles(className, visibleFiles).isEmpty()) {
+			// Встроенные class:method/class::constructor элементы добавляет Parser3CompletionContributor
+			// как полные шаблоны с документацией. Не добавляем короткие имена, иначе popup получает
+			// пары sql + ^void:sql{} / now + ^date::now[].
+			result.restartCompletionOnPrefixChange(StandardPatterns.string().contains(":"));
 			return;
 		}
 
-		// Получаем все методы (включая наследованные)
-		List<P3MethodDeclaration> methods = Parser3ClassUtils.getAllMethods(classDecl, visibleFiles, project);
-
-		Set<String> addedNames = new HashSet<>();
-
-		for (P3MethodDeclaration method : methods) {
-			String methodName = Parser3ClassUtils.getCleanMethodName(method);
-
-			// Пропускаем методы, не вызываемые явно
-			if (P3CompletionUtils.isUncallableMethod(methodName)) {
-				continue;
-			}
-
-			// Проверяем что метод подходит для данного типа вызова (: или ::)
-			if (!Parser3ClassUtils.isMethodValidForCallType(method, classDecl, isSingleColon)) {
-				continue;
-			}
-
-			if (addedNames.contains(methodName)) {
-				continue;
-			}
-			addedNames.add(methodName);
-
-			// Форматируем путь файла
-			String formattedPath = ru.artlebedev.parser3.utils.Parser3PathFormatter.formatFilePathForUI(
-					method.getFile(), project, virtualFile);
-
-			// Объект с информацией для документации
-			ru.artlebedev.parser3.lang.P3UserMethodLookupObject lookupObject =
-					new ru.artlebedev.parser3.lang.P3UserMethodLookupObject(methodName, method);
-
-			// tailText с параметрами и первой строкой doc
-			String tailText = buildMethodTailText(method);
-
-			// Вставляем только имя метода — класс и двоеточие уже введены
-			LookupElementBuilder element = LookupElementBuilder.create(lookupObject, methodName)
-					.withLookupString(methodName)
-					.withPresentableText(methodName)
-					.withIcon(Parser3Icons.FileMethod)
-					.withTypeText(formattedPath, true)
-					.withTailText(tailText.isEmpty() ? null : " " + tailText, true)
-					.withInsertHandler(P3MethodInsertHandler.INSTANCE);
-
-			resultWithPrefix.addElement(element);
-		}
+		List<P3ResolvedElement> elements = P3VariableIndex.getInstance(project).resolveClassCompletionElements(
+				className,
+				P3ValueId.of("class:" + className),
+				new P3ResolverContext(
+						project,
+						virtualFile,
+						offset,
+						visibleFiles,
+						P3ResolverContext.Mode.COMPLETION,
+						P3ResolverContext.LookupMode.CALL
+				),
+				visibleFiles,
+				isSingleColon ? P3MethodCallType.STATIC : P3MethodCallType.CONSTRUCTOR
+		);
+		P3VariableMethodCompletionContributor.addResolvedClassMemberElements(
+				project,
+				className,
+				visibleFiles,
+				filterCallableClassMethods(elements),
+				resultWithPrefix,
+				true,
+				Collections.emptySet()
+		);
 
 		// Перезапуск completion при вводе ":" — переход между : и ::
 		// (Parser3CharFilter добавляет ':' к prefix, поэтому prefix меняется с "" на ":")
 		result.restartCompletionOnPrefixChange(StandardPatterns.string().contains(":"));
+	}
+
+	private static @NotNull List<P3ResolvedElement> filterCallableClassMethods(
+			@NotNull List<P3ResolvedElement> elements
+	) {
+		ArrayList<P3ResolvedElement> result = new ArrayList<>();
+		for (P3ResolvedElement element : elements) {
+			if (element.kind == P3ResolvedElement.Kind.METHOD
+					|| element.kind == P3ResolvedElement.Kind.BUILTIN_METHOD) {
+				if (!P3CompletionUtils.isUncallableMethod(element.lookupName)) {
+					result.add(element);
+				}
+			}
+		}
+		return result;
 	}
 
 	@Override

@@ -231,7 +231,7 @@ public final class Parser3CommentLexerCore {
 				continue;
 			}
 
-			// 3) Комментарий внутри круглых скобок: '#' до конца строки или до закрывающей ')',
+			// 3) Комментарий внутри круглых скобок: '#' до конца строки или до закрывающей выражение ')',
 			//    НО только если мы не находимся внутри строковых кавычек '...' или "..."
 			//    и НЕ внутри квадратных скобок [...].
 			//    и НЕ внутри SQL блоков (sqlBraceDepth > 0).
@@ -340,17 +340,7 @@ public final class Parser3CommentLexerCore {
 					continue;
 				}
 				int start = i;
-				int j = i + 1;
-				while (j < length) {
-					char ch = text.charAt(j);
-					if (ch == '\n' || ch == '\r') {
-						break;
-					}
-					if (ch == ')' && !Parser3TextUtils.isEscaped(text, j)) {
-						break;
-					}
-					j++;
-				}
+				int j = Parser3LexerUtils.findExpressionCommentEnd(text, i);
 				int end = j;
 				String debug = substringSafely(text, start, end);
 				result.add(new Parser3LexerCore.CoreToken(start, end, "LINE_COMMENT", debug));

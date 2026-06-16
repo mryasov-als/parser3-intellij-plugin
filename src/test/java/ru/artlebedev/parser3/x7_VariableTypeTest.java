@@ -2732,7 +2732,7 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 		);
 	}
 
-	public void testHashKeyNavigation_syntheticReadChainFallback_goesToPreviousUsage() {
+	public void testHashKeyNavigation_syntheticReadChainSourceNavigatesToPreviousUsage() {
 		createParser3FileInDir("www/hash_key_nav_synthetic_read_chain_fallback.p",
 				"@main[]\n" +
 						"# обезличенный минимальный кейс из test/3.p\n" +
@@ -2755,8 +2755,8 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
 				getProject(), myFixture.getEditor(), clickOffset);
 
-		assertNotNull("Synthetic read-chain должен иметь fallback-таргет", targets);
-		assertTrue("Synthetic read-chain должен иметь fallback-таргет", targets.length > 0);
+		assertNotNull("Должны быть таргеты для $SQL.connect-string-test-api", targets);
+		assertTrue("Должен быть хотя бы один таргет для $SQL.connect-string-test-api", targets.length > 0);
 
 		int expectedKeyPos = firstUsagePos + "$SQL.".length();
 		boolean foundPreviousUsage = false;
@@ -2778,10 +2778,10 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 	public void testHashKeyNavigation_realAdditiveDefinitionBeatsSyntheticReadChainFallback() {
 		createParser3FileInDir("test_auto_nav_sql_connect/cgi/auto.p",
 				"@auto[]\n" +
-						"$SQL.connect-string-test-api[mysql://test_user:test_password@localhost/test_db?charset=utf8]\n" +
 						"$SQL[\n" +
 						"\t$.drivers[^table::create{protocol\tdriver\tclient}]\n" +
 						"]\n" +
+						"$SQL.connect-string-test-api[mysql://test_user:test_password@localhost/test_db?charset=utf8]\n" +
 						"\n" +
 						"@main[]\n" +
 						"^connect[$SQL.connect-string-test-api]{$code}\n");
@@ -3007,8 +3007,8 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 	}
 
 	/**
-	 * Простое чтение локального $user.login в CLASS с @OPTIONS locals не должно
-	 * затенять реальный MAIN-хеш $user и ломать навигацию по соседним ключам.
+	 * Простое чтение локального $profileData.login в CLASS с @OPTIONS locals не должно
+	 * затенять явно запрошенный $MAIN:profileData и ломать навигацию по соседним ключам.
 	 */
 	public void testReadChain_localClassUsageDoesNotShadowMainHashKeyNavigation() {
 		try {
@@ -3032,23 +3032,23 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 						"\n" +
 						"@create[]\n" +
 						"$profileData.login\n" +
-						"$value[$profileData.email]\n");
+						"$value[$MAIN:profileData.email]\n");
 
 		com.intellij.openapi.vfs.VirtualFile vFile = myFixture.findFileInTempDir("www/_mod/auto.p");
 		assertNotNull("Файл не найден", vFile);
 		myFixture.configureFromExistingVirtualFile(vFile);
 
 		String content = readFile(vFile);
-		int usagePos = content.indexOf("$profileData.email");
-		assertTrue("Использование $profileData.email не найдено", usagePos >= 0);
-		int clickOffset = usagePos + "$profileData.".length() + 1;
+		int usagePos = content.indexOf("$MAIN:profileData.email");
+		assertTrue("Использование $MAIN:profileData.email не найдено", usagePos >= 0);
+		int clickOffset = usagePos + "$MAIN:profileData.".length() + 1;
 		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
 
 		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
 				getProject(), myFixture.getEditor(), clickOffset);
 
-		assertNotNull("Должны быть таргеты для $profileData.email", targets);
-		assertTrue("Должен быть хотя бы один таргет для $profileData.email", targets.length > 0);
+		assertNotNull("Должны быть таргеты для $MAIN:profileData.email", targets);
+		assertTrue("Должен быть хотя бы один таргет для $MAIN:profileData.email", targets.length > 0);
 
 		com.intellij.openapi.vfs.VirtualFile autoFile = myFixture.findFileInTempDir("www/auto.p");
 		assertNotNull("MAIN auto.p не найден", autoFile);
@@ -3111,6 +3111,9 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 						"\n" +
 						"@OPTIONS\n" +
 						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
 						"\n" +
 						"@create[]\n" +
 						"$person.fields.remote — read-only diagnostic text\n");
@@ -3175,10 +3178,10 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 	 * Минимизация реального кейса из www/_mod/auto.p:8.
 	 * Корневой $person приходит из @getPerson[], внутри которого форма переносится
 	 * через $p[^get_persons[]], $p[^p.at[first]], $p.fields.remote и $person[$p].
-	 * Если completion взял fields/remote из read-chain источника, navigation должен
-	 * вести к этому источнику, а не молча терять target.
+	 * Synthetic read-chain не является реальным definition target, даже если он помогает
+	 * completion-у подсказать nested key.
 	 */
-	public void testReadChain_nestedLocalClassUsageFromCopiedMethodResultNavigatesToReadChainSource() {
+	public void testReadChain_nestedLocalClassUsageFromCopiedMethodResultDoesNotNavigateToReadChainSource() {
 		try {
 			setDocumentRoot("www");
 		} catch (java.io.IOException e) {
@@ -3200,7 +3203,11 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 						"\n" +
 						"@get_persons[][locals]\n" +
 						"$result[^table::create{login\n" +
-						"test_user}]\n");
+						"test_user}]\n" +
+						"\n" +
+						"@unrelated[][locals]\n" +
+						"$fields[^hash::create[]]\n" +
+						"$fields.fields[bad]\n");
 		createParser3FileInDir("www/_mod/auto.p",
 				"@CLASS\n" +
 						"TestModule\n" +
@@ -3213,82 +3220,565 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 
 		com.intellij.openapi.vfs.VirtualFile usageFile = myFixture.findFileInTempDir("www/_mod/auto.p");
 		assertNotNull("Файл использования не найден", usageFile);
-		com.intellij.openapi.vfs.VirtualFile mainAutoFile = myFixture.findFileInTempDir("www/auto.p");
-		assertNotNull("MAIN auto.p не найден", mainAutoFile);
-
-		assertNestedReadChainSourceTarget(
-				usageFile,
-				mainAutoFile,
-				"$person.fields.remote",
-				"fields",
-				"$p.fields.remote",
-				"fields");
-		assertNestedReadChainSourceTarget(
-				usageFile,
-				mainAutoFile,
-				"$person.fields.remote",
-				"remote",
-				"$p.fields.remote",
-				"remote");
+		assertNestedReadChainHasNoTargets(usageFile, "$person.fields.remote", "fields");
+		assertNestedReadChainHasNoTargets(usageFile, "$person.fields.remote", "remote");
 	}
 
-	private void assertNestedReadChainSourceTarget(
-			@NotNull com.intellij.openapi.vfs.VirtualFile usageFile,
-			@NotNull com.intellij.openapi.vfs.VirtualFile targetFile,
-			@NotNull String usagePattern,
-			@NotNull String clickedName,
-			@NotNull String sourcePattern,
-			@NotNull String sourceName
-	) {
-		myFixture.configureFromExistingVirtualFile(usageFile);
+	public void testHashKeyNavigation_doesNotFallbackToSameNamedLocalVariableFromAuto() {
+		try {
+			setDocumentRoot("www");
+		} catch (java.io.IOException e) {
+			throw new AssertionError("Не удалось настроить document_root для обезличенного fixture", e);
+		}
+		replaceParser3FileInDir("www/auto.p",
+				"@auto[]\n" +
+						"\n" +
+						"@getItemData[][locals]\n" +
+						"$item[^hash::sql{select id, pdf_data from items}]\n" +
+						"$item[^item.at[first]]\n" +
+						"^if(def $item.pdf_data){\n" +
+						"\t$item.pdf_data[^json:parse[^taint[as-is][$item.pdf_data]]]\n" +
+						"}{\n" +
+						"\t$item.pdf_data[^hash::create[]]\n" +
+						"}\n" +
+						"$result[\n" +
+						"\t$.item[$item]\n" +
+						"]\n" +
+						"\n" +
+						"@update_item_data[item_id;update_data][locals]\n" +
+						"$row[^table::sql{select main_id from items where id = '$item_id'}]\n" +
+						"$row($row.main_id)\n" +
+						"$pdf_data[^table::sql{select id, pdf_data from item_data where id = '$row'}]\n" +
+						"^if(def $pdf_data.pdf_data){\n" +
+						"\t$pdf_data[^json:parse[^taint[as-is][$pdf_data.pdf_data]]]\n" +
+						"}{\n" +
+						"\t$pdf_data[^hash::create[]]\n" +
+						"}\n" +
+						"^update_data.foreach[k;v]{\n" +
+						"\t$pdf_data.[$k][$v]\n" +
+						"}\n" +
+						"$result[]\n");
+		createParser3FileInDir("www/profile_hash_key_navigation.p",
+				"@profile[][locals]\n" +
+						"$data[$itemData.item]\n" +
+						"$fields[name,pdf_data]\n" +
+						"$notice[^hash::create[]]\n" +
+						"$fields[^fields.split[,]]\n" +
+						"^fields.menu{\n" +
+						"\t$value[^form:[$fields.piece].trim[]]\n" +
+						"\t$notice.[$fields.piece][\n" +
+						"\t\t$.current[$data.[$fields.piece]]\n" +
+						"\t\t$.new[$value]\n" +
+						"\t]\n" +
+						"}\n" +
+						"$data[$itemData.item]\n" +
+						"^if($form:save){\n" +
+						"\t$MAIN:itemData[^getItemData[]]\n" +
+						"\t$data[$itemData.item]\n" +
+						"}\n" +
+						"$company_name[$data.pdf_data.full_name]\n");
+
+		com.intellij.openapi.vfs.VirtualFile usageFile = myFixture.findFileInTempDir("www/profile_hash_key_navigation.p");
+		assertNotNull("Файл использования не найден", usageFile);
+		com.intellij.openapi.vfs.VirtualFile autoFile = myFixture.findFileInTempDir("www/auto.p");
+		assertNotNull("auto.p не найден", autoFile);
 
 		String usageContent = readFile(usageFile);
-		int usagePos = usageContent.indexOf(usagePattern);
-		assertTrue("Использование " + usagePattern + " не найдено", usagePos >= 0);
-		int clickedNamePos = usagePattern.indexOf(clickedName);
-		assertTrue("Сегмент " + clickedName + " не найден в " + usagePattern, clickedNamePos >= 0);
-		int clickOffset = usagePos + clickedNamePos + 1;
+		int usagePos = usageContent.indexOf("$data.pdf_data.full_name");
+		assertTrue("Использование $data.pdf_data.full_name не найдено", usagePos >= 0);
+		int clickOffset = usagePos + "$data.".length() + 1;
+
+		myFixture.configureFromExistingVirtualFile(usageFile);
 		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
 
 		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
 				getProject(), myFixture.getEditor(), clickOffset);
 
-		assertNotNull("Должны быть targets для " + usagePattern + "." + clickedName, targets);
-		assertTrue("Должен быть хотя бы один target для " + usagePattern + "." + clickedName
-						+ ", targets=" + describeTargets(targets),
-				targets.length > 0);
+		String autoContent = readFile(autoFile);
+		int localVarPos = autoContent.indexOf("$pdf_data[^table::sql");
+		assertTrue("Локальное присваивание $pdf_data в auto.p не найдено", localVarPos >= 0);
+		int realSourcePos = autoContent.lastIndexOf("$item.pdf_data");
+		assertTrue("Реальное использование $item.pdf_data в auto.p не найдено", realSourcePos >= 0);
+		int wrongSourcePos = autoContent.indexOf("$pdf_data.pdf_data");
+		assertTrue("Нерелевантное использование $pdf_data.pdf_data в auto.p не найдено", wrongSourcePos >= 0);
+		int wrongDynamicSourcePos = usageContent.indexOf("$data.[$fields.piece]");
+		assertTrue("Нерелевантный динамический ключ $data.[$fields.piece] не найден", wrongDynamicSourcePos >= 0);
 
-		String targetContent = readFile(targetFile);
-		int sourcePos = targetContent.indexOf(sourcePattern);
-		assertTrue("Источник " + sourcePattern + " не найден", sourcePos >= 0);
-		int sourceNamePos = sourcePattern.indexOf(sourceName);
-		assertTrue("Сегмент " + sourceName + " не найден в " + sourcePattern, sourceNamePos >= 0);
-		int expectedPos = sourcePos + sourceNamePos;
+		java.util.List<com.intellij.openapi.vfs.VirtualFile> visibleFiles =
+				new ru.artlebedev.parser3.visibility.P3ScopeContext(getProject(), usageFile, clickOffset)
+						.getVariableSearchFiles();
+		ru.artlebedev.parser3.index.P3VariableIndex.ChainResolveInfo chainInfo =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject())
+						.resolveEffectiveChain("data.pdf_data", visibleFiles, usageFile, clickOffset);
+		assertNotNull("Completion/navigation resolve для data.pdf_data должен найти chainInfo", chainInfo);
+		assertNotNull("Ключ pdf_data должен иметь P3HashEntry из общего resolve", chainInfo.hashEntry);
+		assertEquals("P3HashEntry для pdf_data должен ссылаться на файл, откуда ключ попал в completion, entry="
+						+ chainInfo.hashEntry,
+				autoFile, chainInfo.hashEntry.file);
+		assertTrue("P3HashEntry для pdf_data должен указывать на $item.pdf_data, offset="
+						+ chainInfo.hashEntry.offset,
+				chainInfo.hashEntry.offset >= realSourcePos
+						&& chainInfo.hashEntry.offset <= realSourcePos + "$item.pdf_data".length());
 
-		boolean foundSource = false;
-		boolean foundSelfUsage = false;
-		for (PsiElement target : targets) {
-			PsiFile psiFile = target.getContainingFile();
-			if (psiFile == null || psiFile.getVirtualFile() == null) continue;
-			int targetOffset = target.getTextOffset();
-			if (psiFile.getVirtualFile().equals(targetFile)
-					&& targetOffset >= expectedPos
-					&& targetOffset <= expectedPos + sourceName.length()) {
-				foundSource = true;
-			}
-			if (psiFile.getVirtualFile().equals(usageFile)
-					&& targetOffset >= usagePos
-					&& targetOffset <= usagePos + usagePattern.length()) {
-				foundSelfUsage = true;
+		boolean foundLocalPdfData = false;
+		boolean foundRealSource = false;
+		boolean foundWrongPdfDataRead = false;
+		boolean foundWrongDynamicSource = false;
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				PsiFile psiFile = target.getContainingFile();
+				if (psiFile == null || psiFile.getVirtualFile() == null) continue;
+				int targetOffset = target.getTextOffset();
+				if (psiFile.getVirtualFile().equals(autoFile)
+						&& targetOffset >= localVarPos
+						&& targetOffset <= localVarPos + "$pdf_data".length()) {
+					foundLocalPdfData = true;
+				}
+				if (psiFile.getVirtualFile().equals(autoFile)
+						&& targetOffset >= realSourcePos
+						&& targetOffset <= realSourcePos + "$item.pdf_data".length()) {
+					foundRealSource = true;
+				}
+				if (psiFile.getVirtualFile().equals(autoFile)
+						&& targetOffset >= wrongSourcePos
+						&& targetOffset <= wrongSourcePos + "$pdf_data.pdf_data".length()) {
+					foundWrongPdfDataRead = true;
+				}
+				if (psiFile.getVirtualFile().equals(usageFile)
+						&& targetOffset >= wrongDynamicSourcePos
+						&& targetOffset <= wrongDynamicSourcePos + "$data.[$fields.piece]".length()) {
+					foundWrongDynamicSource = true;
+				}
 			}
 		}
 
-		assertTrue("Навигация должна вести к read-chain источнику " + sourcePattern
-						+ ", targets=" + describeTargets(targets),
-				foundSource);
-		assertFalse("Навигация не должна вести на read-only usage " + usagePattern
-						+ ", targets=" + describeTargets(targets),
+		assertTrue("Hash-key pdf_data должен вести к источнику $item.pdf_data, targets="
+						+ describeTargets(targets),
+				foundRealSource);
+		assertFalse("Hash-key pdf_data не должен переходить на одноимённую локальную переменную из auto.p, targets="
+						+ describeTargets(targets),
+				foundLocalPdfData);
+		assertFalse("Hash-key pdf_data не должен переходить на нерелевантный read-chain $pdf_data.pdf_data, targets="
+						+ describeTargets(targets),
+				foundWrongPdfDataRead);
+		assertFalse("Hash-key pdf_data не должен переходить на динамический ключ $data.[$fields.piece] в текущем файле, targets="
+						+ describeTargets(targets),
+				foundWrongDynamicSource);
+	}
+
+	public void testHashKeyNavigation_doesNotUseDynamicKeyWhenConcreteKeyIsMissing() {
+		createParser3FileInDir("www/profile_hash_key_dynamic_navigation.p",
+				"@profile[][locals]\n" +
+						"$data[$itemData.item]\n" +
+						"$fields[name,pdf_data]\n" +
+						"$notice[^hash::create[]]\n" +
+						"$fields[^fields.split[,]]\n" +
+						"^fields.menu{\n" +
+						"\t$value[^form:[$fields.piece].trim[]]\n" +
+						"\t$notice.[$fields.piece][\n" +
+						"\t\t$.current[$data.[$fields.piece]]\n" +
+						"\t\t$.new[$value]\n" +
+						"\t]\n" +
+						"}\n" +
+						"$company_name[$data.pdf_data.full_name]\n");
+
+		com.intellij.openapi.vfs.VirtualFile usageFile = myFixture.findFileInTempDir("www/profile_hash_key_dynamic_navigation.p");
+		assertNotNull("Файл использования не найден", usageFile);
+
+		String usageContent = readFile(usageFile);
+		int usagePos = usageContent.indexOf("$data.pdf_data.full_name");
+		assertTrue("Использование $data.pdf_data.full_name не найдено", usagePos >= 0);
+		int clickOffset = usagePos + "$data.".length() + 1;
+		int wrongDynamicSourcePos = usageContent.indexOf("$data.[$fields.piece]");
+		assertTrue("Нерелевантный динамический ключ $data.[$fields.piece] не найден", wrongDynamicSourcePos >= 0);
+
+		myFixture.configureFromExistingVirtualFile(usageFile);
+		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
+
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), clickOffset);
+
+		boolean foundWrongDynamicSource = false;
+		boolean foundSelfUsage = false;
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				PsiFile psiFile = target.getContainingFile();
+				if (psiFile == null || psiFile.getVirtualFile() == null) continue;
+				int targetOffset = target.getTextOffset();
+				if (psiFile.getVirtualFile().equals(usageFile)
+						&& targetOffset >= wrongDynamicSourcePos
+						&& targetOffset <= wrongDynamicSourcePos + "$data.[$fields.piece]".length()) {
+					foundWrongDynamicSource = true;
+				}
+				if (psiFile.getVirtualFile().equals(usageFile)
+						&& targetOffset >= usagePos
+						&& targetOffset <= usagePos + "$data.pdf_data".length()) {
+					foundSelfUsage = true;
+				}
+			}
+		}
+
+		assertFalse("Hash-key pdf_data без точного источника не должен переходить на динамический ключ $data.[$fields.piece], targets="
+						+ describeTargets(targets),
+				foundWrongDynamicSource);
+		assertFalse("Hash-key pdf_data без точного источника не должен переходить на текущее read-only использование, targets="
+						+ describeTargets(targets),
 				foundSelfUsage);
+	}
+
+	public void testHashKeyNavigation_methodResultKeepsNavigationAfterDynamicCurrentValue() {
+		try {
+			setDocumentRoot("www");
+		} catch (java.io.IOException e) {
+			throw new AssertionError("Не удалось настроить document_root для обезличенного fixture", e);
+		}
+		replaceParser3FileInDir("www/auto.p",
+				"@auto[]\n" +
+						"\n" +
+						"@getItemData[][locals]\n" +
+						"$item[^hash::sql{\n" +
+						"\tselect id, pdf_data from items\n" +
+						"}]\n" +
+						"^if(!$item){^return[$result]}\n" +
+						"$item[^item.at[first]]\n" +
+						"^if(def $item.pdf_data){\n" +
+						"\t$item.pdf_data[^json:parse[^taint[as-is][$item.pdf_data]]]\n" +
+						"}{\n" +
+						"\t$item.pdf_data[^hash::create[]]\n" +
+						"}\n" +
+						"$payload[\n" +
+						"\t$.item[$item]\n" +
+						"]\n" +
+						"$payload.docs[^hash::sql{select id, title from docs where item_id = $payload.item.id}]\n" +
+						"$result[$payload]\n");
+		createParser3FileInDir("www/profile_hash_key_method_result_navigation.p",
+				"@profile[][locals]\n" +
+						"$data[$itemData.item]\n" +
+						"$fields[name,title]\n" +
+						"$notice[^hash::create[]]\n" +
+						"$fields[^fields.split[,]]\n" +
+						"^fields.menu{\n" +
+						"\t$value[^form:[$fields.piece].trim[]]\n" +
+						"\t$data.[$fields.piece][$value]\n" +
+						"\t$notice.[$fields.piece][\n" +
+						"\t\t$.current[$data.[$fields.piece]]\n" +
+						"\t\t$.new[$value]\n" +
+						"\t]\n" +
+						"}\n" +
+						"^if($form:save){\n" +
+						"\t$MAIN:itemData[^getItemData[]]\n" +
+						"\t$data[$itemData.item]\n" +
+						"}\n" +
+						"$data.pdf_data\n" +
+						"$company_name[$data.pdf_data.full_name]\n");
+
+		com.intellij.openapi.vfs.VirtualFile usageFile = myFixture.findFileInTempDir("www/profile_hash_key_method_result_navigation.p");
+		assertNotNull("Файл использования не найден", usageFile);
+		com.intellij.openapi.vfs.VirtualFile autoFile = myFixture.findFileInTempDir("www/auto.p");
+		assertNotNull("auto.p не найден", autoFile);
+
+		String usageContent = readFile(usageFile);
+		int standaloneUsagePos = usageContent.indexOf("$data.pdf_data\r\n");
+		if (standaloneUsagePos < 0) standaloneUsagePos = usageContent.indexOf("$data.pdf_data\n");
+		assertTrue("Использование $data.pdf_data не найдено", standaloneUsagePos >= 0);
+		int standaloneClickOffset = standaloneUsagePos + "$data.".length() + 1;
+		int nestedUsagePos = usageContent.indexOf("$data.pdf_data.full_name");
+		assertTrue("Использование $data.pdf_data.full_name не найдено", nestedUsagePos >= 0);
+		int nestedClickOffset = nestedUsagePos + "$data.".length() + 1;
+
+		String autoContent = readFile(autoFile);
+		ru.artlebedev.parser3.index.P3HashEntry completionEntry =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).findCompletionHashKeyEntry(
+						"data",
+						"pdf_data",
+						new ru.artlebedev.parser3.visibility.P3ScopeContext(getProject(), usageFile, standaloneClickOffset).getMethodSearchFiles(),
+						usageFile,
+						standaloneClickOffset
+				);
+		assertTrue("Completion-entry для pdf_data должен вести к тому же источнику $item.pdf_data, entry=" + completionEntry,
+				isHashEntryInsidePattern(completionEntry, autoFile, autoContent, "$item.pdf_data"));
+
+		myFixture.configureFromExistingVirtualFile(usageFile);
+		myFixture.getEditor().getCaretModel().moveToOffset(standaloneClickOffset);
+
+		PsiElement[] standaloneTargets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), standaloneClickOffset);
+		myFixture.getEditor().getCaretModel().moveToOffset(nestedClickOffset);
+		PsiElement[] nestedTargets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), nestedClickOffset);
+
+		assertTrue("Реальный источник $item.pdf_data в auto.p не найден",
+				autoContent.contains("$item.pdf_data"));
+		int wrongDynamicSourcePos = usageContent.indexOf("$data.[$fields.piece]");
+		assertTrue("Нерелевантный динамический ключ $data.[$fields.piece] не найден", wrongDynamicSourcePos >= 0);
+
+		boolean foundStandaloneRealSource = hasTargetInsidePattern(standaloneTargets, autoFile, autoContent, "$item.pdf_data");
+		boolean foundStandaloneWrongDynamicSource = hasTargetInRange(
+				standaloneTargets,
+				usageFile,
+				wrongDynamicSourcePos,
+				wrongDynamicSourcePos + "$data.[$fields.piece]".length()
+		);
+		boolean foundNestedRealSource = hasTargetInsidePattern(nestedTargets, autoFile, autoContent, "$item.pdf_data");
+		boolean foundNestedWrongDynamicSource = hasTargetInRange(
+				nestedTargets,
+				usageFile,
+				wrongDynamicSourcePos,
+				wrongDynamicSourcePos + "$data.[$fields.piece]".length()
+		);
+
+		assertTrue("Standalone hash-key pdf_data должен вести к источнику $item.pdf_data из результата метода, targets="
+						+ describeTargets(standaloneTargets),
+				foundStandaloneRealSource);
+		assertFalse("Standalone hash-key pdf_data не должен переходить на динамический ключ $data.[$fields.piece], targets="
+						+ describeTargets(standaloneTargets),
+				foundStandaloneWrongDynamicSource);
+		assertTrue("Nested hash-key pdf_data должен вести к источнику $item.pdf_data из результата метода, targets="
+						+ describeTargets(nestedTargets),
+				foundNestedRealSource);
+		assertFalse("Nested hash-key pdf_data не должен переходить на динамический ключ $data.[$fields.piece], targets="
+						+ describeTargets(nestedTargets),
+				foundNestedWrongDynamicSource);
+	}
+
+	public void testHashKeyNavigation_afterSelectingCompletionItemNavigatesToCompletionSource() {
+		try {
+			setDocumentRoot("www");
+		} catch (java.io.IOException e) {
+			throw new AssertionError("Не удалось настроить document_root для обезличенного fixture", e);
+		}
+		replaceParser3FileInDir("www/auto.p",
+				"@auto[]\n" +
+						"\n" +
+						"@getProfileCompletionNavigationData[][locals]\n" +
+						"$item[^hash::sql{\n" +
+						"\tselect id, pdf_data from items\n" +
+						"}]\n" +
+						"^if(!$item){^return[$result]}\n" +
+						"$item[^item.at[first]]\n" +
+						"^if(def $item.pdf_data){\n" +
+						"\t$item.pdf_data[^json:parse[^taint[as-is][$item.pdf_data]]]\n" +
+						"}{\n" +
+						"\t$item.pdf_data[^hash::create[]]\n" +
+						"}\n" +
+						"$res[\n" +
+						"\t$.item[$item]\n" +
+						"]\n" +
+						"$result[$res]\n");
+		createParser3FileInDir("www/profile_completion_navigation.p",
+				"@profile[][locals]\n" +
+						"$data[$dataBundle.item]\n" +
+						"^if($form:save){\n" +
+						"\t$MAIN:dataBundle[^getProfileCompletionNavigationData[]]\n" +
+						"\t$data[$dataBundle.item]\n" +
+						"}\n" +
+						"$data.pdf_da<caret>\n");
+
+		com.intellij.openapi.vfs.VirtualFile usageFile = myFixture.findFileInTempDir("www/profile_completion_navigation.p");
+		assertNotNull("Файл использования не найден", usageFile);
+		com.intellij.openapi.vfs.VirtualFile autoFile = myFixture.findFileInTempDir("www/auto.p");
+		assertNotNull("auto.p не найден", autoFile);
+
+		myFixture.configureFromExistingVirtualFile(usageFile);
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.testFramework.IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		com.intellij.testFramework.PlatformTestUtil.dispatchAllEventsInIdeEventQueue();
+		myFixture.complete(com.intellij.codeInsight.completion.CompletionType.BASIC);
+		com.intellij.codeInsight.lookup.LookupElement[] elements = myFixture.getLookupElements();
+		if (elements == null || java.util.Arrays.stream(elements).noneMatch(e -> "pdf_data".equals(e.getLookupString()))) {
+			com.intellij.testFramework.IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+			com.intellij.testFramework.PlatformTestUtil.dispatchAllEventsInIdeEventQueue();
+			myFixture.complete(com.intellij.codeInsight.completion.CompletionType.BASIC);
+			elements = myFixture.getLookupElements();
+		}
+		assertNotNull("Completion должен показать ключи для $data.", elements);
+		com.intellij.codeInsight.lookup.LookupElement pdfData = java.util.Arrays.stream(elements)
+				.filter(e -> "pdf_data".equals(e.getLookupString()))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Completion должен содержать pdf_data, есть: " +
+				java.util.Arrays.stream(elements)
+						.map(com.intellij.codeInsight.lookup.LookupElement::getLookupString)
+						.collect(java.util.stream.Collectors.toList()), pdfData);
+		myFixture.getLookup().setCurrentItem(pdfData);
+		myFixture.finishLookup(com.intellij.codeInsight.lookup.Lookup.NORMAL_SELECT_CHAR);
+
+		String usageContent = myFixture.getEditor().getDocument().getText();
+		int usagePos = usageContent.indexOf("$data.pdf_data");
+		assertTrue("После выбора completion в документе должен быть $data.pdf_data, текст:\n" + usageContent,
+				usagePos >= 0);
+		int clickOffset = usagePos + "$data.".length() + 1;
+		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
+		java.util.List<com.intellij.openapi.vfs.VirtualFile> visibleFiles =
+				new ru.artlebedev.parser3.visibility.P3ScopeContext(getProject(), usageFile, clickOffset).getMethodSearchFiles();
+		ru.artlebedev.parser3.index.P3HashEntry completionEntry =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).findCompletionHashKeyEntry(
+						"data", "pdf_data", visibleFiles, usageFile, clickOffset);
+
+		String autoContent = readFile(autoFile);
+		assertTrue("Completion-entry для pdf_data должен вести к источнику, из которого показан ключ",
+				isHashEntryInsidePattern(completionEntry, autoFile, autoContent, "$item.pdf_data"));
+
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), clickOffset);
+
+		assertTrue("После выбора completion Ctrl+click по pdf_data должен вести к источнику $item.pdf_data, targets="
+						+ describeTargets(targets),
+				hasTargetInsidePattern(targets, autoFile, autoContent, "$item.pdf_data"));
+	}
+
+	public void testHashKeyCompletion_methodResultKeepsNestedReadChainAfterRealParentSource() {
+		try {
+			setDocumentRoot("www");
+		} catch (java.io.IOException e) {
+			throw new AssertionError("Не удалось настроить document_root для обезличенного fixture", e);
+		}
+		replaceParser3FileInDir("www/auto.p",
+				"@auto[]\n" +
+						"\n" +
+						"@getData[][locals]\n" +
+						"$item[^hash::sql{\n" +
+						"\tselect id, payload from items\n" +
+						"}]\n" +
+						"^if(!$item){^return[$result]}\n" +
+						"$item[^item.at[first]]\n" +
+						"^if(def $item.payload){\n" +
+						"\t$item.payload[^json:parse[^taint[as-is][$item.payload]]]\n" +
+						"}{\n" +
+						"\t$item.payload[^hash::create[]]\n" +
+						"}\n" +
+						"$res[\n" +
+						"\t$.item[$item]\n" +
+						"]\n" +
+						"$result[$res]\n");
+		createParser3FileInDir("www/profile_completion_nested_source.p",
+				"@profile[][locals]\n" +
+						"$data[$dataBundle.item]\n" +
+						"^if($form:save){\n" +
+						"\t$MAIN:dataBundle[^getData[]]\n" +
+						"\t$data[$dataBundle.item]\n" +
+						"}\n" +
+						"$label[$data.payload.name]\n" +
+						"$data.payload.<caret>\n");
+
+		com.intellij.openapi.vfs.VirtualFile usageFile = myFixture.findFileInTempDir("www/profile_completion_nested_source.p");
+		assertNotNull("Файл использования не найден", usageFile);
+
+		myFixture.configureFromExistingVirtualFile(usageFile);
+		myFixture.complete(com.intellij.codeInsight.completion.CompletionType.BASIC);
+		com.intellij.codeInsight.lookup.LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Completion должен показать вложенные ключи для $data.payload.", elements);
+		java.util.List<String> completions = java.util.Arrays.stream(elements)
+				.map(com.intellij.codeInsight.lookup.LookupElement::getLookupString)
+				.collect(java.util.stream.Collectors.toList());
+
+		assertTrue("Completion для $data.payload. должен сохранить synthetic nested key name, есть: " + completions,
+				completions.contains("name"));
+		assertEquals("name не должен дублироваться в completion: " + completions,
+				1,
+				java.util.Collections.frequency(completions, "name"));
+		com.intellij.codeInsight.lookup.Lookup lookup = myFixture.getLookup();
+		assertNotNull("Lookup должен быть активен для $data.payload.", lookup);
+		assertNotNull("Первый пункт lookup должен быть выбран", lookup.getCurrentItem());
+		assertEquals("Первый пункт lookup должен совпадать с текущим выбранным элементом",
+				elements[0],
+				lookup.getCurrentItem());
+
+		int caretOffset = myFixture.getCaretOffset();
+		ru.artlebedev.parser3.index.P3HashEntry completionEntry =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).findCompletionHashKeyEntry(
+						"data.payload",
+						"name",
+						new ru.artlebedev.parser3.visibility.P3ScopeContext(getProject(), usageFile, caretOffset).getMethodSearchFiles(),
+						usageFile,
+						caretOffset
+				);
+		assertNotNull("Completion-entry для name должен быть тем же источником, из которого показан ключ", completionEntry);
+		assertTrue("name из read-chain должен остаться synthetic entry, entry=" + completionEntry,
+				completionEntry.syntheticReadChain);
+	}
+
+	public void testHashKeyNavigation_getterResultLocalTableAliasTargetsValueSource() {
+		try {
+			setDocumentRoot("www");
+		} catch (java.io.IOException e) {
+			throw new AssertionError("Не удалось настроить document_root для обезличенного fixture", e);
+		}
+		replaceParser3FileInDir("www/auto.p",
+				"$t[^test::create[]]\n" +
+						"$info[$t.info]\n" +
+						"^if(def $info.status){\n" +
+						"\t$info.zoom.uid_or_url\n" +
+						"}\n" +
+						"\n" +
+						"@CLASS\n" +
+						"test\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[data]\n" +
+						"$self.data[$data]\n" +
+						"\n" +
+						"@GET_info[]\n" +
+						"$result[\n" +
+						"\t$.id(1)\n" +
+						"\t$.status[error]\n" +
+						"]\n" +
+						"^if(!$result.id){^return[$result]}\n" +
+						"$zoom[^table::sql{\n" +
+						"\tselect\n" +
+						"\t\tid as uid_or_url\n" +
+						"\tfrom\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"^if(!$zoom){\n" +
+						"\t$result.status[zoom_error]\n" +
+						"\t^return[$result]\n" +
+						"}\n" +
+						"^result.delete[status]\n" +
+						"$result.zoom[$zoom]\n");
+
+		com.intellij.openapi.vfs.VirtualFile autoFile = myFixture.findFileInTempDir("www/auto.p");
+		assertNotNull("auto.p не найден", autoFile);
+		String content = readFile(autoFile);
+		int usagePos = content.indexOf("$info.zoom.uid_or_url");
+		assertTrue("Использование $info.zoom.uid_or_url не найдено", usagePos >= 0);
+		int clickOffset = usagePos + "$info.".length() + 1;
+
+		myFixture.configureFromExistingVirtualFile(autoFile);
+		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
+
+		java.util.List<com.intellij.openapi.vfs.VirtualFile> visibleFiles =
+				new ru.artlebedev.parser3.visibility.P3ScopeContext(getProject(), autoFile, clickOffset)
+						.getVariableSearchFiles();
+		ru.artlebedev.parser3.index.P3HashEntry completionEntry =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).findCompletionHashKeyEntry(
+						"info",
+						"zoom",
+						visibleFiles,
+						autoFile,
+						clickOffset
+				);
+		assertTrue("Completion-entry для zoom должен вести к источнику значения $zoom, entry=" + completionEntry,
+				isHashEntryInsidePattern(completionEntry, autoFile, content, "$zoom[^table::sql"));
+
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), clickOffset);
+
+		int resultZoomPos = content.indexOf("$result.zoom[$zoom]");
+		assertTrue("Присваивание $result.zoom[$zoom] не найдено", resultZoomPos >= 0);
+		int deleteStatusPos = content.indexOf("^result.delete[status]");
+		assertTrue("Удаление status не найдено", deleteStatusPos >= 0);
+
+		assertTrue("Клик по $info.zoom должен вести к источнику значения $zoom, targets=" + describeTargets(targets),
+				hasTargetInsidePattern(targets, autoFile, content, "$zoom[^table::sql"));
+		assertFalse("Клик по $info.zoom не должен вести к промежуточному ключу $result.zoom[$zoom], targets="
+						+ describeTargets(targets),
+				hasTargetInRange(targets, autoFile, resultZoomPos, resultZoomPos + "$result.zoom[$zoom]".length()));
+		assertFalse("Клик по $info.zoom не должен вести к соседнему ^result.delete[status], targets="
+						+ describeTargets(targets),
+				hasTargetInRange(targets, autoFile, deleteStatusPos, deleteStatusPos + "^result.delete[status]".length()));
 	}
 
 	private void assertNestedReadChainHasNoTargets(
@@ -3382,6 +3872,65 @@ public class x7_VariableTypeTest extends Parser3TestCase {
 			result.append(':').append(target.getTextOffset()).append(" '").append(target.getText()).append("']");
 		}
 		return result.toString();
+	}
+
+	private boolean isOffsetInsidePattern(@NotNull String text, int offset, @NotNull String pattern) {
+		int from = 0;
+		while (from < text.length()) {
+			int pos = text.indexOf(pattern, from);
+			if (pos < 0) return false;
+			if (offset >= pos && offset <= pos + pattern.length()) return true;
+			from = pos + 1;
+		}
+		return false;
+	}
+
+	private boolean hasTargetInsidePattern(
+			PsiElement[] targets,
+			@NotNull com.intellij.openapi.vfs.VirtualFile file,
+			@NotNull String text,
+			@NotNull String pattern
+	) {
+		if (targets == null) return false;
+		for (PsiElement target : targets) {
+			PsiFile psiFile = target.getContainingFile();
+			if (psiFile == null || psiFile.getVirtualFile() == null) continue;
+			if (psiFile.getVirtualFile().equals(file)
+					&& isOffsetInsidePattern(text, target.getTextOffset(), pattern)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private boolean isHashEntryInsidePattern(
+			ru.artlebedev.parser3.index.P3HashEntry entry,
+			@NotNull com.intellij.openapi.vfs.VirtualFile file,
+			@NotNull String text,
+			@NotNull String pattern
+	) {
+		if (entry == null || entry.file == null || !entry.file.equals(file)) return false;
+		return isOffsetInsidePattern(text, entry.offset, pattern);
+	}
+
+	private boolean hasTargetInRange(
+			PsiElement[] targets,
+			@NotNull com.intellij.openapi.vfs.VirtualFile file,
+			int startOffset,
+			int endOffset
+	) {
+		if (targets == null) return false;
+		for (PsiElement target : targets) {
+			PsiFile psiFile = target.getContainingFile();
+			if (psiFile == null || psiFile.getVirtualFile() == null) continue;
+			int targetOffset = target.getTextOffset();
+			if (psiFile.getVirtualFile().equals(file)
+					&& targetOffset >= startOffset
+					&& targetOffset <= endOffset) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

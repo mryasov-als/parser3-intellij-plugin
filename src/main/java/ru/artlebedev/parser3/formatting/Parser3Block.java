@@ -52,6 +52,7 @@ final class Parser3Block extends AbstractBlock {
 		static void setLevels(@NotNull List<LineInfo> lines) {
 
 			List<Integer> stack = new ArrayList<>();
+			List<Character> stackKinds = new ArrayList<>();
 			int indentLevel = 0;
 			boolean inTableBlock = false;
 			int tableReturnLevel = 0;
@@ -138,17 +139,19 @@ final class Parser3Block extends AbstractBlock {
 				}
 				for(int n=0;n<tagCloseLeading;n++){
 					if (!stack.isEmpty()){
-						int open = stack.remove(stack.size()-1);
+						int open = popIndentFrame(stack, stackKinds);
 						if (open < lineLevel) lineLevel = open;
 					}
 					indentLevel = stack.size();
 				}
 				for(int n=0;n<tagOpen;n++){
-					stack.add(lineLevel);
+					pushIndentFrame(stack, stackKinds, lineLevel, '<');
 					indentLevel = stack.size();
 				}
 				for(int n=0;n<tagCloseNormal;n++){
-					if (!stack.isEmpty()) stack.remove(stack.size()-1);
+					if (!stack.isEmpty()) {
+						popIndentFrame(stack, stackKinds);
+					}
 				}
 
 
@@ -175,7 +178,7 @@ final class Parser3Block extends AbstractBlock {
 						if (!foundLeadingClose) {
 							foundLeadingClose = true;
 							if (!stack.isEmpty()) {
-								int openLevel = stack.remove(stack.size() - 1);
+								int openLevel = popIndentFrame(stack, stackKinds);
 								if (openLevel < lineLevel) {
 									lineLevel = openLevel;
 								}
@@ -209,7 +212,7 @@ final class Parser3Block extends AbstractBlock {
 					if (textLeadingClose > 0) {
 						leadingCloseCount = textLeadingClose;
 						if (!stack.isEmpty()) {
-							int openLevel = stack.remove(stack.size() - 1);
+							int openLevel = popIndentFrame(stack, stackKinds);
 							if (openLevel < lineLevel) {
 								lineLevel = openLevel;
 							}
@@ -218,6 +221,10 @@ final class Parser3Block extends AbstractBlock {
 						}
 						indentLevel = stack.size();
 					}
+				}
+
+				if (startsWithParserArgumentSeparator(txt) && isInsideParserArgumentList(stackKinds) && lineLevel > 0) {
+					lineLevel--;
 				}
 
 				// REM-блок: не трогаем отступы строк внутри ^rem{ ... }
@@ -273,6 +280,7 @@ final class Parser3Block extends AbstractBlock {
 					boolean inSingleQuote = false;
 					boolean inDoubleQuote = false;
 					int depth = 0; // Глубина вложенности скобок — внутри вложенных скобки не считаем
+					char openingKind = 0;
 
 					for (int i = 0; i < txt.length(); i++) {
 						char c = txt.charAt(i);
@@ -301,6 +309,7 @@ final class Parser3Block extends AbstractBlock {
 						if (c == '{' || c == '(' || c == '[') {
 							if (depth == 0) {
 								balance++;
+								openingKind = c;
 							}
 							depth++;
 						} else if (c == '}' || c == ')' || c == ']') {
@@ -322,11 +331,11 @@ final class Parser3Block extends AbstractBlock {
 
 					// Применяем к стеку
 					if (balance > 0) {
-						stack.add(currentLevel);
+						pushIndentFrame(stack, stackKinds, currentLevel, openingKind == 0 ? '?' : openingKind);
 						currentLevel = currentLevel + 1;
 					} else if (balance < 0) {
 						if (!stack.isEmpty()) {
-							stack.remove(stack.size() - 1);
+							popIndentFrame(stack, stackKinds);
 						}
 						currentLevel = stack.isEmpty() ? 0 : stack.get(stack.size() - 1) + 1;
 					}
@@ -341,6 +350,45 @@ final class Parser3Block extends AbstractBlock {
 				}
 
 			}
+		}
+
+		private static void pushIndentFrame(
+				@NotNull List<Integer> stack,
+				@NotNull List<Character> stackKinds,
+				int level,
+				char kind
+		) {
+			stack.add(level);
+			stackKinds.add(kind);
+		}
+
+		private static int popIndentFrame(@NotNull List<Integer> stack, @NotNull List<Character> stackKinds) {
+			if (!stackKinds.isEmpty()) {
+				stackKinds.remove(stackKinds.size() - 1);
+			}
+			return stack.remove(stack.size() - 1);
+		}
+
+		private static boolean isInsideParserArgumentList(@NotNull List<Character> stackKinds) {
+			if (stackKinds.isEmpty()) {
+				return false;
+			}
+			char kind = stackKinds.get(stackKinds.size() - 1);
+			return kind == '[' || kind == '(';
+		}
+
+		private static boolean startsWithParserArgumentSeparator(@Nullable String text) {
+			if (text == null || text.isEmpty()) {
+				return false;
+			}
+			for (int i = 0; i < text.length(); i++) {
+				char c = text.charAt(i);
+				if (c == ' ' || c == '\t') {
+					continue;
+				}
+				return c == ';';
+			}
+			return false;
 		}
 
 
@@ -585,6 +633,18 @@ final class Parser3Block extends AbstractBlock {
 			return -1;
 		}
 
+		static int findPasteIndentAnchorIndex(@NotNull java.util.List<LineInfo> lines, @NotNull TextRange range) {
+			int firstInRange = findFirstLineInRange(lines, range);
+			if (firstInRange < 0) {
+				return -1;
+			}
+			LineInfo firstLine = lines.get(firstInRange);
+			if (!rangeStartsInsideLeadingIndent(firstLine, range)) {
+				return -1;
+			}
+			return firstInRange;
+		}
+
 
 		static int computeIndentColumnsForLine(
 				@NotNull java.util.List<LineInfo> lines,
@@ -726,6 +786,24 @@ final class Parser3Block extends AbstractBlock {
 			}
 
 			// Здесь: строка полностью внутри выделения.
+			// Для paste в строку с существующим отступом сохраняем этот отступ как базу диапазона.
+			int pasteAnchorIndex = findPasteIndentAnchorIndex(lines, formattingRange);
+			if (pasteAnchorIndex >= 0) {
+				LineInfo anchor = lines.get(pasteAnchorIndex);
+				int anchorUnits;
+				if (useTabs) {
+					anchorUnits = Math.max(anchor.originalLevel, 0);
+				} else {
+					anchorUnits = Math.max(anchor.originalLevel, 0) / Math.max(indentSize, 1);
+				}
+				int anchorLevel = Math.max(anchor.level, 0);
+				int childLevel = Math.max(li.level, 0);
+				int deltaUnits = anchorUnits - anchorLevel;
+				int childUnits = childLevel + deltaUnits;
+				int resultColumns = childUnits * indentSize;
+				return Math.max(resultColumns, 0);
+			}
+
 			// Ищем частично выделенную строку (заголовок блока) и считаем отступ относительно неё.
 			int headerIndex = findPartialHeaderIndex(lines, formattingRange);
 			if (headerIndex < 0) {

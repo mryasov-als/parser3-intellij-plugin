@@ -46,11 +46,19 @@ public final class P3EffectiveScopeService {
 	public @NotNull Map<VirtualFile, Boolean> buildInheritedMainLocalsMap(
 			@NotNull List<VirtualFile> orderedVisibleFiles
 	) {
+		return buildInheritedMainLocalsMap(orderedVisibleFiles, null);
+	}
+
+	public @NotNull Map<VirtualFile, Boolean> buildInheritedMainLocalsMap(
+			@NotNull List<VirtualFile> orderedVisibleFiles,
+			VirtualFile currentFile
+	) {
 		Map<VirtualFile, Boolean> result = new LinkedHashMap<>();
 		boolean mainLocals = false;
 		for (VirtualFile visibleFile : orderedVisibleFiles) {
 			result.putIfAbsent(visibleFile, mainLocals);
-			if (hasOwnMainLocals(visibleFile)) {
+			// @OPTIONS locals текущего файла не должен превращать переменные видимых файлов в локальные.
+			if ((currentFile == null || !visibleFile.equals(currentFile)) && hasOwnMainLocals(visibleFile)) {
 				mainLocals = true;
 			}
 		}
@@ -64,7 +72,7 @@ public final class P3EffectiveScopeService {
 		List<VirtualFile> visibleFiles = P3VisibilityService.getInstance(project).getVisibleFiles(currentFile);
 		Map<VirtualFile, Integer> useOffsetMap = P3ScopeContext.buildUseOffsetMap(project, currentFile);
 		return buildInheritedMainLocalsMap(P3ScopeContext.filterPositionallyVisibleFiles(
-				visibleFiles, currentFile, useOffsetMap, cursorOffset));
+				visibleFiles, currentFile, useOffsetMap, cursorOffset), currentFile);
 	}
 
 	public boolean hasOwnMainLocals(@NotNull VirtualFile file) {
@@ -75,8 +83,9 @@ public final class P3EffectiveScopeService {
 
 	private static String readUtf8(@NotNull VirtualFile file) {
 		if (!file.isValid() || file.isDirectory()) return null;
-		com.intellij.openapi.editor.Document document = FileDocumentManager.getInstance().getDocument(file);
-		if (document != null) {
+		FileDocumentManager documentManager = FileDocumentManager.getInstance();
+		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
 			return document.getText();
 		}
 		try {

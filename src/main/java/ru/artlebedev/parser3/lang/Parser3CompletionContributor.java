@@ -41,11 +41,6 @@ import java.util.List;
 public class Parser3CompletionContributor extends CompletionContributor {
 
 	private static final double USER_TEMPLATE_PRIORITY = -1000.0;
-	private static final String[] SQL_KEYWORDS = {
-			"SELECT", "FROM", "WHERE", "AND", "OR", "ORDER", "GROUP", "BY", "HAVING", "LIMIT",
-			"JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "IN", "IS", "NOT", "NULL",
-			"AS", "INSERT", "UPDATE", "DELETE", "VALUES", "SET"
-	};
 
 	public Parser3CompletionContributor() {
 
@@ -81,7 +76,8 @@ public class Parser3CompletionContributor extends CompletionContributor {
 							return;
 						}
 
-						if (addPlainTextSqlKeywordFallback(parameters, result)) {
+						if (addHostSqlKeywordFallback(parameters, result, text, offset)
+								|| addPlainTextSqlKeywordFallback(parameters, result)) {
 							return;
 						}
 
@@ -92,13 +88,20 @@ public class Parser3CompletionContributor extends CompletionContributor {
 						boolean dollarVariableDotContext =
 								ru.artlebedev.parser3.completion.P3CompletionUtils
 										.isDollarVariableDotCompletionContext(text, offset);
+						boolean dollarVariablePrefixContext =
+								ru.artlebedev.parser3.completion.P3CompletionUtils
+										.isDollarVariablePrefixCompletionContext(text, offset);
 						boolean explicitCompletion = !parameters.isAutoPopup();
 						boolean suppressExplicitUserTemplates =
 								ru.artlebedev.parser3.completion.P3VariableInsertHandler
 										.consumeVariableDotAutoPopupUserTemplateSuppression(parameters.getEditor());
 						boolean caretMethodDotContext = isCaretMethodDotContext(text, offset);
 						boolean explicitUserTemplatesAdded = false;
-						if (explicitCompletion && !suppressExplicitUserTemplates && !dollarVariableDotContext && !caretMethodDotContext) {
+						if (explicitCompletion
+								&& !suppressExplicitUserTemplates
+								&& !dollarVariablePrefixContext
+								&& !dollarVariableDotContext
+								&& !caretMethodDotContext) {
 							fillUserTemplates(result.withPrefixMatcher(""), null);
 							explicitUserTemplatesAdded = true;
 						}
@@ -106,7 +109,7 @@ public class Parser3CompletionContributor extends CompletionContributor {
 						ru.artlebedev.parser3.completion.P3CompletionUtils.addBooleanLiteralCompletionsIfNeeded(text, offset, result);
 
 						if (dollarVariableDotContext) {
-							if (explicitCompletion && !suppressExplicitUserTemplates) {
+							if (explicitCompletion && !suppressExplicitUserTemplates && result.getPrefixMatcher().getPrefix().isEmpty()) {
 								fillUserTemplates(result.withPrefixMatcher(""), null);
 							}
 							return;
@@ -187,7 +190,7 @@ public class Parser3CompletionContributor extends CompletionContributor {
 						if (!hasCaret && !hasDot) {
 							if (!isInBuiltinClassPropContext(linePrefix)) {
 								// Если в строке есть $ — показываем только шаблоны с prefix "$"
-								if (!explicitUserTemplatesAdded) {
+								if (!explicitUserTemplatesAdded && !dollarVariablePrefixContext) {
 									boolean hasDollar = linePrefix.indexOf('$') != -1;
 									fillUserTemplates(result, hasDollar ? "$" : null);
 								}
@@ -271,13 +274,23 @@ public class Parser3CompletionContributor extends CompletionContributor {
 			return false;
 		}
 
-		CompletionResultSet sqlResult = ru.artlebedev.parser3.completion.P3CompletionUtils.makeCaseInsensitive(result);
-		for (String keyword : SQL_KEYWORDS) {
-			sqlResult.addElement(PrioritizedLookupElement.withPriority(
-					LookupElementBuilder.create(keyword).withBoldness(true),
-					50.0
-			));
+		ru.artlebedev.parser3.completion.P3CompletionUtils.addSqlKeywordCompletions(result, hostText, hostOffset);
+		return true;
+	}
+
+	private static boolean addHostSqlKeywordFallback(
+			@NotNull CompletionParameters parameters,
+			@NotNull CompletionResultSet result,
+			@NotNull CharSequence text,
+			int offset
+	) {
+		if (parameters.getEditor().getDocument() instanceof DocumentWindow) {
+			return false;
 		}
+		if (!ru.artlebedev.parser3.completion.P3CompletionUtils.isSqlKeywordAutoPopupContext(text, offset)) {
+			return false;
+		}
+		ru.artlebedev.parser3.completion.P3CompletionUtils.addSqlKeywordCompletions(result, text, offset);
 		return true;
 	}
 

@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.index;
 
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.util.indexing.*;
 import com.intellij.util.io.DataExternalizer;
 import com.intellij.util.io.EnumeratorStringDescriptor;
@@ -31,11 +32,25 @@ import java.util.regex.Pattern;
  * - $var[^json:parse[...]] — статические методы встроенных классов
  *
  * Ключ: имя переменной (без $)
- * Значение: список VariableTypeInfo (offset, className)
+ * Значение: список VariableRecord (offset, className)
  */
-public final class P3VariableFileIndex extends FileBasedIndexExtension<String, List<P3VariableFileIndex.VariableTypeInfo>> {
+public final class P3VariableFileIndex extends FileBasedIndexExtension<String, List<P3VariableFileIndex.VariableRecord>> {
 
-	public static final ID<String, List<VariableTypeInfo>> NAME = ID.create("parser3.variables");
+	public static final ID<String, List<VariableRecord>> NAME = ID.create("parser3.variables");
+
+	// Документация Parser3 3.5.0: ^file:list всегда возвращает table
+	// с этими колонками. Опция $.stat(true) только заполняет size/cdate/mdate/adate,
+	// но не меняет набор колонок.
+	public static final String COLUMN_SHAPE_FILE_LIST = "file:list";
+	private static final List<String> FILE_LIST_COLUMNS = List.of("name", "dir", "size", "cdate", "mdate", "adate");
+	private static final Map<String, String> FILE_LIST_COLUMN_DESCRIPTIONS = Map.of(
+			"name", "имя файла",
+			"dir", "признак директории",
+			"size", "размер файла",
+			"cdate", "дата создания",
+			"mdate", "дата изменения",
+			"adate", "дата доступа"
+	);
 
 	// Паттерн 1: Конструктор пользовательского класса $var[^ClassName::method]
 	// Имя класса с большой буквы
@@ -110,7 +125,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	/**
 	 * Информация о типе переменной
 	 */
-	public static final class VariableTypeInfo {
+	public static final class VariableRecord {
 		public final int offset;                      // Смещение в файле
 		public final @NotNull String className;       // Имя класса (тип переменной) или METHOD_CALL_MARKER
 		public final @Nullable String ownerClass;     // Класс-владелец (null = MAIN)
@@ -120,8 +135,9 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		public final @Nullable String varPrefix;      // Префикс переменной: "self." или "MAIN:" или null
 		public final boolean isLocal;                 // true если переменная локальна в своём методе (@OPTIONS locals, [locals], [varName])
 		public final @Nullable List<String> columns;  // Колонки таблицы (для table::create{col1\tcol2})
+		public final @Nullable String columnShape;    // Источник фиксированного набора колонок, например file:list
 		public final @Nullable String sourceVarKey;   // Ключ переменной-источника (для table::create[$var] — копирование)
-		public final @Nullable java.util.Map<String, HashEntryInfo> hashKeys; // Ключи хеша (для hash-литералов)
+		public final @Nullable java.util.Map<String, P3HashEntry> hashKeys; // Ключи хеша (для hash-литералов)
 		public final @Nullable java.util.List<String> hashSourceVars; // Переменные-источники ключей ($data2[$data $.key[...]])
 		public final boolean isAdditive; // true for $data.key[...], ^data.add[...]
 
@@ -132,81 +148,92 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		public static final String METHOD_CALL_MARKER = "@METHOD_CALL@";
 		public final @Nullable String receiverVarKey;
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod) {
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod) {
 			this(offset, className, ownerClass, ownerMethod, null, null, null, false, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod, @Nullable String methodName) {
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod, @Nullable String methodName) {
 			this(offset, className, ownerClass, ownerMethod, methodName, null, null, false, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod, @Nullable String methodName, @Nullable String targetClassName) {
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod, @Nullable String methodName, @Nullable String targetClassName) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, null, false, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, false, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
 								@Nullable List<String> columns) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, columns, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
 								@Nullable List<String> columns, @Nullable String sourceVarKey) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, columns, sourceVarKey, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
 								@Nullable List<String> columns, @Nullable String sourceVarKey,
-								@Nullable java.util.Map<String, HashEntryInfo> hashKeys) {
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, columns, sourceVarKey, hashKeys, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
 								@Nullable List<String> columns, @Nullable String sourceVarKey,
-								@Nullable java.util.Map<String, HashEntryInfo> hashKeys,
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
 								@Nullable java.util.List<String> hashSourceVars) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal, columns, sourceVarKey, hashKeys, hashSourceVars, false);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
 								@Nullable List<String> columns, @Nullable String sourceVarKey,
-								@Nullable java.util.Map<String, HashEntryInfo> hashKeys,
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
 								@Nullable java.util.List<String> hashSourceVars, boolean isAdditive) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal,
 					columns, sourceVarKey, hashKeys, hashSourceVars, isAdditive, null);
 		}
 
-		public VariableTypeInfo(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
 								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
 								@Nullable List<String> columns, @Nullable String sourceVarKey,
-								@Nullable java.util.Map<String, HashEntryInfo> hashKeys,
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
+								@Nullable java.util.List<String> hashSourceVars, boolean isAdditive,
+								@Nullable String receiverVarKey) {
+			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal,
+					columns, null, sourceVarKey, hashKeys, hashSourceVars, isAdditive, receiverVarKey);
+		}
+
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
+								@Nullable List<String> columns, @Nullable String columnShape, @Nullable String sourceVarKey,
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
 								@Nullable java.util.List<String> hashSourceVars, boolean isAdditive,
 								@Nullable String receiverVarKey) {
 			this.offset = offset;
 			this.className = className;
 			this.ownerClass = normalizeOwnerClass(ownerClass, varPrefix);
-			this.ownerMethod = ownerMethod;
-			this.methodName = methodName;
-			this.targetClassName = targetClassName;
-			this.receiverVarKey = receiverVarKey;
-			this.varPrefix = varPrefix;
+			this.ownerMethod = normalizeEmptyToNull(ownerMethod);
+			this.methodName = normalizeEmptyToNull(methodName);
+			this.targetClassName = normalizeEmptyToNull(targetClassName);
+			this.receiverVarKey = normalizeEmptyToNull(receiverVarKey);
+			this.varPrefix = normalizeEmptyToNull(varPrefix);
 			this.isLocal = isLocal;
 			this.columns = columns;
-			this.sourceVarKey = sourceVarKey;
+			this.columnShape = normalizeEmptyToNull(columnShape);
+			this.sourceVarKey = normalizeEmptyToNull(sourceVarKey);
 			this.hashKeys = (hashKeys != null && hashKeys.isEmpty()) ? null : hashKeys;
 			this.hashSourceVars = (hashSourceVars != null && hashSourceVars.isEmpty()) ? null : hashSourceVars;
 			this.isAdditive = isAdditive;
@@ -218,7 +245,11 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		) {
 			// $MAIN:name всегда пишет в MAIN, даже если физически находится внутри @CLASS.
 			if ("MAIN:".equals(varPrefix)) return null;
-			return ownerClass;
+			return normalizeEmptyToNull(ownerClass);
+		}
+
+		private static @Nullable String normalizeEmptyToNull(@Nullable String value) {
+			return value == null || value.isEmpty() ? null : value;
 		}
 
 		/**
@@ -253,7 +284,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		public boolean equals(Object o) {
 			if (this == o) return true;
 			if (o == null || getClass() != o.getClass()) return false;
-			VariableTypeInfo that = (VariableTypeInfo) o;
+			VariableRecord that = (VariableRecord) o;
 			return offset == that.offset &&
 					isLocal == that.isLocal &&
 					className.equals(that.className) &&
@@ -264,6 +295,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					java.util.Objects.equals(receiverVarKey, that.receiverVarKey) &&
 					java.util.Objects.equals(varPrefix, that.varPrefix) &&
 					java.util.Objects.equals(columns, that.columns) &&
+					java.util.Objects.equals(columnShape, that.columnShape) &&
 					java.util.Objects.equals(sourceVarKey, that.sourceVarKey) &&
 					java.util.Objects.equals(hashKeys, that.hashKeys) &&
 					java.util.Objects.equals(hashSourceVars, that.hashSourceVars);
@@ -271,17 +303,17 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 		@Override
 		public int hashCode() {
-			return java.util.Objects.hash(offset, className, ownerClass, ownerMethod, methodName, targetClassName, receiverVarKey, varPrefix, isLocal, columns, sourceVarKey, hashKeys, hashSourceVars);
+			return java.util.Objects.hash(offset, className, ownerClass, ownerMethod, methodName, targetClassName, receiverVarKey, varPrefix, isLocal, columns, columnShape, sourceVarKey, hashKeys, hashSourceVars);
 		}
 
 		@Override
 		public String toString() {
-			return "VariableTypeInfo{offset=" + offset + ", className='" + className +
+			return "VariableRecord{offset=" + offset + ", className='" + className +
 					"', ownerClass='" + ownerClass + "', ownerMethod='" + ownerMethod +
 					"', methodName='" + methodName + "', targetClassName='" + targetClassName +
 					"', receiverVarKey='" + receiverVarKey +
 					"', varPrefix='" + varPrefix + "', isLocal=" + isLocal +
-					"', columns=" + columns + ", sourceVarKey='" + sourceVarKey +
+					"', columns=" + columns + ", columnShape='" + columnShape + "', sourceVarKey='" + sourceVarKey +
 					"', hashKeys=" + (hashKeys != null ? hashKeys.keySet() : "null") +
 					", hashSourceVars=" + hashSourceVars + "}";
 		}
@@ -289,13 +321,13 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 	@NotNull
 	@Override
-	public ID<String, List<VariableTypeInfo>> getName() {
+	public ID<String, List<VariableRecord>> getName() {
 		return NAME;
 	}
 
 	@NotNull
 	@Override
-	public DataIndexer<String, List<VariableTypeInfo>, FileContent> getIndexer() {
+	public DataIndexer<String, List<VariableRecord>, FileContent> getIndexer() {
 		return inputData -> {
 			String text = inputData.getContentAsText().toString();
 			// Бинарный файл — не индексируем
@@ -465,6 +497,10 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			@NotNull String separator,
 			@Nullable String encloser
 	) {
+		content = decodeTableCreateHeaderEscapes(content);
+		separator = decodeTableCreateHeaderEscapes(separator);
+		if (encloser != null) encloser = decodeTableCreateHeaderEscapes(encloser);
+
 		// Извлекаем первую строку до \n или конца
 		int lineEnd = 0;
 		while (lineEnd < content.length()) {
@@ -490,6 +526,45 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		}
 
 		return columns.isEmpty() ? null : columns;
+	}
+
+	private static @NotNull String decodeTableCreateHeaderEscapes(@NotNull String value) {
+		if (value.indexOf('^') < 0) return value;
+
+		StringBuilder result = new StringBuilder(value.length());
+		for (int i = 0; i < value.length(); i++) {
+			char ch = value.charAt(i);
+			if (ch != '^' || i + 1 >= value.length()) {
+				result.append(ch);
+				continue;
+			}
+
+			char next = value.charAt(i + 1);
+			if (next == '^') {
+				result.append('^');
+				i++;
+				continue;
+			}
+
+			if (next == '#' && i + 3 < value.length()) {
+				int code = parseTwoDigitHex(value, i + 2);
+				if (code >= 0) {
+					result.append((char) code);
+					i += 3;
+					continue;
+				}
+			}
+
+			result.append(ch);
+		}
+		return result.toString();
+	}
+
+	private static int parseTwoDigitHex(@NotNull String value, int offset) {
+		int hi = Character.digit(value.charAt(offset), 16);
+		int lo = Character.digit(value.charAt(offset + 1), 16);
+		if (hi < 0 || lo < 0) return -1;
+		return hi * 16 + lo;
 	}
 
 	private static @NotNull String extractTableCreateSeparator(@NotNull String text, int pos, int textLen) {
@@ -579,13 +654,15 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			return cachedColumns == SQL_COLUMNS_NULL ? null : cachedColumns;
 		}
 
-		String cleaned = sqlContent.trim();
-		if (containsParser3InSql(sqlContent)) {
+		String sqlWithoutComments = stripSqlColumnComments(sqlContent);
+		String cleaned = sqlWithoutComments.trim();
+		if (containsParser3InSql(sqlWithoutComments)) {
 			cleaned = ru.artlebedev.parser3.injector.Parser3TextCleaner.cleanSqlContent(
-					sqlContent,
+					sqlWithoutComments,
 					ru.artlebedev.parser3.injector.Parser3TextCleaner.SqlCleanMode.FAST_INDEXING
 			).trim();
 		}
+		cleaned = stripSqlColumnComments(cleaned).trim();
 
 		// Если весь SQL обёрнут в скобки: (SELECT ... UNION ...) — разворачиваем
 		if (cleaned.startsWith("(")) {
@@ -633,6 +710,97 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		List<String> result = columns.isEmpty() ? null : List.copyOf(columns);
 		SQL_COLUMNS_CACHE.put(sqlContent, result != null ? result : SQL_COLUMNS_NULL);
 		return result;
+	}
+
+	private static @NotNull String stripSqlColumnComments(@NotNull String sqlContent) {
+		if (sqlContent.indexOf('#') < 0 && sqlContent.indexOf("^rem") < 0) return sqlContent;
+
+		StringBuilder result = new StringBuilder(sqlContent.length());
+		boolean inSingleQuote = false;
+		boolean inDoubleQuote = false;
+		boolean inBacktick = false;
+
+		for (int i = 0; i < sqlContent.length(); i++) {
+			char ch = sqlContent.charAt(i);
+			if (inSingleQuote) {
+				result.append(ch);
+				if (ch == '\'' && (i + 1 >= sqlContent.length() || sqlContent.charAt(i + 1) != '\'')) {
+					inSingleQuote = false;
+				} else if (ch == '\'' && i + 1 < sqlContent.length() && sqlContent.charAt(i + 1) == '\'') {
+					result.append(sqlContent.charAt(i + 1));
+					i++;
+				}
+				continue;
+			}
+			if (inDoubleQuote) {
+				result.append(ch);
+				if (ch == '"') inDoubleQuote = false;
+				continue;
+			}
+			if (inBacktick) {
+				result.append(ch);
+				if (ch == '`') inBacktick = false;
+				continue;
+			}
+
+			if (ch == '\'') {
+				inSingleQuote = true;
+				result.append(ch);
+				continue;
+			}
+			if (ch == '"') {
+				inDoubleQuote = true;
+				result.append(ch);
+				continue;
+			}
+			if (ch == '`') {
+				inBacktick = true;
+				result.append(ch);
+				continue;
+			}
+
+			int remEnd = findSqlRemCommentEnd(sqlContent, i);
+			if (remEnd > i) {
+				i = remEnd - 1;
+				continue;
+			}
+
+			if (ch == '#' && !ru.artlebedev.parser3.lexer.Parser3LexerUtils.isEscapedByCaret(sqlContent, i)) {
+				while (i < sqlContent.length() && sqlContent.charAt(i) != '\n' && sqlContent.charAt(i) != '\r') {
+					i++;
+				}
+				if (i < sqlContent.length()) {
+					result.append(sqlContent.charAt(i));
+				}
+				continue;
+			}
+
+			result.append(ch);
+		}
+		return result.toString();
+	}
+
+	private static int findSqlRemCommentEnd(@NotNull String text, int start) {
+		if (!text.startsWith("^rem", start) || ru.artlebedev.parser3.lexer.Parser3LexerUtils.isEscapedByCaret(text, start)) {
+			return -1;
+		}
+
+		int pos = start + 4;
+		while (pos < text.length() && Character.isWhitespace(text.charAt(pos))) pos++;
+		if (pos >= text.length()) return -1;
+
+		char open = text.charAt(pos);
+		int end = -1;
+		if (open == '{') {
+			end = ru.artlebedev.parser3.lexer.Parser3LexerUtils.findMatchingBrace(text, pos, text.length());
+		} else if (open == '[') {
+			end = ru.artlebedev.parser3.lexer.Parser3LexerUtils.findMatchingSquareBracket(text, pos, text.length());
+		} else if (open == '(') {
+			end = findMatchingParen(text, pos);
+		}
+
+		if (end < pos) return -1;
+		return end + 1;
 	}
 
 	private static boolean containsParser3InSql(@NotNull String sqlContent) {
@@ -916,7 +1084,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	private static void indexPattern(
 			String text,
 			Pattern pattern,
-			Map<String, List<VariableTypeInfo>> result,
+			Map<String, List<VariableRecord>> result,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries,
 			boolean checkBuiltin
@@ -957,7 +1125,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 				sourceVarKey = cr.sourceVarKey;
 			}
 
-			VariableTypeInfo info = new VariableTypeInfo(offset, className, ownerClass, ownerMethod, null, null, prefix, isLocal, columns, sourceVarKey);
+			VariableRecord info = new VariableRecord(offset, className, ownerClass, ownerMethod, null, null, prefix, isLocal, columns, sourceVarKey);
 
 			result.computeIfAbsent(indexKey, k -> new ArrayList<>())
 					.add(info);
@@ -1018,7 +1186,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	 */
 	private static void indexStaticMethods(
 			String text,
-			Map<String, List<VariableTypeInfo>> result,
+			Map<String, List<VariableRecord>> result,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries
 	) {
@@ -1055,17 +1223,25 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			// Ключ индекса: префикс + имя переменной
 			String indexKey = buildIndexKey(prefix, varName);
 
-			// Парсим колонки (table:sql → table с колонками из SQL)
+			// Для table-результатов есть два источника колонок:
+			// 1. Документированные builtin-методы вроде file:list, где набор колонок фиксирован.
+			// 2. Собственный синтаксис table:* — table:sql/table:create, где колонки нужно разобрать из аргументов.
 			List<String> columns = null;
+			String columnShape = null;
 			String sourceVarKey = null;
 			if ("table".equals(returnType)) {
-				// Передаём позицию имени класса (group 3), а не $ (matcher.start())
-				ColumnsResult cr = extractColumnsResult(text, matcher.start(3), "table");
-				columns = cr.columns;
-				sourceVarKey = cr.sourceVarKey;
+				columns = getStaticMethodReturnColumns(className, methodName);
+				columnShape = getStaticMethodReturnColumnShape(className, methodName);
+				if (columns == null && "table".equalsIgnoreCase(className)) {
+					// Передаём позицию имени класса (group 3), а не $ (matcher.start())
+					ColumnsResult cr = extractColumnsResult(text, matcher.start(3), "table");
+					columns = cr.columns;
+					sourceVarKey = cr.sourceVarKey;
+				}
 			}
 
-			VariableTypeInfo info = new VariableTypeInfo(offset, returnType, ownerClass, ownerMethod, null, null, prefix, isLocal, columns, sourceVarKey);
+			VariableRecord info = new VariableRecord(offset, returnType, ownerClass, ownerMethod,
+					null, null, prefix, isLocal, columns, columnShape, sourceVarKey, null, null, false, null);
 
 			result.computeIfAbsent(indexKey, k -> new ArrayList<>())
 					.add(info);
@@ -1158,6 +1334,43 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	}
 
 	/**
+	 * Возвращает документированные колонки для статических builtin-методов.
+	 * Здесь должны быть только методы с фиксированным table-shape, который не зависит от аргументов.
+	 */
+	static @Nullable List<String> getStaticMethodReturnColumns(String className, String methodName) {
+		switch (className.toLowerCase(java.util.Locale.ROOT)) {
+			case "file":
+				if ("list".equals(methodName)) {
+					return new ArrayList<>(FILE_LIST_COLUMNS);
+				}
+				break;
+		}
+
+		return null;
+	}
+
+	static @Nullable String getStaticMethodReturnColumnShape(String className, String methodName) {
+		if ("file".equalsIgnoreCase(className) && "list".equals(methodName)) {
+			return COLUMN_SHAPE_FILE_LIST;
+		}
+		return null;
+	}
+
+	public static @Nullable String getColumnDescription(@Nullable String columnShape, @NotNull String columnName) {
+		if (COLUMN_SHAPE_FILE_LIST.equals(columnShape)) {
+			return FILE_LIST_COLUMN_DESCRIPTIONS.get(columnName);
+		}
+		return null;
+	}
+
+	public static @Nullable String inferDocumentedColumnShape(@Nullable List<String> columns) {
+		if (FILE_LIST_COLUMNS.equals(columns)) {
+			return COLUMN_SHAPE_FILE_LIST;
+		}
+		return null;
+	}
+
+	/**
 	 * Определяет тип встроенного конструктора ^class::method.
 	 * Возвращает null, если нужен обычный тип класса.
 	 */
@@ -1188,7 +1401,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	 */
 	private static void indexUserMethodCalls(
 			String text,
-			Map<String, List<VariableTypeInfo>> result,
+			Map<String, List<VariableRecord>> result,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries
 	) {
@@ -1224,9 +1437,9 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			String indexKey = buildIndexKey(prefix, varName);
 
 			// Создаём запись с маркером METHOD_CALL
-			VariableTypeInfo info = new VariableTypeInfo(
+			VariableRecord info = new VariableRecord(
 					offset,
-					VariableTypeInfo.METHOD_CALL_MARKER,
+					VariableRecord.METHOD_CALL_MARKER,
 					ownerClass,
 					ownerMethod,
 					methodName,
@@ -1278,7 +1491,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	 */
 	private static void indexUserClassStaticMethods(
 			String text,
-			Map<String, List<VariableTypeInfo>> result,
+			Map<String, List<VariableRecord>> result,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries
 	) {
@@ -1305,9 +1518,9 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			String indexKey = buildIndexKey(prefix, varName);
 
 			// Создаём запись с маркером METHOD_CALL и targetClassName
-			VariableTypeInfo info = new VariableTypeInfo(
+			VariableRecord info = new VariableRecord(
 					offset,
-					VariableTypeInfo.METHOD_CALL_MARKER,
+					VariableRecord.METHOD_CALL_MARKER,
 					ownerClass,
 					ownerMethod,
 					methodName,
@@ -1328,14 +1541,14 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	 */
 	private static void indexAllVarAssignments(
 			String text,
-			Map<String, List<VariableTypeInfo>> result,
+			Map<String, List<VariableRecord>> result,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries
 	) {
 		// Собираем множество offset'ов уже проиндексированных записей
 		Set<Integer> existingOffsets = new HashSet<>();
-		for (List<VariableTypeInfo> infos : result.values()) {
-			for (VariableTypeInfo info : infos) {
+		for (List<VariableRecord> infos : result.values()) {
+			for (VariableRecord info : infos) {
 				existingOffsets.add(info.offset);
 			}
 		}
@@ -1363,7 +1576,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 			String indexKey = buildIndexKey(prefix, varName);
 
-			VariableTypeInfo info = new VariableTypeInfo(offset, UNKNOWN_TYPE, ownerClass, ownerMethod, null, null, prefix, isLocal);
+			VariableRecord info = new VariableRecord(offset, UNKNOWN_TYPE, ownerClass, ownerMethod, null, null, prefix, isLocal);
 
 			result.computeIfAbsent(indexKey, k -> new ArrayList<>())
 					.add(info);
@@ -1378,12 +1591,12 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 	@NotNull
 	@Override
-	public DataExternalizer<List<VariableTypeInfo>> getValueExternalizer() {
+	public DataExternalizer<List<VariableRecord>> getValueExternalizer() {
 		return new DataExternalizer<>() {
 			@Override
-			public void save(@NotNull DataOutput out, List<VariableTypeInfo> value) throws IOException {
+			public void save(@NotNull DataOutput out, List<VariableRecord> value) throws IOException {
 				out.writeInt(value.size());
-				for (VariableTypeInfo info : value) {
+				for (VariableRecord info : value) {
 					out.writeInt(info.offset);
 					out.writeUTF(info.className);
 					out.writeUTF(info.ownerClass != null ? info.ownerClass : "");
@@ -1403,10 +1616,12 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					} else {
 						out.writeInt(0);
 					}
+					// Источник фиксированных колонок (например, file:list) нужен для подсказок в popup.
+					out.writeUTF(info.columnShape != null ? info.columnShape : "");
 					// Ключ переменной-источника (для table::create[$var])
 					out.writeUTF(info.sourceVarKey != null ? info.sourceVarKey : "");
 					// Ключи хеша (для hash-литералов)
-					HashEntryInfo.writeMap(out, info.hashKeys);
+					P3HashEntry.writeMap(out, info.hashKeys);
 					// Переменные-источники ключей хеша ($data2[$data $.key[...]])
 					if (info.hashSourceVars != null) {
 						out.writeInt(info.hashSourceVars.size());
@@ -1420,9 +1635,9 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			}
 
 			@Override
-			public List<VariableTypeInfo> read(@NotNull DataInput in) throws IOException {
+			public List<VariableRecord> read(@NotNull DataInput in) throws IOException {
 				int size = in.readInt();
-				List<VariableTypeInfo> result = new ArrayList<>(size);
+				List<VariableRecord> result = new ArrayList<>(size);
 				for (int i = 0; i < size; i++) {
 					int offset = in.readInt();
 					String className = in.readUTF();
@@ -1443,10 +1658,12 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 							columns.add(in.readUTF());
 						}
 					}
+					// Источник фиксированных колонок
+					String columnShape = in.readUTF();
 					// Ключ переменной-источника
 					String sourceVarKey = in.readUTF();
 					// Ключи хеша (для hash-литералов)
-					java.util.Map<String, HashEntryInfo> hashKeys = HashEntryInfo.readMap(in);
+					java.util.Map<String, P3HashEntry> hashKeys = P3HashEntry.readMap(in);
 					// Переменные-источники ключей хеша
 					int srcCount = in.readInt();
 					java.util.List<String> hashSourceVars = null;
@@ -1456,7 +1673,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 							hashSourceVars.add(in.readUTF());
 						}
 					}
-					result.add(new VariableTypeInfo(
+					result.add(new VariableRecord(
 							offset,
 							className,
 							ownerClass.isEmpty() ? null : ownerClass,
@@ -1466,6 +1683,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 							varPrefix.isEmpty() ? null : varPrefix,
 							isLocal,
 							columns,
+							columnShape.isEmpty() ? null : columnShape,
 							sourceVarKey.isEmpty() ? null : sourceVarKey,
 							hashKeys,
 							hashSourceVars,
@@ -1485,8 +1703,8 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	 *
 	 * Логика ИДЕНТИЧНА getIndexer() — единый источник истины.
 	 */
-	public static Map<String, List<VariableTypeInfo>> parseVariablesFromText(@NotNull String text) {
-		Map<String, List<VariableTypeInfo>> result = new HashMap<>();
+	public static Map<String, List<VariableRecord>> parseVariablesFromText(@NotNull String text) {
+		Map<String, List<VariableRecord>> result = new HashMap<>();
 
 		try {
 			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries =
@@ -1504,9 +1722,199 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		return result;
 	}
 
+	public static @NotNull P3VariableParser.ParseResult parseVariablesAndOperationsFromText(@NotNull String text) {
+		try {
+			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries =
+					ru.artlebedev.parser3.utils.Parser3ClassUtils.findClassBoundaries(text);
+			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries =
+					ru.artlebedev.parser3.utils.Parser3ClassUtils.findMethodBoundaries(text, classBoundaries);
+			return P3VariableParser.parseWithOperations(text, classBoundaries, methodBoundaries);
+		} catch (Exception e) {
+			System.out.println("[P3VariableFileIndex] Error parsing variables and operations from text");
+			e.printStackTrace();
+			return new P3VariableParser.ParseResult(
+					java.util.Collections.emptyMap(),
+					java.util.Collections.emptyList()
+			);
+		}
+	}
+
+	/**
+	 * Парсит Parser3-compatible operations из текста файла напрямую.
+	 * Это общий вход для актуального Document и будущего индексного adapter-а.
+	 */
+	public static @NotNull List<P3ParserOperation> parseOperationsFromText(@NotNull String text) {
+		try {
+			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries =
+					ru.artlebedev.parser3.utils.Parser3ClassUtils.findClassBoundaries(text);
+			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries =
+					ru.artlebedev.parser3.utils.Parser3ClassUtils.findMethodBoundaries(text, classBoundaries);
+			return P3VariableParser.parseOperations(text, classBoundaries, methodBoundaries);
+		} catch (Exception e) {
+			System.out.println("[P3VariableFileIndex] Error parsing operations from text");
+			e.printStackTrace();
+			return java.util.Collections.emptyList();
+		}
+	}
+
+	/**
+	 * Парсит occurrences из актуального текста.
+	 * Operations являются основным слоем, VariableRecord добавляет индексный shape.
+	 */
+	public static List<P3VariableOccurrence> parseOccurrencesFromText(@NotNull String text) {
+		Map<String, List<VariableRecord>> variables = parseVariablesFromText(text);
+		List<P3ParserOperation> operations = parseOperationsFromText(text);
+		return buildOccurrencesFromOperations(operations, variables, null);
+	}
+
+	public static List<P3VariableOccurrence> buildOccurrencesFromOperations(
+			@NotNull List<P3ParserOperation> operations,
+			@NotNull Map<String, List<VariableRecord>> variables,
+			@Nullable VirtualFile file
+	) {
+		List<P3VariableOccurrence> result = new ArrayList<>();
+		Set<VariableInfoKey> usedCompatibilityInfos = new HashSet<>();
+		for (P3ParserOperation operation : operations) {
+			CompatibilityInfo compatibilityInfo = findCompatibilityInfoForOperation(operation, variables);
+			if (compatibilityInfo != null) {
+				usedCompatibilityInfos.add(new VariableInfoKey(compatibilityInfo.varKey, compatibilityInfo.info.offset));
+			}
+			String varKey = occurrenceVarKey(operation, compatibilityInfo);
+			result.add(P3VariableOccurrence.fromOperation(
+					operation,
+					varKey,
+					compatibilityInfo != null ? compatibilityInfo.info : null,
+					file
+			));
+			if (operation instanceof P3IteratorBindingOperation iteratorOperation) {
+				P3VariableOccurrence valueBinding = P3VariableOccurrence.fromIteratorValueBinding(iteratorOperation, file);
+				if (valueBinding != null) {
+					result.add(valueBinding);
+				}
+			}
+		}
+		for (Map.Entry<String, List<VariableRecord>> entry : variables.entrySet()) {
+			for (VariableRecord info : entry.getValue()) {
+				VariableInfoKey key = new VariableInfoKey(entry.getKey(), info.offset);
+				if (usedCompatibilityInfos.contains(key)) {
+					continue;
+				}
+				result.add(P3VariableOccurrence.fromVariableRecord(entry.getKey(), info, file));
+			}
+		}
+		result.sort(java.util.Comparator.comparingInt(occurrence -> occurrence.offset));
+		return result;
+	}
+
+	public static List<P3VariableOccurrence> buildOccurrencesFromVariables(
+			@NotNull Map<String, List<VariableRecord>> variables
+	) {
+		return buildOccurrencesFromVariables(variables, null);
+	}
+
+	public static List<P3VariableOccurrence> buildOccurrencesFromVariables(
+			@NotNull Map<String, List<VariableRecord>> variables,
+			@Nullable VirtualFile file
+	) {
+		List<P3VariableOccurrence> result = new ArrayList<>();
+		for (Map.Entry<String, List<VariableRecord>> entry : variables.entrySet()) {
+			for (VariableRecord info : entry.getValue()) {
+				result.add(P3VariableOccurrence.fromVariableRecord(entry.getKey(), info, file));
+			}
+		}
+		result.sort(java.util.Comparator.comparingInt(occurrence -> occurrence.offset));
+		return result;
+	}
+
+	private static @NotNull String occurrenceVarKey(
+			@NotNull P3ParserOperation operation,
+			@Nullable CompatibilityInfo compatibilityInfo
+	) {
+		if (compatibilityInfo != null) {
+			return compatibilityInfo.varKey;
+		}
+		return operation.root;
+	}
+
+	private static @Nullable CompatibilityInfo findCompatibilityInfoForOperation(
+			@NotNull P3ParserOperation operation,
+			@NotNull Map<String, List<VariableRecord>> variables
+	) {
+		CompatibilityInfo best = null;
+		for (Map.Entry<String, List<VariableRecord>> entry : variables.entrySet()) {
+			for (VariableRecord info : entry.getValue()) {
+				if (info.offset != operation.startOffset) {
+					continue;
+				}
+				CompatibilityInfo candidate = new CompatibilityInfo(entry.getKey(), info);
+				if (best == null || isBetterCompatibilityInfo(operation, candidate, best)) {
+					best = candidate;
+				}
+			}
+		}
+		return best;
+	}
+
+	private static boolean isBetterCompatibilityInfo(
+			@NotNull P3ParserOperation operation,
+			@NotNull CompatibilityInfo candidate,
+			@NotNull CompatibilityInfo current
+	) {
+		if (operation.root.equals(candidate.varKey) && !operation.root.equals(current.varKey)) {
+			return true;
+		}
+		if (operation.root.equals(current.varKey) && !operation.root.equals(candidate.varKey)) {
+			return false;
+		}
+		if (candidate.varKey.equals(operation.root)
+				&& candidate.info.hashKeys != null
+				&& current.info.hashKeys == null) {
+			return true;
+		}
+		return candidate.varKey.length() > current.varKey.length();
+	}
+
+	private static final class CompatibilityInfo {
+		final @NotNull String varKey;
+		final @NotNull VariableRecord info;
+
+		CompatibilityInfo(
+				@NotNull String varKey,
+				@NotNull VariableRecord info
+		) {
+			this.varKey = varKey;
+			this.info = info;
+		}
+	}
+
+	private static final class VariableInfoKey {
+		final @NotNull String varKey;
+		final int offset;
+
+		VariableInfoKey(
+				@NotNull String varKey,
+				int offset
+		) {
+			this.varKey = varKey;
+			this.offset = offset;
+		}
+
+		@Override
+		public boolean equals(Object object) {
+			if (this == object) return true;
+			if (!(object instanceof VariableInfoKey that)) return false;
+			return offset == that.offset && varKey.equals(that.varKey);
+		}
+
+		@Override
+		public int hashCode() {
+			return java.util.Objects.hash(varKey, offset);
+		}
+	}
+
 	@Override
 	public int getVersion() {
-		return 45; // v45: $MAIN:* внутри @CLASS индексируется как MAIN-переменная
+		return 55; // v55: вложенные array-мутации не индексируют имя системного метода как hash key
 	}
 
 	@Override

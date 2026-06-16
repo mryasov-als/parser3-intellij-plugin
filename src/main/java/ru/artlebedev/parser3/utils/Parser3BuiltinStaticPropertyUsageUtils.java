@@ -154,6 +154,9 @@ public final class Parser3BuiltinStaticPropertyUsageUtils {
 			int cursorOffset
 	) {
 		if (cursorOffset < propertyStart || cursorOffset > propertyEnd) {
+			if (cursorOffset > propertyEnd && cursorOffset <= findPropertyTailEnd(text, propertyEnd)) {
+				return true;
+			}
 			return false;
 		}
 		if (cursorOffset < text.length()) {
@@ -169,5 +172,47 @@ public final class Parser3BuiltinStaticPropertyUsageUtils {
 			}
 		}
 		return false;
+	}
+
+	private static int findPropertyTailEnd(@NotNull CharSequence text, int offset) {
+		if (offset >= text.length() || text.charAt(offset) != '.') {
+			return offset;
+		}
+		int i = offset + 1;
+		int roundDepth = 0;
+		int squareDepth = 0;
+		int curlyDepth = 0;
+		while (i < text.length()) {
+			char ch = text.charAt(i);
+			if (ch == '(') {
+				roundDepth++;
+			} else if (ch == ')') {
+				if (roundDepth == 0 && squareDepth == 0 && curlyDepth == 0) {
+					break;
+				}
+				if (roundDepth > 0) roundDepth--;
+			} else if (ch == '[') {
+				squareDepth++;
+			} else if (ch == ']') {
+				if (roundDepth == 0 && squareDepth == 0 && curlyDepth == 0) {
+					break;
+				}
+				if (squareDepth > 0) squareDepth--;
+			} else if (ch == '{') {
+				curlyDepth++;
+			} else if (ch == '}') {
+				if (roundDepth == 0 && squareDepth == 0 && curlyDepth == 0) {
+					break;
+				}
+				if (curlyDepth > 0) curlyDepth--;
+			} else if (Character.isWhitespace(ch)
+					&& roundDepth == 0
+					&& squareDepth == 0
+					&& curlyDepth == 0) {
+				break;
+			}
+			i++;
+		}
+		return i;
 	}
 }

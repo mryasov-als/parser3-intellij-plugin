@@ -2,21 +2,27 @@ package ru.artlebedev.parser3;
 
 import com.intellij.codeInsight.completion.CompletionType;
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction;
+import com.intellij.codeInsight.lookup.Lookup;
 import com.intellij.codeInsight.lookup.LookupElement;
+import com.intellij.codeInsight.lookup.LookupManager;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiDocumentManager;
 import ru.artlebedev.parser3.index.P3MethodDocTypeResolver;
 import ru.artlebedev.parser3.index.P3ResolvedValue;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
+import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
 import ru.artlebedev.parser3.visibility.P3VisibilityService;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class x12_var_HashArrayTest extends Parser3TestCase {
@@ -174,6 +180,19 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 	}
 
 	// === 1: Simple hash literals ===
+
+	public void testEscapedSemicolonInScalarStringDoesNotInferArray() {
+		String content = "@main[]\n" +
+				"$prompt[1^;2]\n" +
+				"$prompt\n";
+
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed = P3VariableFileIndex.parseVariablesFromText(content);
+		assertNotNull("Переменная prompt должна быть распознана", parsed.get("prompt"));
+
+		P3VariableFileIndex.VariableRecord info = parsed.get("prompt").get(parsed.get("prompt").size() - 1);
+		assertEquals("Экранированная точка с запятой не должна превращать строку в array",
+				"string", info.className);
+	}
 
 	public void testHash_simple_nestedTable() {
 		List<String> c = doComplete("h1.p",
@@ -494,6 +513,74 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 
 		assertTrue("Динамический key $result.[$key].value[...] должен дать wildcard-подсказку value: " + c,
 				c.contains("value"));
+	}
+
+	public void testMethodResultInference_resultBuiltinObjectCallsDoNotBecomeHashKeys() {
+		List<String> c = doComplete("method_result_builtin_object_calls_do_not_become_hash_keys.p",
+				"@main[]\n" +
+						"# реальный кейс обезличенного fixture auto.p: методы hash не должны становиться ключами результата\n" +
+						"$item[^Item::create[]]\n" +
+						"$data[^item.getData[]]\n" +
+						"$data.<caret>\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Item\n" +
+						"\n" +
+						"@create[]\n" +
+						"\n" +
+						"@getData[]\n" +
+						"$result[^hash::create[]]\n" +
+						"$result.real_key[value]\n" +
+						"^result.foreach[;value]{\n" +
+						"\t$value.inner_key[1]\n" +
+						"}\n" +
+						"^result.contains[real_key]{\n" +
+						"}\n");
+
+		assertTrue("Настоящий ключ из результата метода должен остаться видимым: " + c,
+				c.contains("real_key"));
+		assertFalse("Вызов встроенного ^result.foreach[...] не должен становиться hash key результата: " + c,
+				c.contains("foreach"));
+		assertFalse("Вызов встроенного ^result.contains[...] не должен становиться hash key результата: " + c,
+				c.contains("contains"));
+	}
+
+	public void testMethodResultInference_allBuiltinCallsDoNotBecomeHashKeys() {
+		Set<String> builtinMethodNames = new LinkedHashSet<>();
+		for (Parser3BuiltinMethods.CaretConstructor method : Parser3BuiltinMethods.getAllMethodsMeta()) {
+			builtinMethodNames.add(method.callable.name);
+		}
+		for (Parser3BuiltinMethods.CaretConstructor method : Parser3BuiltinMethods.getAllSystemMethodsMeta()) {
+			builtinMethodNames.add(method.callable.name);
+		}
+		StringBuilder methodCalls = new StringBuilder();
+		for (String methodName : builtinMethodNames) {
+			methodCalls.append("^result.").append(methodName).append("[]\n");
+		}
+
+		List<String> c = doComplete("method_result_all_builtin_calls_do_not_become_hash_keys.p",
+				"@main[]\n" +
+						"# все встроенные вызовы на result не должны становиться ключами результата\n" +
+						"$item[^Item::create[]]\n" +
+						"$data[^item.getData[]]\n" +
+						"$data.<caret>\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Item\n" +
+						"\n" +
+						"@create[]\n" +
+						"\n" +
+						"@getData[]\n" +
+						"$result[^hash::create[]]\n" +
+						"$result.real_key[value]\n" +
+						methodCalls);
+
+		assertTrue("Настоящий ключ из результата метода должен остаться видимым: " + c,
+				c.contains("real_key"));
+		for (String methodName : builtinMethodNames) {
+			assertFalse("Встроенный вызов ^result." + methodName + "[...] не должен становиться hash key результата: " + c,
+					c.contains(methodName));
+		}
 	}
 
 	public void testMethodResultInference_resultDynamicIndexCopiesLocalHashValueForForeach() {
@@ -1048,11 +1135,11 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 						"\t$.tracked_id(0)\n" +
 						"\t$.work_id(0)\n" +
 						"]\n";
-		Map<String, List<P3VariableFileIndex.VariableTypeInfo>> parsed =
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed =
 				P3VariableFileIndex.parseVariablesFromText(content);
 		assertNotNull("tracked_data должен попасть в parsed variables", parsed.get("tracked_data"));
-		P3VariableFileIndex.VariableTypeInfo trackedInfo = parsed.get("tracked_data").get(0);
-		assertEquals("tracked_data должен быть method-call", P3VariableFileIndex.VariableTypeInfo.METHOD_CALL_MARKER, trackedInfo.className);
+		P3VariableFileIndex.VariableRecord trackedInfo = parsed.get("tracked_data").get(0);
+		assertEquals("tracked_data должен быть method-call", P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER, trackedInfo.className);
 		assertEquals("tracked_data method", "_get_tracked_url_data", trackedInfo.methodName);
 		assertEquals("tracked_data receiver", "self", trackedInfo.receiverVarKey);
 		assertEquals("tracked_data target class", "test", trackedInfo.targetClassName);
@@ -1165,6 +1252,107 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		assertTrue("$tracked_data. должен содержать work_id в полном кейсе: " + c, c.contains("work_id"));
 	}
 
+	public void testSelfMethodResultAssignedToNestedSelfFieldKeepsHashKeys() {
+		setSqlInjections("^self.oSql.hash");
+		String content =
+				"@CLASS\n" +
+						"session\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.user[^hash::create[]]\n" +
+						"$self.user.worker[^self.getWorker[]]\n" +
+						"$self.user.worker.<caret>\n" +
+						"\n" +
+						"@getWorker[][locals]\n" +
+						"$result[^hash::create[]]\n" +
+						"$w[^self.oSql.hash{\n" +
+						"\tSELECT\n" +
+						"\t\tw.id,\n" +
+						"\t\tw.id,\n" +
+						"\t\tw.login,\n" +
+						"\t\tw.name\n" +
+						"\tFROM\n" +
+						"\t\tusers AS w\n" +
+						"}]\n" +
+						"$w[^w.at[first]]\n" +
+						"^if($w){\n" +
+						"\t$w.email[test@example.com]\n" +
+						"}\n" +
+						"$result[$w]\n" +
+						"$result.email\n";
+		createParser3FileInDir("self_method_result_nested_self_field_keeps_hash_keys.p", content);
+		VirtualFile vf = myFixture.findFileInTempDir("self_method_result_nested_self_field_keeps_hash_keys.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+		P3VariableIndex.ChainResolveInfo chainInfo = P3VariableIndex.getInstance(getProject()).resolveEffectiveChain(
+				"self.user.worker",
+				List.of(vf),
+				vf,
+				myFixture.getCaretOffset());
+		assertNotNull("$self.user.worker должен резолвиться через общий resolver", chainInfo);
+		assertNotNull("$self.user.worker должен иметь hashKeys", chainInfo.hashKeys);
+		assertTrue("$self.user.worker resolver должен видеть email: " + chainInfo.hashKeys.keySet(),
+				chainInfo.hashKeys.containsKey("email"));
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> c = elements == null ? List.of() : Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("$self.user.worker. должен видеть id из результата ^self.getWorker[]: " + c, c.contains("id"));
+		assertTrue("$self.user.worker. должен видеть login из результата ^self.getWorker[]: " + c, c.contains("login"));
+		assertTrue("$self.user.worker. должен видеть name из результата ^self.getWorker[]: " + c, c.contains("name"));
+		assertTrue("$self.user.worker. должен видеть email из additive-ключа результата ^self.getWorker[]: " + c, c.contains("email"));
+		assertEquals("email не должен дублироваться: " + c, 1, Collections.frequency(c, "email"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				c.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testMethodResultDynamicRekeyFromForeachValueKeepsRowFields() {
+		String content =
+				"@main[]\n" +
+						"$persons[^get_persons[\n" +
+						"\t$.key_field[id]\n" +
+						"]]\n" +
+						"$persons.0.<caret>\n" +
+						"\n" +
+						"@get_persons[setting][locals]\n" +
+						"$p[^hash::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tp.id,\n" +
+						"\t\tp.id,\n" +
+						"\t\tp.email,\n" +
+						"\t\tp.login\n" +
+						"\tFROM\n" +
+						"\t\tusers AS p\n" +
+						"}]\n" +
+						"$result[$p]\n" +
+						"^if(def $setting.key_field){\n" +
+						"\t$result[^hash::create[]]\n" +
+						"\t^p.foreach[k;v]{\n" +
+						"\t\t$result.[$v.[$setting.key_field]][$v]\n" +
+						"\t}\n" +
+						"}\n";
+		createParser3FileInDir("method_result_dynamic_rekey_from_foreach_value_keeps_row_fields.p", content);
+		VirtualFile vf = myFixture.findFileInTempDir("method_result_dynamic_rekey_from_foreach_value_keeps_row_fields.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> c = elements == null ? List.of() : Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("$persons.0. должен видеть email после перекладки $result через dynamic key: " + c,
+				c.contains("email"));
+		assertTrue("$persons.0. должен видеть login после перекладки $result через dynamic key: " + c,
+				c.contains("login"));
+		assertEquals("email не должен дублироваться после перекладки $result: " + c,
+				1, Collections.frequency(c, "email"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				c.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
 	public void testJsonParseReadChainAddsRootHashKey() {
 		// реальный минимальный кейс json:parse + read-chain foreach completion.
 		String content =
@@ -1175,7 +1363,7 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 						"\n" +
 						"}\n" +
 						"$ids.li<caret> — нет \"list\" в автокомплите";
-		Map<String, List<P3VariableFileIndex.VariableTypeInfo>> parsed =
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed =
 				P3VariableFileIndex.parseVariablesFromText(content.replace("<caret>", ""));
 		assertTrue("Парсер должен добавить ключ list из ^ids.list.foreach: " + parsed.get("ids"),
 				parsed.get("ids").stream().anyMatch(info -> info.hashKeys != null && info.hashKeys.containsKey("list")));
@@ -1350,12 +1538,12 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		List<VirtualFile> visibleFiles = P3VisibilityService.getInstance(getProject()).getVisibleFiles(vf);
 		P3VariableIndex variableIndex = P3VariableIndex.getInstance(getProject());
 		P3MethodDocTypeResolver methodResolver = P3MethodDocTypeResolver.getInstance(getProject());
-		Map<String, List<P3VariableFileIndex.VariableTypeInfo>> parsed = P3VariableFileIndex.parseVariablesFromText(content);
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed = P3VariableFileIndex.parseVariablesFromText(content);
 
 		assertEquals("receiver class", "test",
 				variableIndex.findVariableClassInFiles("test", visibleFiles, vf, content.length()));
 		assertNotNull("parsed aaa", parsed.get("aaa"));
-		assertEquals("parsed aaa raw class", P3VariableFileIndex.VariableTypeInfo.METHOD_CALL_MARKER,
+		assertEquals("parsed aaa raw class", P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER,
 				parsed.get("aaa").get(parsed.get("aaa").size() - 1).className);
 
 		P3ResolvedValue methodResult = methodResolver.getMethodResolvedResult("method", "test", visibleFiles);
@@ -1366,7 +1554,7 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 
 		P3VariableIndex.VisibleVariable aaa = variableIndex.findVariable("aaa", visibleFiles, vf, content.length());
 		assertNotNull("$aaa variable", aaa);
-		assertEquals("$aaa raw class", P3VariableFileIndex.VariableTypeInfo.METHOD_CALL_MARKER, aaa.className);
+		assertEquals("$aaa raw class", P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER, aaa.className);
 		assertEquals("$aaa method name", "method", aaa.methodName);
 		assertEquals("$aaa receiver", "test", aaa.receiverVarKey);
 		P3ResolvedValue resolved = variableIndex.resolveValueRef(aaa, visibleFiles, vf, content.length());
@@ -1444,12 +1632,12 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		P3VariableIndex.VisibleVariable a = variableIndex.findVariable("a", visibleFiles, vf, cursorOffset);
 		assertNotNull("Переменная a должна быть найдена", a);
 		assertEquals("a должна остаться method-call marker до резолва",
-				P3VariableFileIndex.VariableTypeInfo.METHOD_CALL_MARKER, a.className);
+				P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER, a.className);
 
 		try {
 			P3ResolvedValue resolved = variableIndex.resolveValueRef(a, visibleFiles, vf, cursorOffset);
 			assertEquals("Циклический receiver должен безопасно остаться method-call marker",
-					P3VariableFileIndex.VariableTypeInfo.METHOD_CALL_MARKER, resolved.className);
+					P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER, resolved.className);
 		} catch (StackOverflowError e) {
 			fail("resolveValueRef не должен падать на взаимном цикле method-call receiver");
 			return;
@@ -1879,6 +2067,118 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		assertFalse("id NOT: " + c, c.contains("id"));
 	}
 
+	public void testDynamicHashAccessCopyKeepsNestedFieldsFromSelfConfigFields() {
+		String content =
+				"@CLASS\n" +
+						"Test\n" +
+						"\n" +
+						"@method[]\n" +
+						"$self.config[\n" +
+						"\t$.fields[\n" +
+						"\t\t$.name[\n" +
+						"\t\t\t$.type[string]\n" +
+						"\t\t\t$.title[Name]\n" +
+						"\t\t]\n" +
+						"\t\t$.enabled[\n" +
+						"\t\t\t$.type[boolean]\n" +
+						"\t\t\t$.title[Enabled]\n" +
+						"\t\t]\n" +
+						"\t]\n" +
+						"]\n" +
+						"$f[$self.config.fields]\n" +
+						"$result[\n" +
+						"\t$.row[\n" +
+						"\t\t$.name[value]\n" +
+						"\t]\n" +
+						"]\n" +
+						"^result.foreach[;v]{\n" +
+						"\t^v.foreach[name;value]{\n" +
+						"\t\t$o[$f.[$name]]\n" +
+						"\t\t$o.t<caret>\n" +
+						"\t}\n" +
+						"}\n";
+		VirtualFile vf = createParser3FileInDir("dynamic_hash_access_copy_self_config_fields.p", content);
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Completion должен вернуть поля $o из $f.[$name]", elements);
+		List<String> c = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("$o.t должен видеть type из значения $self.config.fields.*: " + c, c.contains("type"));
+		assertTrue("$o.t должен видеть title из значения $self.config.fields.*: " + c, c.contains("title"));
+		assertEquals("$o.t не должен дублировать type: " + c, 1, Collections.frequency(c, "type"));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Lookup должен оставаться открытым после completion", lookup);
+		assertSame("Первый lookup item должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
+	public void testDynamicHashAccessReadChainKeepsTypeCompletionInSiblingBranch() {
+		String content =
+				"@main[]\n" +
+						"$f[$self.config.fields]\n" +
+						"^result.foreach[;v]{\n" +
+						"\t^v.foreach[name;value]{\n" +
+						"\t\t$o[$f.[$name]]\n" +
+						"\t\t^if($o is 'hash'){\n" +
+						"\t\t\t^if(def $v.[$name]){\n" +
+						"\t\t\t\t^if($o.type eq 'boolean'){\n" +
+						"\t\t\t\t\t$v.[$name]($v.[$name] > 0)\n" +
+						"\t\t\t\t}($o.type eq 'json'){\n" +
+						"\t\t\t\t\t$v.[$name][value]\n" +
+						"\t\t\t\t}($o.type eq 'number' || $o.type eq 'sort_order'){\n" +
+						"\t\t\t\t\t$v.[$name]($v.[$name])\n" +
+						"\t\t\t\t}\n" +
+						"\t\t\t}{\n" +
+						"\t\t\t\t$o.t<caret>\n" +
+						"\t\t\t}\n" +
+						"\t\t}\n" +
+						"\t}\n" +
+						"}\n";
+		VirtualFile vf = createParser3FileInDir("dynamic_hash_access_read_chain_sibling_branch.p", content);
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Completion должен вернуть read-chain поля $o", elements);
+		List<String> c = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("$o.t должен видеть type из предыдущих read-chain обращений $o.type: " + c,
+				c.contains("type"));
+		assertEquals("$o.t не должен дублировать type: " + c, 1, Collections.frequency(c, "type"));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Lookup должен оставаться открытым после completion", lookup);
+		assertSame("Первый lookup item должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
+	public void testDynamicHashAccessRealSourceDeduplicatesSyntheticReadChainKey() {
+		String content =
+				"@main[]\n" +
+						"$f[\n" +
+						"\t$.name[\n" +
+						"\t\t$.type[string]\n" +
+						"\t\t$.title[Name]\n" +
+						"\t]\n" +
+						"]\n" +
+						"$o[$f.name]\n" +
+						"$o.type\n" +
+						"$o.t<caret>\n";
+		VirtualFile vf = createParser3FileInDir("dynamic_hash_access_real_source_deduplicates_synthetic_key.p", content);
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Completion должен вернуть поля $o из точного source", elements);
+		List<String> c = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("$o.t должен видеть type из точного source $f.name: " + c, c.contains("type"));
+		assertEquals("Точная структура $f.name и synthetic $o.type не должны дублировать type: " + c,
+				1, Collections.frequency(c, "type"));
+	}
+
 	public void testTableHashResultKeepsRowColumnsFromSqlTable() {
 		List<String> c = doComplete("table_hash_result_rows_from_sql.p",
 				"@main[]\n" +
@@ -1901,6 +2201,365 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		assertTrue("table.hash[key] должен сохранить user_id в значении строки: " + c, c.contains("user_id"));
 	}
 
+	public void testTableHashResultDynamicAliasKeepsRowColumnsAfterReadChain() {
+		String content =
+				"@main[]\n" +
+						"# обезличенный кейс errors/8.p: table.hash + at[first] + dynamic alias после read-chain\n" +
+						"$rowKey[123]\n" +
+						"$list[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid,\n" +
+						"\t\tname,\n" +
+						"\t\tcreated_at,\n" +
+						"\t\tfile_name\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$list[^list.hash[id]]\n" +
+						"$row[^list.at[first]]\n" +
+						"$list.[$rowKey].id\n" +
+						"$work[$list.[$rowKey]]\n" +
+						"$work.<caret>";
+		List<String> c = doComplete("table_hash_dynamic_alias_after_read_chain.p", content);
+
+		assertTrue("alias на table.hash[key] должен сохранить id у значения строки: " + c, c.contains("id"));
+		assertTrue("alias на table.hash[key] должен сохранить name у значения строки: " + c, c.contains("name"));
+		assertTrue("alias на table.hash[key] должен сохранить created_at у значения строки: " + c, c.contains("created_at"));
+		assertTrue("alias на table.hash[key] должен сохранить file_name у значения строки: " + c, c.contains("file_name"));
+	}
+
+	public void testLocalTableHashAliasDoesNotTakeForeignLocalWorkKeys() {
+		createParser3FileInDir("table_hash_alias_scope/www/classes/ItemPage.p",
+				"@CLASS\n" +
+						"ItemPage\n\n" +
+						"@OPTIONS\n" +
+						"locals\n\n" +
+						"@GET_work[]\n" +
+						"$work[^hash::create[]]\n" +
+						"$work.href[/items/test/]\n" +
+						"$result[$work]\n");
+		createParser3FileInDir("table_hash_alias_scope/www/auto.p",
+				"@USE\n" +
+						"/classes/ItemPage.p\n");
+
+		String content =
+				"@main[][locals]\n" +
+						"# обезличенный кейс: локальный alias строки table.hash не должен брать чужой локальный $work.href\n" +
+						"$rowKey[123]\n" +
+						"$list[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid,\n" +
+						"\t\tname,\n" +
+						"\t\tcreated_at\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$list[^list.hash[id]]\n" +
+						"$work[$list.[$rowKey]]\n" +
+						"$work.<caret>";
+		createParser3FileInDir("table_hash_alias_scope/www/admin/update.p", content);
+		VirtualFile vf = myFixture.findFileInTempDir("table_hash_alias_scope/www/admin/update.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> c = elements == null
+				? List.of()
+				: Arrays.stream(elements)
+						.map(LookupElement::getLookupString)
+						.collect(Collectors.toList());
+
+		assertTrue("локальный alias на table.hash[key] должен сохранить id: " + c, c.contains("id"));
+		assertTrue("локальный alias на table.hash[key] должен сохранить name: " + c, c.contains("name"));
+		assertTrue("локальный alias на table.hash[key] должен сохранить created_at: " + c, c.contains("created_at"));
+		assertFalse("локальный $work не должен брать href из чужого локального $work.href: " + c, c.contains("href"));
+
+		String navigationContent =
+				content.replace("$work.<caret>", "$work.href<caret>\n");
+		createParser3FileInDir("table_hash_alias_scope/www/admin/update_navigation.p", navigationContent);
+		VirtualFile navigationFile = myFixture.findFileInTempDir("table_hash_alias_scope/www/admin/update_navigation.p");
+		VirtualFile foreignFile = myFixture.findFileInTempDir("table_hash_alias_scope/www/classes/ItemPage.p");
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+		int hrefOffset = myFixture.getEditor().getCaretModel().getOffset() - "href".length();
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), hrefOffset);
+		assertTrue("у неизвестного ключа $work.href не должно быть navigation targets",
+				targets == null || targets.length == 0);
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				assertFalse("навигация $work.href не должна вести в чужой локальный $work.href",
+						target.getContainingFile() != null
+								&& foreignFile.equals(target.getContainingFile().getVirtualFile()));
+			}
+		}
+	}
+
+	public void testLocalAliasFromExternalMethodTableHashDoesNotTakeForeignLocalWorkKeys() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		createParser3FileInDir("external_table_hash_alias_scope/www/classes/ItemPage.p",
+				"@CLASS\n" +
+						"ItemPage\n\n" +
+						"@OPTIONS\n" +
+						"locals\n\n" +
+						"@GET_work[]\n" +
+						"$work[^hash::create[]]\n" +
+						"$work.href[/items/test/]\n" +
+						"$result[$work]\n");
+		createParser3FileInDir("external_table_hash_alias_scope/www/lib/list_provider.p",
+				"@get_table_list[][locals]\n" +
+						"$all[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid,\n" +
+						"\t\tname,\n" +
+						"\t\tcreated_at\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$result[$all]\n");
+		createParser3FileInDir("external_table_hash_alias_scope/www/auto.p",
+				"@USE\n" +
+						"/classes/ItemPage.p\n" +
+						"/lib/list_provider.p\n");
+
+		String content =
+				"@main[][locals]\n" +
+						"^use[../lib/list_provider.p]\n" +
+						"^use[../classes/ItemPage.p]\n" +
+						"# обезличенный кейс: внешний метод возвращает таблицу, table.hash даёт hash строк, локальный alias не должен брать чужой $work.href\n" +
+						"$rowKey[123]\n" +
+						"$list[^get_table_list[]]\n" +
+						"$list[^list.hash[id]]\n" +
+						"$list.0.\n" +
+						"$work[$list.[$rowKey]]\n" +
+						"$work.<caret>";
+		createParser3FileInDir("external_table_hash_alias_scope/www/admin/update.p", content);
+		VirtualFile vf = myFixture.findFileInTempDir("external_table_hash_alias_scope/www/admin/update.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> c = elements == null
+				? List.of()
+				: Arrays.stream(elements)
+						.map(LookupElement::getLookupString)
+						.collect(Collectors.toList());
+
+		assertTrue("alias на table.hash[key] из внешнего метода должен сохранить id: " + c, c.contains("id"));
+		assertTrue("alias на table.hash[key] из внешнего метода должен сохранить name: " + c, c.contains("name"));
+		assertTrue("alias на table.hash[key] из внешнего метода должен сохранить created_at: " + c, c.contains("created_at"));
+		assertFalse("локальный $work не должен брать href из чужого локального $work.href: " + c, c.contains("href"));
+
+		String typedContent =
+				content.replace("$work.<caret>", "$work.h<caret>\n");
+		createParser3FileInDir("external_table_hash_alias_scope/www/admin/update_typed.p", typedContent);
+		VirtualFile typedFile = myFixture.findFileInTempDir("external_table_hash_alias_scope/www/admin/update_typed.p");
+		myFixture.configureFromExistingVirtualFile(typedFile);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] typedElements = myFixture.getLookupElements();
+		List<String> typed = typedElements == null
+				? List.of()
+				: Arrays.stream(typedElements)
+						.map(LookupElement::getLookupString)
+						.collect(Collectors.toList());
+		assertFalse("набранный read-chain $work.h не должен превращать href в completion item: " + typed,
+				typed.contains("href"));
+
+		String navigationContent =
+				content.replace("$work.<caret>", "$work.href<caret>\n");
+		createParser3FileInDir("external_table_hash_alias_scope/www/admin/update_navigation.p", navigationContent);
+		VirtualFile navigationFile = myFixture.findFileInTempDir("external_table_hash_alias_scope/www/admin/update_navigation.p");
+		VirtualFile foreignFile = myFixture.findFileInTempDir("external_table_hash_alias_scope/www/classes/ItemPage.p");
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+		int hrefOffset = myFixture.getEditor().getCaretModel().getOffset() - "href".length();
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), hrefOffset);
+		assertTrue("у неизвестного ключа $work.href не должно быть navigation targets",
+				targets == null || targets.length == 0);
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				assertFalse("навигация $work.href не должна вести в чужой локальный $work.href",
+						target.getContainingFile() != null
+								&& foreignFile.equals(target.getContainingFile().getVirtualFile()));
+			}
+		}
+	}
+
+	public void testGetterResultThroughSelfStorageKeepsLocalHashShape() {
+		String getterContent =
+				"@CLASS\n" +
+						"ItemPage\n\n" +
+						"@OPTIONS\n" +
+						"locals\n\n" +
+						"@GET_work[]\n" +
+						"^if(!^self._storage.contains[work]){\n" +
+						"\t$work[^hash::create[]]\n" +
+						"\t$work.name[test_item]\n" +
+						"\t$work.href[/items/test/]\n" +
+						"\t$work.opengraph[\n" +
+						"\t\t$.image[/img/test.png]\n" +
+						"\t\t$.descr[test_descr]\n" +
+						"\t]\n" +
+						"\t$self._storage.work[$work]\n" +
+						"}\n" +
+						"$result[$self._storage.work]\n";
+		createParser3FileInDir("getter_storage_shape/www/classes/ItemPage.p", getterContent);
+		createParser3FileInDir("getter_storage_shape/www/auto.p",
+				"@USE\n" +
+						"/classes/ItemPage.p\n");
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+		VirtualFile classFile = myFixture.findFileInTempDir("getter_storage_shape/www/classes/ItemPage.p");
+		ru.artlebedev.parser3.index.P3ResolvedMethodResult methodResult =
+				P3MethodDocTypeResolver.getInstance(getProject())
+						.getMethodResolveResult("work", "ItemPage", List.of(classFile));
+		assertNotNull("resolver должен найти @GET_work", methodResult);
+		assertNotNull("resolver должен вывести hashKeys из @GET_work", methodResult.valueRef.shape.hashKeys);
+		assertTrue("shape @GET_work должен содержать name: " + methodResult.valueRef.shape.hashKeys,
+				methodResult.valueRef.shape.hashKeys.containsKey("name"));
+		assertTrue("shape @GET_work должен содержать href: " + methodResult.valueRef.shape.hashKeys,
+				methodResult.valueRef.shape.hashKeys.containsKey("href"));
+
+		List<String> c = doComplete("getter_storage_shape/www/page.p",
+				"@main[][locals]\n" +
+						"^use[/classes/ItemPage.p]\n" +
+						"$page[^ItemPage::create[]]\n" +
+						"$page.work.<caret>\n");
+
+		assertTrue("getter result через $self._storage.work должен сохранить name: " + c, c.contains("name"));
+		assertTrue("getter result через $self._storage.work должен сохранить href: " + c, c.contains("href"));
+		assertTrue("getter result через $self._storage.work должен сохранить вложенный opengraph.: " + c, c.contains("opengraph."));
+
+		List<String> selfCompletions = doComplete("getter_storage_shape_self/www/classes/ItemPage.p",
+				getterContent.replace("@GET_work[]", "@test[]\n$self.work.<caret>\n\n@GET_work[]"));
+		assertTrue("$self.work. должен видеть name из @GET_work result: " + selfCompletions,
+				selfCompletions.contains("name"));
+		assertTrue("$self.work. должен видеть href из @GET_work result: " + selfCompletions,
+				selfCompletions.contains("href"));
+		assertTrue("$self.work. должен видеть вложенный opengraph. из @GET_work result: " + selfCompletions,
+				selfCompletions.contains("opengraph."));
+	}
+
+	public void testSelfStorageAliasKeepsSelectedSqlHashRowShape() {
+		setSqlInjections("^self.oSql.hash");
+		String content =
+				"@CLASS\n" +
+						"ItemPage\n\n" +
+						"@OPTIONS\n" +
+						"locals\n\n" +
+						"@GET_work[]\n" +
+						"^if(!^self._storage.contains[work]){\n" +
+						"\t$id[1]\n" +
+						"\t$work[^self.oSql.hash{\n" +
+						"\t\tSELECT\n" +
+						"\t\t\tw.id,\n" +
+						"\t\t\tw.name,\n" +
+						"\t\t\tw.href,\n" +
+						"\t\t\tw.store_is_available\n" +
+						"\t\tFROM\n" +
+						"\t\t\titems AS w\n" +
+						"\t}]\n" +
+						"\t$work[$work.[$id]]\n" +
+						"\t$work.extra[test]\n" +
+						"\t$self._storage.work[$work]\n" +
+						"\t$self._storage.work.<caret>\n" +
+						"}\n" +
+						"$result[$self._storage.work]\n";
+		List<String> c = doComplete("self_storage_alias_selected_sql_hash_row_shape.p", content);
+
+		assertTrue("$self._storage.work. должен сохранить name из выбранной строки SQL-хеша: " + c,
+				c.contains("name"));
+		assertTrue("$self._storage.work. должен сохранить href из выбранной строки SQL-хеша: " + c,
+				c.contains("href"));
+		assertTrue("$self._storage.work. должен сохранить store_is_available из выбранной строки SQL-хеша: " + c,
+				c.contains("store_is_available"));
+		assertTrue("$self._storage.work. должен сохранить позднее поле local alias: " + c,
+				c.contains("extra"));
+	}
+
+	public void testLocalAliasFromTableHashDoesNotTakeForeignClassMethodParameterReadChainKeys() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		createParser3FileInDir("class_method_param_read_chain_scope/www/classes/ItemPage.p",
+				"@CLASS\n" +
+						"ItemPage\n\n" +
+						"@OPTIONS\n" +
+						"locals\n\n" +
+						"@getAutoTabs[work]\n" +
+						"$tabs[^hash::create[]]\n" +
+						"$tabs.0[\n" +
+						"\t$.name[overview]\n" +
+						"\t$.uri[$work.href/]\n" +
+						"]\n" +
+						"$result[$tabs]\n");
+		createParser3FileInDir("class_method_param_read_chain_scope/www/lib/list_provider.p",
+				"@get_table_list[][locals]\n" +
+						"$all[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid,\n" +
+						"\t\tname,\n" +
+						"\t\tcreated_at,\n" +
+						"\t\tfilename\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$result[$all]\n");
+		createParser3FileInDir("class_method_param_read_chain_scope/www/auto.p",
+				"@USE\n" +
+						"/classes/ItemPage.p\n" +
+						"/lib/list_provider.p\n");
+
+		String content =
+				"@main[][locals]\n" +
+						"^use[../lib/list_provider.p]\n" +
+						"^use[../classes/ItemPage.p]\n" +
+						"$rowKey[123]\n" +
+						"$list[^get_table_list[]]\n" +
+						"$list[^list.hash[id]]\n" +
+						"$work[$list.[$rowKey]]\n" +
+						"$work.<caret>\n" +
+						"$work.href\n";
+		createParser3FileInDir("class_method_param_read_chain_scope/www/admin/update.p", content);
+		VirtualFile vf = myFixture.findFileInTempDir("class_method_param_read_chain_scope/www/admin/update.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> c = elements == null
+				? List.of()
+				: Arrays.stream(elements)
+						.map(LookupElement::getLookupString)
+						.collect(Collectors.toList());
+
+		assertTrue("alias на table.hash[key] должен сохранить id: " + c, c.contains("id"));
+		assertTrue("alias на table.hash[key] должен сохранить name: " + c, c.contains("name"));
+		assertTrue("alias на table.hash[key] должен сохранить filename: " + c, c.contains("filename"));
+		assertFalse("локальный $work не должен брать href из параметра метода чужого класса: " + c,
+				c.contains("href"));
+
+		String navigationContent = content.replace("$work.<caret>", "$work.href<caret>");
+		createParser3FileInDir("class_method_param_read_chain_scope/www/admin/update_navigation.p", navigationContent);
+		VirtualFile navigationFile = myFixture.findFileInTempDir("class_method_param_read_chain_scope/www/admin/update_navigation.p");
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+		int hrefOffset = myFixture.getEditor().getCaretModel().getOffset() - "href".length();
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), hrefOffset);
+		assertTrue("у неизвестного ключа $work.href не должно быть navigation targets",
+				targets == null || targets.length == 0);
+	}
+
+	public void testStrictAliasAssignmentBlocksCurrentReadChainCompletionKey() {
+		String content =
+				"@main[][locals]\n" +
+						"# обезличенный кейс: явный alias строки хеша блокирует synthetic-ключ из текущего read-chain\n" +
+						"$rowKey[123]\n" +
+						"$list[^get_table_list[]]\n" +
+						"$list[^list.hash[id]]\n" +
+						"$work[$list.[$rowKey]]\n" +
+						"$work.h<caret>ref\n";
+		List<String> c = doComplete("strict_alias_blocks_current_read_chain_key.p", content);
+
+		assertFalse("текущий read-chain $work.href не должен сам создавать completion item после явного $work[...] alias: " + c,
+				c.contains("href"));
+	}
+
 	public void testTableHashResultExplicitValueColumnIsScalar() {
 		List<String> c = doComplete("table_hash_result_explicit_value_column_scalar.p",
 				"@main[]\n" +
@@ -1916,6 +2575,46 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 				c.contains("task_id"));
 		assertFalse("table.hash[key][column] возвращает scalar-значение и не должен показывать user_id: " + c,
 				c.contains("user_id"));
+	}
+
+	public void testTableHashResultInsideForeachFieldKeepsRowColumns() {
+		String content =
+				"@main[]\n" +
+						"# реальный минимальный кейс: table.select -> table.hash -> foreach внутри iterator-value\n" +
+						"$rows[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid,\n" +
+						"\t\tuser_id,\n" +
+						"\t\tuser\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$data[^json:parse[$MAIN:some_json]]\n" +
+						"^data.foreach[;v]{\n" +
+						"\t$v.docs[^rows.select(^ids.[$v.user_id].locate[id;$rows.user_id])]\n" +
+						"\t$v.docs[^v.docs.hash(^v.docs.offset[])]\n" +
+						"\t^v.docs.foreach[;v2]{\n" +
+						"\t\t$v2.<caret>\n" +
+						"\t}\n" +
+						"}";
+		List<String> c = doComplete("table_hash_result_inside_foreach_field_keeps_row_columns.p", content);
+
+		assertTrue("foreach по $v.docs после table.hash должен видеть id: " + c, c.contains("id"));
+		assertTrue("foreach по $v.docs после table.hash должен видеть user_id: " + c, c.contains("user_id"));
+		assertTrue("foreach по $v.docs после table.hash должен видеть user: " + c, c.contains("user"));
+		assertEquals("user не должен дублироваться: " + c, 1, Collections.frequency(c, "user"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				c.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+
+		List<String> prefixed = doComplete("table_hash_result_inside_foreach_field_keeps_row_columns_prefix.p",
+				content.replace("$v2.<caret>", "$v2.u<caret>"));
+		assertTrue("prefix `$v2.u` должен предлагать user: " + prefixed, prefixed.contains("user"));
+		assertEquals("user не должен дублироваться в prefix completion: " + prefixed,
+				1, Collections.frequency(prefixed, "user"));
+		assertNotNull("Первый lookup item должен быть выбран для prefix completion", myFixture.getLookup().getCurrentItem());
+		assertEquals("Текущий lookup item должен совпадать с первым prefix-элементом",
+				prefixed.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
 	}
 
 	public void testTableArrayResultKeepsRowColumnsFromSqlTable() {
@@ -1954,6 +2653,470 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 				"@main[]\n# на основе parser3/tests/388-sql.html\n$person[^hash::sql{select food as id, pet from pets}]\n$row[^person.at[first]]\n$row.<caret>");
 		assertTrue("pet: " + c, c.contains("pet"));
 		assertFalse("id NOT: " + c, c.contains("id"));
+	}
+
+	public void testHashAtSelfReassignmentKeepsMethodResultRowFields() {
+		String base =
+				"@main[]\n" +
+						"$p[^get_items[]]\n" +
+						"%s\n" +
+						"\n" +
+						"@get_items[][locals]\n" +
+						"$result[\n" +
+						"\t$.0[\n" +
+						"\t\t$.avatar[]\n" +
+						"\t\t$.fields[\n" +
+						"\t\t\t$.occupation_id[]\n" +
+						"\t\t]\n" +
+						"\t]\n" +
+						"]\n";
+
+		List<String> indexedRow = doComplete("hash_at_self_reassignment_method_result_indexed_row.p",
+				String.format(base, "$p.0.<caret>"));
+		assertTrue("До at[first] indexed row должен видеть avatar: " + indexedRow,
+				indexedRow.contains("avatar"));
+
+		List<String> reassignedRow = doComplete("hash_at_self_reassignment_method_result_row.p",
+				String.format(base,
+						"^if($p){\n" +
+								"\t$p[^p.at[first]]\n" +
+								"\t$p.<caret>\n" +
+								"}"));
+		assertTrue("После $p[^p.at[first]] тот же $p должен видеть avatar: " + reassignedRow,
+				reassignedRow.contains("avatar"));
+		assertTrue("После $p[^p.at[first]] тот же $p должен сохранить вложенный fields: " + reassignedRow,
+				reassignedRow.contains("fields."));
+	}
+
+	public void testMethodResultIndexedHashDoesNotExposeRowFieldsOnRoot() {
+		String base =
+				"@main[]\n" +
+						"$persons[^get_items[\n" +
+						"\t$.ids[$ids]\n" +
+						"]]\n" +
+						"%s\n" +
+						"\n" +
+						"@get_items[][locals]\n" +
+						"$result[\n" +
+						"\t$.0[\n" +
+						"\t\t$.avatar[]\n" +
+						"\t\t$.fields[\n" +
+						"\t\t\t$.occupation_id[]\n" +
+						"\t\t]\n" +
+						"\t]\n" +
+						"]\n";
+
+		List<String> rowCompletions = doComplete("method_result_indexed_hash_row_fields.p",
+				String.format(base, "$persons.0.<caret>"));
+		assertTrue("$persons.0. должен видеть поле строки avatar: " + rowCompletions,
+				rowCompletions.contains("avatar"));
+
+		List<String> rootCompletions = doComplete("method_result_indexed_hash_root_has_no_row_fields.p",
+				String.format(base, "$persons.<caret>"));
+		assertFalse("$persons. не должен поднимать поле строки avatar на верхний уровень: " + rootCompletions,
+				rootCompletions.contains("avatar"));
+		assertFalse("$persons. не должен поднимать вложенный hash строки fields на верхний уровень: " + rootCompletions,
+				rootCompletions.contains("fields."));
+
+		String navigationContent = String.format(base, "$persons.avatar\n");
+		createParser3FileInDir("method_result_indexed_hash_root_row_key_navigation.p", navigationContent);
+		VirtualFile vFile = myFixture.findFileInTempDir("method_result_indexed_hash_root_row_key_navigation.p");
+		assertNotNull("Файл navigation-кейса должен быть создан", vFile);
+		myFixture.configureFromExistingVirtualFile(vFile);
+
+		int usageOffset = navigationContent.indexOf("$persons.avatar") + "$persons.".length();
+		int rootAssignmentOffset = navigationContent.indexOf("$persons[^get_items");
+		int rowAvatarOffset = navigationContent.indexOf("$.avatar[]") + "$.".length();
+		assertTrue("Использование $persons.avatar должно существовать", usageOffset >= "$persons.".length());
+		assertTrue("Root assignment $persons[^get_items[] должен существовать", rootAssignmentOffset >= 0);
+		assertTrue("Row key $.avatar[] должен существовать", rowAvatarOffset >= "$.".length());
+
+		myFixture.getEditor().getCaretModel().moveToOffset(usageOffset);
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), usageOffset);
+
+		boolean foundRootAssignment = false;
+		boolean foundRowAvatar = false;
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= rootAssignmentOffset
+						&& targetOffset <= rootAssignmentOffset + "$persons".length()) {
+					foundRootAssignment = true;
+				}
+				if (targetOffset >= rowAvatarOffset
+						&& targetOffset <= rowAvatarOffset + "avatar".length()) {
+					foundRowAvatar = true;
+				}
+			}
+		}
+		assertFalse("$persons.avatar не должен вести на root assignment $persons[^get_items[]: "
+						+ Arrays.toString(targets),
+				foundRootAssignment);
+		assertFalse("$persons.avatar не должен вести на поле строки $.avatar[], нужен $persons.0.avatar: "
+						+ Arrays.toString(targets),
+				foundRowAvatar);
+
+		String rowNavigationContent = String.format(base, "$persons.0.avatar\n");
+		createParser3FileInDir("method_result_indexed_hash_row_key_navigation.p", rowNavigationContent);
+		VirtualFile rowFile = myFixture.findFileInTempDir("method_result_indexed_hash_row_key_navigation.p");
+		assertNotNull("Файл navigation-кейса строки должен быть создан", rowFile);
+		myFixture.configureFromExistingVirtualFile(rowFile);
+
+		int rowUsageOffset = rowNavigationContent.indexOf("$persons.0.avatar") + "$persons.0.".length();
+		int rowRootAssignmentOffset = rowNavigationContent.indexOf("$persons[^get_items");
+		int expectedRowAvatarOffset = rowNavigationContent.indexOf("$.avatar[]") + "$.".length();
+		myFixture.getEditor().getCaretModel().moveToOffset(rowUsageOffset);
+		PsiElement[] rowTargets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), rowUsageOffset);
+
+		boolean rowFoundRootAssignment = false;
+		boolean rowFoundAvatar = false;
+		if (rowTargets != null) {
+			for (PsiElement target : rowTargets) {
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= rowRootAssignmentOffset
+						&& targetOffset <= rowRootAssignmentOffset + "$persons".length()) {
+					rowFoundRootAssignment = true;
+				}
+				if (targetOffset >= expectedRowAvatarOffset
+						&& targetOffset <= expectedRowAvatarOffset + "avatar".length()) {
+					rowFoundAvatar = true;
+				}
+			}
+		}
+		assertTrue("$persons.0.avatar должен вести на реальный row key $.avatar[]: "
+						+ Arrays.toString(rowTargets),
+				rowFoundAvatar);
+		assertFalse("$persons.0.avatar не должен вести на root assignment $persons[^get_items[]: "
+						+ Arrays.toString(rowTargets),
+				rowFoundRootAssignment);
+	}
+
+	public void testMethodResultForeachValueShapeStaysOnIndexedRows() {
+		String base =
+				"@main[]\n" +
+						"$item[^Item::create[]]\n" +
+						"$data[^item.getData[]]\n" +
+						"$items[^get_items[]]\n" +
+						"%s\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[^hash::create[]]\n" +
+						"^result.foreach[;v]{\n" +
+						"\t$v.yyy[2]\n" +
+						"}\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Item\n" +
+						"\n" +
+						"@create[]\n" +
+						"\n" +
+						"@getData[]\n" +
+						"$result[^hash::create[]]\n" +
+						"^result.foreach[;v]{\n" +
+						"\t$v.xxx[1]\n" +
+						"}\n" +
+						"^result.contains[x]{\n" +
+						"\n" +
+						"}\n";
+
+		List<String> objectRowCompletions = doComplete("method_result_foreach_value_object_row.p",
+				String.format(base, "$data.0.<caret>"));
+		assertTrue("$data.0. должен видеть ключ xxx из value-параметра ^result.foreach: " + objectRowCompletions,
+				objectRowCompletions.contains("xxx"));
+		assertFalse("$data.0. не должен видеть системный метод contains как ключ строки: " + objectRowCompletions,
+				objectRowCompletions.contains("contains"));
+
+		List<String> objectRootCompletions = doComplete("method_result_foreach_value_object_root.p",
+				String.format(base, "$data.<caret>"));
+		assertFalse("$data. не должен поднимать ключ xxx с элемента на root: " + objectRootCompletions,
+				objectRootCompletions.contains("xxx"));
+
+		List<String> functionRowCompletions = doComplete("method_result_foreach_value_function_row.p",
+				String.format(base, "$items.0.<caret>"));
+		assertTrue("$items.0. должен видеть ключ yyy из value-параметра ^result.foreach: " + functionRowCompletions,
+				functionRowCompletions.contains("yyy"));
+
+		List<String> foreachValueCompletions = doComplete("method_result_foreach_value_function_foreach.p",
+				String.format(base,
+						"^items.foreach[k;v]{\n" +
+								"\t$v.<caret>\n" +
+								"}"));
+		assertTrue("$v. внутри foreach по результату get_items[] должен видеть yyy: " + foreachValueCompletions,
+				foreachValueCompletions.contains("yyy"));
+
+		List<String> functionRootCompletions = doComplete("method_result_foreach_value_function_root.p",
+				String.format(base, "$items.<caret>"));
+		assertFalse("$items. не должен поднимать yyy с элемента на root: " + functionRootCompletions,
+				functionRootCompletions.contains("yyy"));
+
+		String navigationContent = String.format(base, "$data.0.xxx\n$items.0.yyy\n");
+		createParser3FileInDir("method_result_foreach_value_indexed_row_navigation.p", navigationContent);
+		VirtualFile navigationFile = myFixture.findFileInTempDir("method_result_foreach_value_indexed_row_navigation.p");
+		assertNotNull("Файл navigation-кейса должен быть создан", navigationFile);
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+
+		int dataUsageOffset = navigationContent.indexOf("$data.0.xxx") + "$data.0.".length();
+		int dataRootAssignmentOffset = navigationContent.indexOf("$data[^item.getData");
+		int expectedXxxOffset = navigationContent.indexOf("$v.xxx") + "$v.".length();
+		assertMethodResultIndexedRowKeyTarget(dataUsageOffset, dataRootAssignmentOffset, "data", expectedXxxOffset, "xxx");
+
+		int itemsUsageOffset = navigationContent.indexOf("$items.0.yyy") + "$items.0.".length();
+		int itemsRootAssignmentOffset = navigationContent.indexOf("$items[^get_items");
+		int expectedYyyOffset = navigationContent.indexOf("$v.yyy") + "$v.".length();
+		assertMethodResultIndexedRowKeyTarget(itemsUsageOffset, itemsRootAssignmentOffset, "items", expectedYyyOffset, "yyy");
+	}
+
+	private void assertMethodResultIndexedRowKeyTarget(
+			int usageOffset,
+			int rootAssignmentOffset,
+			String rootName,
+			int expectedKeyOffset,
+			String keyName
+	) {
+		assertTrue("Использование indexed row key должно существовать", usageOffset >= 0);
+		assertTrue("Root assignment должен существовать", rootAssignmentOffset >= 0);
+		assertTrue("Source key $" + keyName + " должен существовать", expectedKeyOffset >= 0);
+		myFixture.getEditor().getCaretModel().moveToOffset(usageOffset);
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), usageOffset);
+
+		boolean foundKey = false;
+		boolean foundRoot = false;
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= expectedKeyOffset
+						&& targetOffset <= expectedKeyOffset + keyName.length()) {
+					foundKey = true;
+				}
+				if (targetOffset >= rootAssignmentOffset
+						&& targetOffset <= rootAssignmentOffset + rootName.length()) {
+					foundRoot = true;
+				}
+			}
+		}
+		assertTrue("Indexed row key должен вести на реальный foreach value key $" + keyName + ": "
+						+ Arrays.toString(targets),
+				foundKey);
+		assertFalse("Indexed row key не должен вести на root assignment: " + Arrays.toString(targets),
+				foundRoot);
+	}
+
+	public void testMainAutoUseMethodResultIndexedHashDoesNotExposeRowFieldsOnRoot() throws Exception {
+		setDocumentRoot("method_result_indexed_hash_main_auto/www");
+		createParser3FileInDir("method_result_indexed_hash_main_auto/www/auto.p",
+				"@USE\n" +
+						"search.p\n");
+		createParser3FileInDir("method_result_indexed_hash_main_auto/www/search.p",
+				"@get_items_from_project[project_id;extend]\n" +
+						"$ids[^table::create{id}]\n" +
+						"$persons[^get_items[\n" +
+						"\t$.ids[$ids]\n" +
+						"]]\n" +
+						"$result[^hash::create[]]\n" +
+						"^persons.foreach[k;v]{\n" +
+						"\t$v.avatar[https://test.com/people/$v.id/photo.jpg]\n" +
+						"\t$v.url[https://test.com/people/$v.login]\n" +
+						"}\n" +
+						"$result[$persons]\n" +
+						"\n" +
+						"@get_items[][locals]\n" +
+						"$result[\n" +
+						"\t$.0[\n" +
+						"\t\t$.id[]\n" +
+						"\t\t$.login[]\n" +
+						"\t]\n" +
+						"]\n");
+		setMainAuto("method_result_indexed_hash_main_auto/www/auto.p");
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		List<String> rowCompletions = doComplete(
+				"method_result_indexed_hash_main_auto/www/__tmp/test-case/row.p",
+				"@code[]\n" +
+						"$persons.0.<caret>\n");
+		assertTrue("External main auto: $persons.0. должен видеть avatar из foreach value: " + rowCompletions,
+				rowCompletions.contains("avatar"));
+
+		List<String> rootCompletions = doComplete(
+				"method_result_indexed_hash_main_auto/www/__tmp/test-case/root.p",
+				"@code[]\n" +
+						"$persons.<caret>\n");
+		assertFalse("External main auto: $persons. не должен поднимать avatar с элемента на root: "
+						+ rootCompletions,
+				rootCompletions.contains("avatar"));
+
+		String usageContent =
+				"@code[]\n" +
+						"$persons.0.avatar\n";
+		createParser3FileInDir(
+				"method_result_indexed_hash_main_auto/www/__tmp/test-case/navigation.p",
+				usageContent);
+		VirtualFile usageFile = myFixture.findFileInTempDir(
+				"method_result_indexed_hash_main_auto/www/__tmp/test-case/navigation.p");
+		VirtualFile sourceFile = myFixture.findFileInTempDir("method_result_indexed_hash_main_auto/www/search.p");
+		assertNotNull("Файл использования должен быть создан", usageFile);
+		assertNotNull("Файл source search.p должен быть создан", sourceFile);
+		String sourceContent = new String(sourceFile.contentsToByteArray(), sourceFile.getCharset());
+		int clickOffset = usageContent.indexOf("$persons.0.avatar") + "$persons.0.".length();
+		int expectedAvatarOffset = sourceContent.indexOf("$v.avatar") + "$v.".length();
+		int wrongRootOffset = sourceContent.indexOf("$persons[^get_items");
+		assertTrue("Source key $v.avatar должен существовать", expectedAvatarOffset >= "$v.".length());
+		assertTrue("Root assignment $persons[^get_items[] должен существовать", wrongRootOffset >= 0);
+
+		myFixture.configureFromExistingVirtualFile(usageFile);
+		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), clickOffset);
+
+		boolean foundAvatar = false;
+		boolean foundRoot = false;
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				if (target.getContainingFile() == null
+						|| target.getContainingFile().getVirtualFile() == null
+						|| !target.getContainingFile().getVirtualFile().equals(sourceFile)) {
+					continue;
+				}
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= expectedAvatarOffset
+						&& targetOffset <= expectedAvatarOffset + "avatar".length()) {
+					foundAvatar = true;
+				}
+				if (targetOffset >= wrongRootOffset
+						&& targetOffset <= wrongRootOffset + "$persons".length()) {
+					foundRoot = true;
+				}
+			}
+		}
+		assertTrue("External main auto: $persons.0.avatar должен вести на $v.avatar из foreach value: "
+						+ Arrays.toString(targets),
+				foundAvatar);
+		assertFalse("External main auto: $persons.0.avatar не должен вести на root assignment $persons[^get_items[]: "
+						+ Arrays.toString(targets),
+				foundRoot);
+	}
+
+	public void testMethodResultAliasToTableKeepsColumns() {
+		List<String> completions = doComplete("errors5_method_result_alias_to_table_columns.p",
+				"@main[]\n" +
+						"# обезличенный минимальный кейс из errors/5.p\n" +
+						"$ids[^get_all_item_ids[]]\n" +
+						"$ids.<caret>\n" +
+						"\n" +
+						"@get_all_item_ids[id]\n" +
+						"$res[^table::create{id}]\n" +
+						"^res.append{$id}\n" +
+						"$result[$res]\n");
+		assertTrue("Результат метода через $result[$res] должен сохранить table-колонку id: " + completions,
+				completions.contains("id"));
+		assertFalse("$ids. не должен деградировать в пустой hash без table columns: " + completions,
+				completions.isEmpty());
+
+		List<String> unknownCompletions = doComplete("errors5_method_result_unknown_alias_not_table.p",
+				"@main[]\n" +
+						"# отрицательный кейс: scalar alias не должен получать table columns\n" +
+						"$value[^get_scalar_value[]]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@get_scalar_value[]\n" +
+						"$res[test]\n" +
+						"$result[$res]\n");
+		assertFalse("Scalar $result[$res] не должен показывать table column id: " + unknownCompletions,
+				unknownCompletions.contains("id"));
+	}
+
+	public void testMethodResultHashSqlColumnsStayOnRowsNotRoot() {
+		String base =
+				"@main[]\n" +
+						"# на основе parser3/tests/388-sql.html: hash::sql хранит первую колонку как ключ, остальные как поля строки\n" +
+						"$persons[^get_items[]]\n" +
+						"%s\n" +
+						"\n" +
+						"@get_items[][locals]\n" +
+						"$result[^hash::sql{\n" +
+						"\tSELECT\n" +
+						"\t\titem_id,\n" +
+						"\t\titem_id AS id,\n" +
+						"\t\tcompany_id,\n" +
+						"\t\temail,\n" +
+						"\t\ttitle AS display_name\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n";
+
+		List<String> rootCompletions = doComplete("method_result_hash_sql_columns_root.p",
+				String.format(base, "$persons.<caret>"));
+		assertFalse("$persons. не должен показывать SQL-поле строки id: " + rootCompletions,
+				rootCompletions.contains("id"));
+		assertFalse("$persons. не должен показывать SQL-поле строки company_id: " + rootCompletions,
+				rootCompletions.contains("company_id"));
+		assertFalse("$persons. не должен показывать SQL-поле строки email: " + rootCompletions,
+				rootCompletions.contains("email"));
+		assertFalse("$persons. не должен показывать SQL-поле строки display_name: " + rootCompletions,
+				rootCompletions.contains("display_name"));
+
+		List<String> rowCompletions = doComplete("method_result_hash_sql_columns_row.p",
+				String.format(base, "$persons.0.<caret>"));
+		assertTrue("$persons.0. должен показывать SQL-поле строки id: " + rowCompletions,
+				rowCompletions.contains("id"));
+		assertTrue("$persons.0. должен показывать SQL-поле строки company_id: " + rowCompletions,
+				rowCompletions.contains("company_id"));
+		assertTrue("$persons.0. должен показывать SQL-поле строки email: " + rowCompletions,
+				rowCompletions.contains("email"));
+		assertTrue("$persons.0. должен показывать SQL-поле строки display_name: " + rowCompletions,
+				rowCompletions.contains("display_name"));
+
+		String rootNavigationContent = String.format(base, "$persons.email\n");
+		createParser3FileInDir("method_result_hash_sql_columns_root_navigation.p", rootNavigationContent);
+		VirtualFile rootNavigationFile = myFixture.findFileInTempDir("method_result_hash_sql_columns_root_navigation.p");
+		assertNotNull("Файл root navigation-кейса должен быть создан", rootNavigationFile);
+		myFixture.configureFromExistingVirtualFile(rootNavigationFile);
+
+		int rootUsageOffset = rootNavigationContent.indexOf("$persons.email") + "$persons.".length();
+		int sqlEmailOffset = rootNavigationContent.indexOf("email,");
+		assertTrue("SQL column email должен существовать в fixture", sqlEmailOffset >= 0);
+		myFixture.getEditor().getCaretModel().moveToOffset(rootUsageOffset);
+		PsiElement[] rootTargets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), rootUsageOffset);
+		boolean rootFoundSqlEmail = false;
+		if (rootTargets != null) {
+			for (PsiElement target : rootTargets) {
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= sqlEmailOffset && targetOffset <= sqlEmailOffset + "email".length()) {
+					rootFoundSqlEmail = true;
+				}
+			}
+		}
+		assertFalse("$persons.email не должен вести на SQL-поле строки email, нужен $persons.0.email: "
+						+ Arrays.toString(rootTargets),
+				rootFoundSqlEmail);
+
+		String rowNavigationContent = String.format(base, "$persons.0.email\n");
+		createParser3FileInDir("method_result_hash_sql_columns_row_navigation.p", rowNavigationContent);
+		VirtualFile rowNavigationFile = myFixture.findFileInTempDir("method_result_hash_sql_columns_row_navigation.p");
+		assertNotNull("Файл row navigation-кейса должен быть создан", rowNavigationFile);
+		myFixture.configureFromExistingVirtualFile(rowNavigationFile);
+
+		int rowUsageOffset = rowNavigationContent.indexOf("$persons.0.email") + "$persons.0.".length();
+		int rowSqlEmailOffset = rowNavigationContent.indexOf("email,");
+		assertTrue("SQL column email должен существовать в row fixture", rowSqlEmailOffset >= 0);
+		myFixture.getEditor().getCaretModel().moveToOffset(rowUsageOffset);
+		PsiElement[] rowTargets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), rowUsageOffset);
+		boolean rowFoundSqlEmail = false;
+		if (rowTargets != null) {
+			for (PsiElement target : rowTargets) {
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= rowSqlEmailOffset && targetOffset <= rowSqlEmailOffset + "email".length()) {
+					rowFoundSqlEmail = true;
+				}
+			}
+		}
+		assertTrue("$persons.0.email должен вести на SQL-поле строки email: " + Arrays.toString(rowTargets),
+				rowFoundSqlEmail);
 	}
 
 	public void testHashAtSelfReassignmentKeepsObjectMethodCompletion() {
@@ -1995,6 +3158,53 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 				"@main[]\n# на основе parser3/tests/429-sql.html\n$list[^array::sql{select weigth as id, pet from pets}]\n$list.0.<caret>");
 		assertTrue("id: " + c, c.contains("id"));
 		assertTrue("pet: " + c, c.contains("pet"));
+	}
+
+	public void testArraySqlForeachValueAddHashKeepsSqlAndAddedKeys() {
+		List<String> c = doComplete("errors6_array_sql_foreach_value_add_hash.p",
+				"@main[]\n" +
+						"# обезличенный минимальный кейс из errors/6.p\n" +
+						"$list[^array::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, name\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"^list.foreach[;v]{\n" +
+						"\t$dirInfo[^getDirInfo[$v.id]]\n" +
+						"\t^v.add[$dirInfo]\n" +
+						"\t$v.<caret>\n" +
+						"}\n" +
+						"\n" +
+						"@getDirInfo[]\n" +
+						"$result[\n" +
+						"\t$.cnt(5)\n" +
+						"\t$.size(15)\n" +
+						"]\n");
+		assertTrue("Foreach value по array::sql должен сохранить SQL-поле id: " + c, c.contains("id"));
+		assertTrue("Foreach value по array::sql должен сохранить SQL-поле name: " + c, c.contains("name"));
+		assertTrue("^v.add[$dirInfo] должен добавить cnt из hash-result метода: " + c, c.contains("cnt"));
+		assertTrue("^v.add[$dirInfo] должен добавить size из hash-result метода: " + c, c.contains("size"));
+
+		List<String> rootCompletions = doComplete("errors6_array_sql_foreach_value_add_hash_root.p",
+				"@main[]\n" +
+						"# отрицательный кейс: ключи value не должны подниматься на root array\n" +
+						"$list[^array::sql{SELECT id, name FROM items}]\n" +
+						"^list.foreach[;v]{\n" +
+						"\t$dirInfo[^getDirInfo[$v.id]]\n" +
+						"\t^v.add[$dirInfo]\n" +
+						"}\n" +
+						"$list.<caret>\n" +
+						"\n" +
+						"@getDirInfo[]\n" +
+						"$result[\n" +
+						"\t$.cnt(5)\n" +
+						"\t$.size(15)\n" +
+						"]\n");
+		assertFalse("$list. не должен показывать cnt с foreach value: " + rootCompletions,
+				rootCompletions.contains("cnt"));
+		assertFalse("$list. не должен показывать size с foreach value: " + rootCompletions,
+				rootCompletions.contains("size"));
 	}
 
 	public void testHashSql_backtickAndAs() {
@@ -2128,6 +3338,64 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 						"# на основе parser3/tests/152.html: вызов метода с пустым $result[]\n" +
 						"^makeHash[].<caret>");
 		assertTrue("$result[] не должен стирать последний непустой hash: " + c, c.contains("foreach"));
+	}
+
+	public void testMethodResultInference_nestedMethodResultBeatsSmallInitialHash() {
+		List<String> c = doComplete("method_result_nested_method_beats_small_initial_hash.p",
+				"@main[]\n" +
+						"# обезличенный кейс: внешний метод сначала возвращает маленький fallback-result\n" +
+						"$user[^getUser[]]\n" +
+						"$user.<caret>\n" +
+						"\n" +
+						"@getUser[]\n" +
+						"$result[\n" +
+						"\t$.id(0)\n" +
+						"\t$.auth(false)\n" +
+						"]\n" +
+						"^if(!def $cookie:sid){^return[$result]}\n" +
+						"$sid[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, user_id, updated_at\n" +
+						"\tFROM\n" +
+						"\t\tsessions\n" +
+						"\tWHERE\n" +
+						"\t\tsid = '$cookie:sid'\n" +
+						"}]\n" +
+						"^if(!$sid){\n" +
+						"\t$result.sessionClosed(true)\n" +
+						"\t^return[$result]\n" +
+						"}\n" +
+						"$result[^_getUser[$sid.user_id;$sid]]\n" +
+						"\n" +
+						"@_getUser[user_id;sid]\n" +
+						"$user[^hash::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, uid, email, admin, main_user_id\n" +
+						"\tFROM\n" +
+						"\t\tusers\n" +
+						"\tWHERE\n" +
+						"\t\tid = '$user_id'\n" +
+						"}]\n" +
+						"^if(!$user){^return[$result]}\n" +
+						"$user[^user.at[first]]\n" +
+						"$user.auth(true)\n" +
+						"$user.items[^array::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, title\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$user._sys[\n" +
+						"\t$.session[$sid]\n" +
+						"\t$.main_user_id($user.main_user_id)\n" +
+						"]\n" +
+						"^user.delete[main_user_id]\n" +
+						"$result[$user]\n");
+
+		assertTrue("Результат getUser должен раскрывать поля позднего _getUser, есть: " + c, c.contains("email"));
+		assertTrue("Результат getUser должен раскрывать добавленный array-ключ items, есть: " + c, c.contains("items."));
+		assertTrue("Результат getUser должен раскрывать вложенный системный ключ _sys, есть: " + c, c.contains("_sys."));
+		assertTrue("Результат getUser должен сохранить раннее fallback-поле auth, есть: " + c, c.contains("auth"));
 	}
 
 	public void testHash_selfReference_merge() {

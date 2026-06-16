@@ -19,9 +19,10 @@ final class P3VariableEffectiveShape {
 	private final @NotNull String sourceVarKey;
 	private final boolean ignoreForeachScopedSource;
 
-	private @Nullable P3VariableFileIndex.VariableTypeInfo lastVisible;
-	private @Nullable P3VariableFileIndex.VariableTypeInfo lastNonAdditiveVisible;
-	private @Nullable Map<String, HashEntryInfo> allHashKeys;
+	private @Nullable P3VariableFileIndex.VariableRecord lastVisible;
+	private @Nullable P3VariableFileIndex.VariableRecord lastNonAdditiveVisible;
+	private @Nullable P3VariableFileIndex.VariableRecord lastNonSyntheticVisible;
+	private @Nullable Map<String, P3HashEntry> allHashKeys;
 	private @Nullable List<String> allHashSourceVars;
 	private @Nullable String bestSourceVarKey;
 	private @Nullable String bestClassName;
@@ -32,22 +33,31 @@ final class P3VariableEffectiveShape {
 		this.ignoreForeachScopedSource = ignoreForeachScopedSource;
 	}
 
-	void add(@NotNull P3VariableFileIndex.VariableTypeInfo info) {
+	void add(@NotNull P3VariableFileIndex.VariableRecord info) {
+		boolean syntheticReadChain = isSyntheticReadChainAdditive(info);
+		if (syntheticReadChain
+				&& lastNonAdditiveVisible != null
+				&& lastNonAdditiveVisible.offset < info.offset
+				&& hasExplicitSourceShape(lastNonAdditiveVisible)) {
+			return;
+		}
+		if (isRootOnlySyntheticReadChain(info)
+				&& lastVisible != null
+				&& isRootOnlySyntheticReadChain(lastVisible)) {
+			return;
+		}
 		if (lastVisible == null || info.offset > lastVisible.offset) {
 			lastVisible = info;
 		}
 		if (!info.isAdditive && (lastNonAdditiveVisible == null || info.offset > lastNonAdditiveVisible.offset)) {
 			lastNonAdditiveVisible = info;
 		}
-		if (!info.isAdditive) {
-			boolean isSelfRef = sourceVarKey.equals(info.sourceVarKey)
-					|| (info.hashSourceVars != null && info.hashSourceVars.contains(sourceVarKey));
-			if (!isSelfRef) {
-				allHashKeys = null;
-				allHashSourceVars = null;
-				bestSourceVarKey = null;
-				bestClassName = null;
-			}
+		if (!syntheticReadChain
+				&& (lastNonSyntheticVisible == null || info.offset > lastNonSyntheticVisible.offset)) {
+			lastNonSyntheticVisible = info;
+		}
+		if (shouldApplyWholeValueOverride(info)) {
+			applyWholeValueOverride();
 		}
 		if (info.sourceVarKey != null && !info.sourceVarKey.isEmpty()) {
 			if (!info.isAdditive || bestSourceVarKey == null) {
@@ -79,13 +89,19 @@ final class P3VariableEffectiveShape {
 		return lastVisible != null ? lastVisible.offset : -1;
 	}
 
-	@Nullable P3VariableFileIndex.VariableTypeInfo structuralVisible() {
+	@Nullable P3VariableFileIndex.VariableRecord structuralVisible() {
 		if (lastVisible == null) return null;
-		return lastVisible.isAdditive && lastNonAdditiveVisible != null ? lastNonAdditiveVisible : lastVisible;
+		if (lastVisible.isAdditive && lastNonAdditiveVisible != null) return lastNonAdditiveVisible;
+		if (lastVisible.isAdditive
+				&& isSyntheticReadChainAdditive(lastVisible)
+				&& lastNonSyntheticVisible != null) {
+			return lastNonSyntheticVisible;
+		}
+		return lastVisible;
 	}
 
 	@NotNull String className() {
-		P3VariableFileIndex.VariableTypeInfo structuralVisible = structuralVisible();
+		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
 		if (structuralVisible == null) return P3VariableFileIndex.UNKNOWN_TYPE;
 
 		String className = structuralVisible.className;
@@ -102,12 +118,12 @@ final class P3VariableEffectiveShape {
 		return className;
 	}
 
-	@Nullable Map<String, HashEntryInfo> hashKeys() {
+	@Nullable Map<String, P3HashEntry> hashKeys() {
 		return allHashKeys != null ? allHashKeys : (lastVisible != null ? lastVisible.hashKeys : null);
 	}
 
 	@Nullable List<String> columns() {
-		P3VariableFileIndex.VariableTypeInfo structuralVisible = structuralVisible();
+		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
 		if (structuralVisible == null) return null;
 		return applyColumnHashMutations(structuralVisible.columns, hashKeys());
 	}
@@ -117,18 +133,19 @@ final class P3VariableEffectiveShape {
 	}
 
 	@Nullable String effectiveSourceVarKey() {
-		P3VariableFileIndex.VariableTypeInfo structuralVisible = structuralVisible();
+		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
 		if (structuralVisible == null) return null;
 		return canInheritBestStructure(structuralVisible) && bestSourceVarKey != null
 				? bestSourceVarKey : structuralVisible.sourceVarKey;
 	}
 
 	@Nullable P3ResolvedValue toResolvedValue() {
-		P3VariableFileIndex.VariableTypeInfo structuralVisible = structuralVisible();
+		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
 		if (structuralVisible == null) return null;
 		return P3ResolvedValue.of(
 				className(),
 				columns(),
+				structuralVisible.columnShape,
 				effectiveSourceVarKey(),
 				hashKeys(),
 				hashSourceVars(),
@@ -138,7 +155,7 @@ final class P3VariableEffectiveShape {
 		);
 	}
 
-	static boolean isSyntheticReadChainAdditive(@NotNull P3VariableFileIndex.VariableTypeInfo info) {
+	static boolean isSyntheticReadChainAdditive(@NotNull P3VariableFileIndex.VariableRecord info) {
 		return info.isAdditive
 				&& info.columns == null
 				&& info.sourceVarKey == null
@@ -146,19 +163,53 @@ final class P3VariableEffectiveShape {
 				&& info.methodName == null
 				&& info.targetClassName == null
 				&& info.receiverVarKey == null
-				&& containsOnlySyntheticReadChainKeys(info.hashKeys);
+				&& (info.hashKeys == null || containsOnlySyntheticReadChainKeys(info.hashKeys));
 	}
 
-	private static boolean containsOnlySyntheticReadChainKeys(@Nullable Map<String, HashEntryInfo> hashKeys) {
+	static boolean isRootOnlySyntheticReadChain(@NotNull P3VariableFileIndex.VariableRecord info) {
+		return isSyntheticReadChainAdditive(info)
+				&& (info.hashKeys == null || info.hashKeys.isEmpty());
+	}
+
+	private static boolean hasExplicitSourceShape(@NotNull P3VariableFileIndex.VariableRecord info) {
+		return (info.hashSourceVars != null && !info.hashSourceVars.isEmpty())
+				|| (info.columns != null && !info.columns.isEmpty());
+	}
+
+	static boolean hasSourceBackedShape(@NotNull P3VariableFileIndex.VariableRecord info) {
+		return hasExplicitSourceShape(info);
+	}
+
+	private boolean shouldApplyWholeValueOverride(@NotNull P3VariableFileIndex.VariableRecord info) {
+		return !info.isAdditive && !isSelfReference(info);
+	}
+
+	private boolean isSelfReference(@NotNull P3VariableFileIndex.VariableRecord info) {
+		return sourceVarKey.equals(info.sourceVarKey)
+				|| (info.hashSourceVars != null && info.hashSourceVars.contains(sourceVarKey));
+	}
+
+	private void applyWholeValueOverride() {
+		allHashKeys = null;
+		allHashSourceVars = null;
+		bestSourceVarKey = null;
+		bestClassName = null;
+	}
+
+	private static boolean isWildcardValueSource(@Nullable String sourceVarKey) {
+		return P3SourceRef.fromLegacy(sourceVarKey).isWildcardChain();
+	}
+
+	private static boolean containsOnlySyntheticReadChainKeys(@Nullable Map<String, P3HashEntry> hashKeys) {
 		if (hashKeys == null || hashKeys.isEmpty()) return false;
-		for (HashEntryInfo entry : hashKeys.values()) {
+		for (P3HashEntry entry : hashKeys.values()) {
 			if (!isSyntheticReadChainEntry(entry)) return false;
 		}
 		return true;
 	}
 
-	private static boolean isSyntheticReadChainEntry(@NotNull HashEntryInfo entry) {
-		if (entry.offset >= 0
+	private static boolean isSyntheticReadChainEntry(@NotNull P3HashEntry entry) {
+		if (!entry.syntheticReadChain
 				|| entry.columns != null
 				|| entry.sourceVarKey != null
 				|| entry.methodName != null
@@ -170,12 +221,11 @@ final class P3VariableEffectiveShape {
 		return containsOnlySyntheticReadChainKeys(entry.nestedKeys);
 	}
 
-	private boolean canInheritBestStructure(@NotNull P3VariableFileIndex.VariableTypeInfo structuralVisible) {
+	private boolean canInheritBestStructure(@NotNull P3VariableFileIndex.VariableRecord structuralVisible) {
 		boolean isForeachScopedSource =
 				ignoreForeachScopedSource
 						&& structuralVisible.sourceVarKey != null
-						&& (structuralVisible.sourceVarKey.startsWith("foreach:")
-						|| structuralVisible.sourceVarKey.startsWith("foreach_field:"));
+						&& P3SourceRef.fromLegacy(structuralVisible.sourceVarKey).isForeachScoped();
 		return (structuralVisible.sourceVarKey != null && !isForeachScopedSource)
 				|| structuralVisible.columns != null
 				|| structuralVisible.hashKeys != null
@@ -184,28 +234,28 @@ final class P3VariableEffectiveShape {
 				|| (allHashSourceVars != null && !allHashSourceVars.isEmpty());
 	}
 
-	static @Nullable Map<String, HashEntryInfo> mergeHashEntryMaps(
-			@Nullable Map<String, HashEntryInfo> oldMap,
-			@Nullable Map<String, HashEntryInfo> newMap
+	static @Nullable Map<String, P3HashEntry> mergeHashEntryMaps(
+			@Nullable Map<String, P3HashEntry> oldMap,
+			@Nullable Map<String, P3HashEntry> newMap
 	) {
 		if (oldMap == null || oldMap.isEmpty()) return newMap;
 		if (newMap == null || newMap.isEmpty()) return oldMap;
 
 		if (containsOnlyMutationMarkers(oldMap) && containsOnlyMutationMarkers(newMap)) {
-			Map<String, HashEntryInfo> mergedMarkers = new LinkedHashMap<>(oldMap);
+			Map<String, P3HashEntry> mergedMarkers = new LinkedHashMap<>(oldMap);
 			mergedMarkers.putAll(newMap);
 			return mergedMarkers;
 		}
 
-		Map<String, HashEntryInfo> merged = new LinkedHashMap<>(oldMap);
-		Map<String, HashEntryInfo> renamedEntries = new LinkedHashMap<>();
-		for (Map.Entry<String, HashEntryInfo> entry : newMap.entrySet()) {
-			HashEntryInfo newEntry = entry.getValue();
+		Map<String, P3HashEntry> merged = new LinkedHashMap<>(oldMap);
+		Map<String, P3HashEntry> renamedEntries = new LinkedHashMap<>();
+		for (Map.Entry<String, P3HashEntry> entry : newMap.entrySet()) {
+			P3HashEntry newEntry = entry.getValue();
 			if (P3VariableParser.isDeletedHashEntry(newEntry)) {
 				merged.remove(entry.getKey());
 			} else if (P3VariableParser.isRenamedHashEntry(newEntry)) {
 				String oldKey = P3VariableParser.getRenamedHashSource(newEntry);
-				HashEntryInfo renamedEntry = oldKey != null ? oldMap.get(oldKey) : null;
+				P3HashEntry renamedEntry = oldKey != null ? oldMap.get(oldKey) : null;
 				if (oldKey != null) {
 					merged.remove(oldKey);
 				}
@@ -215,14 +265,14 @@ final class P3VariableEffectiveShape {
 				}
 			}
 		}
-		for (Map.Entry<String, HashEntryInfo> entry : newMap.entrySet()) {
-			HashEntryInfo newEntry = entry.getValue();
+		for (Map.Entry<String, P3HashEntry> entry : newMap.entrySet()) {
+			P3HashEntry newEntry = entry.getValue();
 			if (P3VariableParser.isDeletedHashEntry(newEntry) || P3VariableParser.isRenamedHashEntry(newEntry)) {
 				continue;
 			}
-			HashEntryInfo oldEntry = merged.get(entry.getKey());
+			P3HashEntry oldEntry = merged.get(entry.getKey());
 			if (oldEntry != null && newEntry != null) {
-				merged.put(entry.getKey(), mergeHashEntryInfo(oldEntry, newEntry));
+				merged.put(entry.getKey(), mergeP3HashEntry(oldEntry, newEntry));
 			} else {
 				merged.put(entry.getKey(), newEntry);
 			}
@@ -231,9 +281,9 @@ final class P3VariableEffectiveShape {
 		return merged;
 	}
 
-	private static boolean containsOnlyMutationMarkers(@NotNull Map<String, HashEntryInfo> map) {
+	private static boolean containsOnlyMutationMarkers(@NotNull Map<String, P3HashEntry> map) {
 		if (map.isEmpty()) return false;
-		for (HashEntryInfo info : map.values()) {
+		for (P3HashEntry info : map.values()) {
 			if (!P3VariableParser.isDeletedHashEntry(info) && !P3VariableParser.isRenamedHashEntry(info)) {
 				return false;
 			}
@@ -242,54 +292,43 @@ final class P3VariableEffectiveShape {
 	}
 
 	static boolean isHashSourceAtOffset(@NotNull String sourceVarKey) {
-		return sourceVarKey.startsWith("hashsrc_at\n");
+		return P3SourceRef.fromLegacy(sourceVarKey).isSnapshot();
 	}
 
 	static @NotNull String encodeHashSourceAtOffset(@NotNull String sourceVarKey, int offset) {
-		if (isHashSourceAtOffset(sourceVarKey) || offset < 0) return sourceVarKey;
-		return "hashsrc_at\n" + offset + "\n" + sourceVarKey;
+		String encoded = P3SourceRef.fromLegacy(sourceVarKey).withSnapshotOffset(offset).toLegacyValue();
+		return encoded != null ? encoded : sourceVarKey;
 	}
 
 	static @NotNull String decodeHashSourceVarKey(@NotNull String sourceVarKey) {
-		if (!isHashSourceAtOffset(sourceVarKey)) return sourceVarKey;
-		int firstNewLine = sourceVarKey.indexOf('\n');
-		if (firstNewLine < 0) return sourceVarKey;
-		int secondNewLine = sourceVarKey.indexOf('\n', firstNewLine + 1);
-		return secondNewLine >= 0
-				? sourceVarKey.substring(secondNewLine + 1)
-				: sourceVarKey;
+		return P3SourceRef.fromLegacy(sourceVarKey).expressionOrLegacy();
 	}
 
 	static int decodeHashSourceLookupOffset(@NotNull String sourceVarKey, int fallbackOffset) {
-		if (!isHashSourceAtOffset(sourceVarKey)) return fallbackOffset;
-		int firstNewLine = sourceVarKey.indexOf('\n');
-		if (firstNewLine < 0) return fallbackOffset;
-		int secondNewLine = sourceVarKey.indexOf('\n', firstNewLine + 1);
-		if (secondNewLine < 0) return fallbackOffset;
-		try {
-			return Math.max(0, Integer.parseInt(sourceVarKey.substring(firstNewLine + 1, secondNewLine)) - 1);
-		} catch (NumberFormatException ignored) {
-			return fallbackOffset;
-		}
+		P3SourceRef sourceRef = P3SourceRef.fromLegacy(sourceVarKey);
+		return sourceRef.isSnapshot() && sourceRef.lookupOffset >= 0 ? sourceRef.lookupOffset : fallbackOffset;
 	}
 
-	private static boolean shouldSnapshotSourceVarKey(@NotNull P3VariableFileIndex.VariableTypeInfo info) {
+	private boolean shouldSnapshotSourceVarKey(@NotNull P3VariableFileIndex.VariableRecord info) {
 		if (info.sourceVarKey == null || info.sourceVarKey.isEmpty()) return false;
-		if (info.sourceVarKey.startsWith("foreach:") || info.sourceVarKey.startsWith("foreach_field:")) return false;
-		if (info.sourceVarKey.startsWith("hashop\n")) return true;
+		P3SourceRef sourceRef = P3SourceRef.fromLegacy(info.sourceVarKey);
+		String decodedSourceVarKey = sourceRef.expressionOrLegacy();
+		if (sourceRef.isForeachScoped()) return false;
+		if (sourceRef.isHashOperation()) return true;
+		if (decodedSourceVarKey.equals(sourceVarKey) || decodedSourceVarKey.startsWith(sourceVarKey + ".")) return true;
 		return !P3VariableFileIndex.UNKNOWN_TYPE.equals(info.className);
 	}
 
 	static @Nullable List<String> applyColumnHashMutations(
 			@Nullable List<String> columns,
-			@Nullable Map<String, HashEntryInfo> hashKeys
+			@Nullable Map<String, P3HashEntry> hashKeys
 	) {
 		if (columns == null || columns.isEmpty() || hashKeys == null || hashKeys.isEmpty()) return columns;
 
 		Map<String, String> renameByOldKey = new LinkedHashMap<>();
 		Set<String> deletedKeys = new HashSet<>();
-		for (Map.Entry<String, HashEntryInfo> entry : hashKeys.entrySet()) {
-			HashEntryInfo info = entry.getValue();
+		for (Map.Entry<String, P3HashEntry> entry : hashKeys.entrySet()) {
+			P3HashEntry info = entry.getValue();
 			if (P3VariableParser.isDeletedHashEntry(info)) {
 				deletedKeys.add(entry.getKey());
 			} else if (P3VariableParser.isRenamedHashEntry(info)) {
@@ -314,61 +353,124 @@ final class P3VariableEffectiveShape {
 		return result.isEmpty() ? null : result;
 	}
 
-	static @NotNull HashEntryInfo mergeHashEntryInfo(
-			@NotNull HashEntryInfo oldInfo,
-			@NotNull HashEntryInfo newInfo
+	static @NotNull P3HashEntry mergeP3HashEntry(
+			@NotNull P3HashEntry oldInfo,
+			@NotNull P3HashEntry newInfo
 	) {
 		if (isBuiltinSystemFieldReadChain(oldInfo, newInfo)) {
 			return oldInfo;
 		}
-		if (isMethodResultEntry(oldInfo) && !isMethodResultEntry(newInfo) && newInfo.offset >= 0) {
+		if (!newInfo.syntheticReadChain && isMethodResultEntry(oldInfo) && !isMethodResultEntry(newInfo) && newInfo.offset >= 0) {
 			return newInfo;
 		}
-		String mergedClassName = chooseRicherClassName(oldInfo.className, newInfo.className);
+		boolean keepOldMethodResult = newInfo.syntheticReadChain && isMethodResultEntry(oldInfo) && !isMethodResultEntry(newInfo);
+		String mergedClassName = keepOldMethodResult
+				? oldInfo.className
+				: chooseRicherClassName(oldInfo.className, newInfo.className);
 		List<String> mergedColumns = newInfo.columns != null ? newInfo.columns : oldInfo.columns;
-		Map<String, HashEntryInfo> mergedNested = mergeHashEntryMaps(oldInfo.nestedKeys, newInfo.nestedKeys);
-		int mergedOffset = newInfo.offset >= 0 ? newInfo.offset : oldInfo.offset;
+		Map<String, P3HashEntry> mergedNested = shouldResetNestedShape(oldInfo, newInfo)
+				? null
+				: mergeHashEntryMaps(oldInfo.nestedKeys, newInfo.nestedKeys);
+		boolean keepOldRealTarget = newInfo.syntheticReadChain && !oldInfo.syntheticReadChain && oldInfo.offset >= 0;
+		int mergedOffset = !keepOldRealTarget && newInfo.offset >= 0 ? newInfo.offset : oldInfo.offset;
 		com.intellij.openapi.vfs.VirtualFile mergedFile =
-				newInfo.offset >= 0 && newInfo.file != null ? newInfo.file : oldInfo.file;
+				!keepOldRealTarget && newInfo.offset >= 0 && newInfo.file != null ? newInfo.file : oldInfo.file;
 		boolean useNewMethodMeta = newInfo.methodName != null
 				|| newInfo.targetClassName != null
 				|| newInfo.receiverVarKey != null;
 		String mergedSourceVarKey = newInfo.sourceVarKey != null ? newInfo.sourceVarKey : oldInfo.sourceVarKey;
-		return new HashEntryInfo(
+		String mergedDescription = newInfo.description != null ? newInfo.description : oldInfo.description;
+		boolean mergedSyntheticReadChain = oldInfo.syntheticReadChain && newInfo.syntheticReadChain;
+		return new P3HashEntry(
 				mergedClassName,
 				mergedColumns,
+				oldInfo.columnShape != null ? oldInfo.columnShape : newInfo.columnShape,
+				mergedDescription,
 				mergedNested,
 				mergedOffset,
 				mergedFile,
 				mergedSourceVarKey,
 				useNewMethodMeta ? newInfo.methodName : oldInfo.methodName,
 				useNewMethodMeta ? newInfo.targetClassName : oldInfo.targetClassName,
-				useNewMethodMeta ? newInfo.receiverVarKey : oldInfo.receiverVarKey
+				useNewMethodMeta ? newInfo.receiverVarKey : oldInfo.receiverVarKey,
+				mergedSyntheticReadChain
 		);
 	}
 
-	private static boolean isMethodResultEntry(@NotNull HashEntryInfo info) {
-		return P3VariableFileIndex.VariableTypeInfo.METHOD_CALL_MARKER.equals(info.className)
+	private static boolean isMethodResultEntry(@NotNull P3HashEntry info) {
+		return P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(info.className)
 				|| info.methodName != null
 				|| info.targetClassName != null
 				|| info.receiverVarKey != null;
 	}
 
-	static @Nullable HashEntryInfo resolveHashEntry(
-			@NotNull Map<String, HashEntryInfo> currentKeys,
+	private static boolean shouldResetNestedShape(
+			@NotNull P3HashEntry oldInfo,
+			@NotNull P3HashEntry newInfo
+	) {
+		if (newInfo.syntheticReadChain || newInfo.offset < 0 || newInfo.nestedKeys != null) {
+			return false;
+		}
+		if (P3VariableParser.isDeletedHashEntry(newInfo) || P3VariableParser.isRenamedHashEntry(newInfo)) {
+			return false;
+		}
+		if (isMethodResultEntry(oldInfo) && !isMethodResultEntry(newInfo)) {
+			return true;
+		}
+		return oldInfo.nestedKeys != null && !oldInfo.nestedKeys.isEmpty();
+	}
+
+	static @Nullable P3HashEntry resolveHashEntry(
+			@NotNull Map<String, P3HashEntry> currentKeys,
 			@NotNull String key
 	) {
 		if ("*".equals(key)) {
 			return resolveDynamicHashEntry(currentKeys);
 		}
-		HashEntryInfo entry = currentKeys.get(key);
-		HashEntryInfo wildcard = resolveWildcardEntry(currentKeys);
+		P3HashEntry entry = currentKeys.get(key);
+		P3HashEntry wildcard = resolveWildcardEntry(currentKeys);
 		if (entry == null) return wildcard;
 		if (wildcard == null || P3VariableParser.isDeletedHashEntry(entry)
 				|| P3VariableParser.isRenamedHashEntry(entry)) {
 			return entry;
 		}
-		return mergeHashEntryInfo(wildcard, entry);
+		P3HashEntry directWildcard = currentKeys.get("*");
+		if (shouldMergeDirectWildcardIntoExactEntry(entry, directWildcard)) {
+			return mergeP3HashEntry(directWildcard, entry);
+		}
+		if (hasOwnExactHashEntryShape(entry)) {
+			return entry;
+		}
+		return mergeP3HashEntry(wildcard, entry);
+	}
+
+	private static boolean shouldMergeDirectWildcardIntoExactEntry(
+			@NotNull P3HashEntry entry,
+			@Nullable P3HashEntry wildcard
+	) {
+		return wildcard != null
+				&& !wildcard.syntheticReadChain
+				&& entry.nestedKeys != null
+				&& !entry.nestedKeys.isEmpty()
+				&& wildcard.nestedKeys != null
+				&& !wildcard.nestedKeys.isEmpty()
+				&& entry.offset >= 0
+				&& wildcard.offset >= entry.offset;
+	}
+
+	private static boolean hasOwnExactHashEntryShape(@NotNull P3HashEntry entry) {
+		if (entry.columns != null || entry.columnShape != null) {
+			return true;
+		}
+		if (entry.nestedKeys != null && !entry.nestedKeys.isEmpty()) {
+			return true;
+		}
+		return entry.className != null
+				&& !entry.className.isEmpty()
+				&& !P3VariableFileIndex.UNKNOWN_TYPE.equals(entry.className)
+				&& !"hash".equals(entry.className)
+				&& !"array".equals(entry.className)
+				&& !"string".equals(entry.className);
 	}
 
 	/**
@@ -376,24 +478,24 @@ final class P3VariableEffectiveShape {
 	 * Пример: $data[$.key1[$.xxx[]] $.key2[$.yyy[]]] + ^data.add[^hash::sql{...}]
 	 * → $data.x. → {xxx, yyy} (от key1, key2) + {name, value} (от *)
 	 */
-	static @Nullable HashEntryInfo resolveWildcardEntry(
-			@NotNull Map<String, HashEntryInfo> currentKeys
+	static @Nullable P3HashEntry resolveWildcardEntry(
+			@NotNull Map<String, P3HashEntry> currentKeys
 	) {
-		HashEntryInfo wildcard = currentKeys.get("*");
+		P3HashEntry wildcard = currentKeys.get("*");
 		if (wildcard == null) return null;
 
-		Map<String, HashEntryInfo> merged = new LinkedHashMap<>();
-		for (Map.Entry<String, HashEntryInfo> entry : currentKeys.entrySet()) {
+		Map<String, P3HashEntry> merged = new LinkedHashMap<>();
+		for (Map.Entry<String, P3HashEntry> entry : currentKeys.entrySet()) {
 			if (!"*".equals(entry.getKey()) && entry.getValue().nestedKeys != null) {
-				merged.putAll(entry.getValue().nestedKeys);
+				merged = mergeHashEntryMaps(merged, entry.getValue().nestedKeys);
 			}
 		}
 		if (wildcard.nestedKeys != null) {
-			merged.putAll(wildcard.nestedKeys);
+			merged = mergeHashEntryMaps(merged, wildcard.nestedKeys);
 		}
 
 		if (merged.isEmpty()) return wildcard;
-		return new HashEntryInfo(
+		return new P3HashEntry(
 				wildcard.className,
 				null,
 				merged,
@@ -410,29 +512,99 @@ final class P3VariableEffectiveShape {
 	 * Динамический сегмент .[$key] нормализуется в "*".
 	 * Если явного wildcard нет, берём объединённую форму всех известных значений.
 	 */
-	static @Nullable HashEntryInfo resolveDynamicHashEntry(
-			@NotNull Map<String, HashEntryInfo> currentKeys
+	static @Nullable P3HashEntry resolveDynamicHashEntry(
+			@NotNull Map<String, P3HashEntry> currentKeys
 	) {
-		HashEntryInfo wildcard = resolveWildcardEntry(currentKeys);
+		P3HashEntry wildcard = resolveWildcardEntry(currentKeys);
 		if (wildcard != null) return wildcard;
 
-		HashEntryInfo merged = null;
-		for (Map.Entry<String, HashEntryInfo> currentEntry : currentKeys.entrySet()) {
+		P3HashEntry merged = null;
+		for (Map.Entry<String, P3HashEntry> currentEntry : currentKeys.entrySet()) {
 			if ("*".equals(currentEntry.getKey())) continue;
-			HashEntryInfo valueInfo = currentEntry.getValue();
+			P3HashEntry valueInfo = currentEntry.getValue();
 			if (valueInfo == null
 					|| P3VariableParser.isDeletedHashEntry(valueInfo)
 					|| P3VariableParser.isRenamedHashEntry(valueInfo)) {
 				continue;
 			}
-			merged = merged == null ? valueInfo : mergeHashEntryInfo(merged, valueInfo);
+			merged = merged == null ? valueInfo : mergeP3HashEntry(merged, valueInfo);
 		}
 		return merged;
 	}
 
+	static @Nullable Map<String, P3HashEntry> hashKeysFromColumns(
+			@Nullable List<String> columns
+	) {
+		if (columns == null || columns.isEmpty()) return null;
+		Map<String, P3HashEntry> result = new LinkedHashMap<>();
+		for (String column : columns) {
+			result.put(column, new P3HashEntry(P3VariableFileIndex.UNKNOWN_TYPE));
+		}
+		return result;
+	}
+
+	static @Nullable Map<String, P3HashEntry> collectForeachElementKeys(
+			@Nullable Map<String, P3HashEntry> collectionKeys
+	) {
+		if (collectionKeys == null || collectionKeys.isEmpty()) return null;
+
+		Map<String, P3HashEntry> result = new LinkedHashMap<>();
+		for (Map.Entry<String, P3HashEntry> entry : collectionKeys.entrySet()) {
+			P3HashEntry valueInfo = entry.getValue();
+			if (valueInfo != null && valueInfo.nestedKeys != null && !valueInfo.nestedKeys.isEmpty()) {
+				result = mergeHashEntryMaps(result, unwrapWildcardOnlyKeys(valueInfo.nestedKeys));
+			}
+		}
+
+		return result.isEmpty() ? null : result;
+	}
+
+	static @NotNull Map<String, P3HashEntry> unwrapWildcardOnlyKeys(
+			@NotNull Map<String, P3HashEntry> keys
+	) {
+		Map<String, P3HashEntry> current = keys;
+		while (current.size() == 1 && current.containsKey("*")) {
+			P3HashEntry wildcard = current.get("*");
+			if (wildcard == null || wildcard.nestedKeys == null || wildcard.nestedKeys.isEmpty()) {
+				break;
+			}
+			current = wildcard.nestedKeys;
+		}
+		return current;
+	}
+
+	static @NotNull Map<String, P3HashEntry> completionHashKeys(
+			@NotNull Map<String, P3HashEntry> keys
+	) {
+		if (!keys.containsKey("*")) {
+			return keys;
+		}
+		P3HashEntry wildcard = keys.get("*");
+		Map<String, P3HashEntry> result;
+		if (hasOwnTopLevelKeysBesideWildcard(keys)
+				&& wildcard != null
+				&& wildcard.nestedKeys != null
+				&& !wildcard.nestedKeys.isEmpty()) {
+			result = mergeHashEntryMaps(wildcard.nestedKeys, keys);
+		} else {
+			result = new LinkedHashMap<>(keys);
+		}
+		result.remove("*");
+		return result;
+	}
+
+	static boolean hasOwnTopLevelKeysBesideWildcard(@NotNull Map<String, P3HashEntry> keys) {
+		for (String key : keys.keySet()) {
+			if (!"*".equals(key)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private static boolean isBuiltinSystemFieldReadChain(
-			@NotNull HashEntryInfo oldInfo,
-			@NotNull HashEntryInfo newInfo
+			@NotNull P3HashEntry oldInfo,
+			@NotNull P3HashEntry newInfo
 	) {
 		if (!Parser3BuiltinMethods.isBuiltinClass(oldInfo.className)) return false;
 		if (!"hash".equals(newInfo.className)) return false;

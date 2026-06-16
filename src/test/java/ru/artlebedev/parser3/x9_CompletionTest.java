@@ -171,6 +171,22 @@ public class x9_CompletionTest extends Parser3TestCase {
 		return result;
 	}
 
+	private LookupElementPresentation getCompletionPresentation(String path, String content, String lookupString) {
+		configureParser3TextFile(path, content);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть элементы completion", elements);
+		for (LookupElement element : elements) {
+			if (lookupString.equals(element.getLookupString())) {
+				return LookupElementPresentation.renderElement(element);
+			}
+		}
+		fail("Не найден completion '" + lookupString + "', есть: " +
+				Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList()));
+		return null;
+	}
+
 	private void configureParser3TextFile(@NotNull String path, @NotNull String content) {
 		VirtualFile vf = createParser3FileInDir(path, content);
 		myFixture.configureFromExistingVirtualFile(vf);
@@ -228,6 +244,22 @@ public class x9_CompletionTest extends Parser3TestCase {
 		}
 	}
 
+	private void assertRealKeysWithoutDotTemplates(
+			@NotNull String message,
+			@NotNull List<String> completions,
+			@NotNull List<String> realKeys,
+			@NotNull List<String> dotTemplates
+	) {
+		for (String realKey : realKeys) {
+			assertTrue(message + " должен содержать реальный ключ " + realKey + ": " + completions,
+					completions.contains(realKey));
+		}
+		for (String dotTemplate : dotTemplates) {
+			assertFalse(message + " не должен подмешивать dot-шаблон " + dotTemplate + " при набранном префиксе: " + completions,
+					completions.contains(dotTemplate));
+		}
+	}
+
 	private void assertActiveLookupFirstItemSelected(@NotNull String message, @NotNull LookupImpl lookup) {
 		waitForDefaultLookupSelection(lookup);
 		List<String> names = lookup.getItems().stream()
@@ -241,10 +273,28 @@ public class x9_CompletionTest extends Parser3TestCase {
 	}
 
 	private LookupImpl assertActiveLookupImpl(@NotNull String message) {
-		Lookup activeLookup = getActiveLookup();
+		Lookup activeLookup = waitForActiveLookup();
 		assertNotNull(message + ": popup должен быть открыт", activeLookup);
 		assertTrue(message + ": popup должен быть LookupImpl", activeLookup instanceof LookupImpl);
 		return (LookupImpl) activeLookup;
+	}
+
+	private Lookup waitForActiveLookup() {
+		for (int i = 0; i < 30; i++) {
+			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+			Lookup lookup = getActiveLookup();
+			if (lookup != null) {
+				return lookup;
+			}
+			try {
+				Thread.sleep(30);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new AssertionError("Прервали ожидание active lookup", e);
+			}
+		}
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+		return getActiveLookup();
 	}
 
 	private Lookup getActiveLookup() {
@@ -309,6 +359,48 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"}\n" +
 						"$VAR_FROM_CLASS.assigned_key[value]\n" +
 						"$self.VAR_FROM_CLASS.<caret>\n");
+		createParser3FileInDir(rootDir + "/www/caret_plain_access.p",
+				"@auto[]\n" +
+						"^use[UserClass.p]\n" +
+						"^if(!def $MAIN:VAR_FROM_CLASS.main_read_key){\n" +
+						"\t^rem{read-chain через MAIN}\n" +
+						"}\n" +
+						"^if(!def $self.VAR_FROM_CLASS.self_read_key){\n" +
+						"\t^rem{read-chain через self}\n" +
+						"}\n" +
+						"^if(!def $VAR_FROM_CLASS.normal_read_key){\n" +
+						"\t^rem{read-chain без префикса}\n" +
+						"}\n" +
+						"$VAR_FROM_CLASS.assigned_key[value]\n" +
+						"^VAR_FROM_CLASS.<caret>\n");
+		createParser3FileInDir(rootDir + "/www/caret_main_access.p",
+				"@auto[]\n" +
+						"^use[UserClass.p]\n" +
+						"^if(!def $MAIN:VAR_FROM_CLASS.main_read_key){\n" +
+						"\t^rem{read-chain через MAIN}\n" +
+						"}\n" +
+						"^if(!def $self.VAR_FROM_CLASS.self_read_key){\n" +
+						"\t^rem{read-chain через self}\n" +
+						"}\n" +
+						"^if(!def $VAR_FROM_CLASS.normal_read_key){\n" +
+						"\t^rem{read-chain без префикса}\n" +
+						"}\n" +
+						"$VAR_FROM_CLASS.assigned_key[value]\n" +
+						"^MAIN:VAR_FROM_CLASS.<caret>\n");
+		createParser3FileInDir(rootDir + "/www/caret_self_access.p",
+				"@auto[]\n" +
+						"^use[UserClass.p]\n" +
+						"^if(!def $MAIN:VAR_FROM_CLASS.main_read_key){\n" +
+						"\t^rem{read-chain через MAIN}\n" +
+						"}\n" +
+						"^if(!def $self.VAR_FROM_CLASS.self_read_key){\n" +
+						"\t^rem{read-chain через self}\n" +
+						"}\n" +
+						"^if(!def $VAR_FROM_CLASS.normal_read_key){\n" +
+						"\t^rem{read-chain без префикса}\n" +
+						"}\n" +
+						"$VAR_FROM_CLASS.assigned_key[value]\n" +
+						"^self.VAR_FROM_CLASS.<caret>\n");
 		createParser3FileInDir(rootDir + "/www/UserClass.p",
 				"@CLASS\n" +
 						"UsClass\n" +
@@ -399,6 +491,73 @@ public class x9_CompletionTest extends Parser3TestCase {
 				1, java.util.Collections.frequency(completions, "used_file_assigned_key"));
 	}
 
+	private void assertMainVariableCaretClassKeys(
+			@NotNull String message,
+			@NotNull List<String> completions
+	) {
+		for (String key : mainVariableClassKeys()) {
+			String caretKey = key + ".";
+			assertTrue(message + ": нет " + caretKey + ", есть: " + completions,
+					completions.contains(caretKey));
+			assertEquals(message + ": " + caretKey + " должен быть без дублей, есть: " + completions,
+					1, java.util.Collections.frequency(completions, caretKey));
+		}
+	}
+
+	private List<String> mainVariableClassKeys() {
+		return java.util.List.of(
+				"real_key",
+				"main_read_key",
+				"self_read_key",
+				"normal_read_key",
+				"assigned_key",
+				"used_file_read_key",
+				"used_file_assigned_key"
+		);
+	}
+
+	private void assertMainVariableCompletionParity(
+			@NotNull List<String> plainCompletions,
+			@NotNull List<String> mainCompletions,
+			@NotNull List<String> selfCompletions
+	) {
+		for (String key : mainVariableClassKeys()) {
+			assertEquals("Plain и MAIN completion должны одинаково показывать " + key,
+					java.util.Collections.frequency(plainCompletions, key),
+					java.util.Collections.frequency(mainCompletions, key));
+			assertEquals("Plain и self completion должны одинаково показывать " + key,
+					java.util.Collections.frequency(plainCompletions, key),
+					java.util.Collections.frequency(selfCompletions, key));
+		}
+	}
+
+	private void assertMainVariableCaretCompletionParity(
+			@NotNull List<String> plainCompletions,
+			@NotNull List<String> mainCompletions,
+			@NotNull List<String> selfCompletions
+	) {
+		for (String key : mainVariableClassKeys()) {
+			String caretKey = key + ".";
+			assertEquals("Caret plain и caret MAIN completion должны одинаково показывать " + caretKey,
+					java.util.Collections.frequency(plainCompletions, caretKey),
+					java.util.Collections.frequency(mainCompletions, caretKey));
+			assertEquals("Caret plain и caret self completion должны одинаково показывать " + caretKey,
+					java.util.Collections.frequency(plainCompletions, caretKey),
+					java.util.Collections.frequency(selfCompletions, caretKey));
+		}
+	}
+
+	private void assertMainVariableDollarAndCaretCompletionParity(
+			@NotNull List<String> dollarCompletions,
+			@NotNull List<String> caretCompletions
+	) {
+		for (String key : mainVariableClassKeys()) {
+			assertEquals("Dollar и caret completion должны одинаково показывать " + key,
+					java.util.Collections.frequency(dollarCompletions, key),
+					java.util.Collections.frequency(caretCompletions, key + "."));
+		}
+	}
+
 	private void assertRealAutoStyleKeys(
 			@NotNull String message,
 			@NotNull List<String> completions
@@ -447,6 +606,38 @@ public class x9_CompletionTest extends Parser3TestCase {
 			}
 			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
 		});
+	}
+
+	private void assertDotInsertOpenedKeyPopup(
+			@NotNull String message,
+			@NotNull String insertedLookup,
+			@NotNull String... expectedKeys
+	) {
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter(insertedLookup);
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+		try {
+			AutoPopupController.getInstance(getProject()).waitForDelayedActions(5, TimeUnit.SECONDS);
+		} catch (java.util.concurrent.TimeoutException e) {
+			throw new AssertionError(message + ": не дождались delayed auto-popup actions", e);
+		}
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+		try {
+			AutoPopupController.getInstance(getProject()).waitForDelayedActions(5, TimeUnit.SECONDS);
+		} catch (java.util.concurrent.TimeoutException e) {
+			throw new AssertionError(message + ": не дождались второго delayed auto-popup actions", e);
+		}
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		LookupImpl lookup = assertActiveLookupImpl(message);
+		assertActiveLookupFirstItemSelected(message, lookup);
+		List<String> names = getLookupNames(lookup);
+		for (String expectedKey : expectedKeys) {
+			assertTrue(message + " должен содержать ключ " + expectedKey + ", есть: " + names,
+					names.contains(expectedKey));
+		}
+		assertFalse(message + " не должен оставлять root-variable popup: " + names,
+				names.contains(insertedLookup));
 	}
 
 	private void assertHashKeyDotCompletionWithUserTemplates(@NotNull String message, @NotNull List<String> completions) {
@@ -734,6 +925,47 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertFalse("Чужой prefix не должен попадать в completion, есть: " + names, names.contains("aa_1."));
 	}
 
+	public void testDollarVarPrefix_doesNotShowUserTemplates() {
+		withUserTemplates(List.of(
+				createUserTemplate(
+						"foreach",
+						"Перебор элементов массива или хеша",
+						".foreach[key;value]{\n\t<CURSOR>\n}"
+				),
+				createUserTemplate(
+						"curl:load",
+						"Загрузка файла с удаленного сервера",
+						"^curl:load[\n\t$.url[<CURSOR>]\n]"
+				),
+				createUserTemplate(
+						"mail:send",
+						"Отправка сообщения по электронной почте",
+						"^mail:send[\n\t$.from[<CURSOR>]\n]"
+				)
+		), () -> {
+			List<String> names = getCompletions("dollar_prefix_no_user_templates.p",
+					"@main[]\n" +
+							"$adminPerson[\n" +
+							"\t$.id[]\n" +
+							"]\n" +
+							"$ADMINS[\n" +
+							"\t$.id[]\n" +
+							"]\n" +
+							"$admin<caret>\n");
+
+			assertTrue("Completion по $admin должен показывать adminPerson., есть: " + names,
+					names.contains("adminPerson."));
+			assertTrue("Completion по $admin должен показывать ADMINS., есть: " + names,
+					names.contains("ADMINS."));
+			assertFalse("Completion по $admin не должен показывать .foreach[]: " + names,
+					names.contains("foreach[]"));
+			assertFalse("Completion по $admin не должен показывать ^curl:load[]: " + names,
+					names.contains("curl:load[]"));
+			assertFalse("Completion по $admin не должен показывать ^mail:send[]: " + names,
+					names.contains("mail:send[]"));
+		});
+	}
+
 	public void testBooleanCompletion_inVariableRoundExpression() {
 		assertCompletionContains("test_bool_var.p",
 				"@main[]\n" +
@@ -750,6 +982,62 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"\t$.var(<caret>)\n" +
 						"]",
 				"true", "false");
+	}
+
+	public void testBooleanCompletion_inOneLineHashKeyDotRoundExpression() {
+		assertCompletionContains("test_bool_hash_key_dot.p",
+				"@main[]\n" +
+						"# обезличенный минимальный кейс errors/1.p: boolean внутри hash-key через точку в той же строке\n" +
+						"$data[\n" +
+						"\t$.x(true)\n" +
+						"\t$.y(false)\n" +
+						"]\n" +
+						"$data.y(<caret>)",
+				"true", "false");
+
+		configureParser3TextFile("test_bool_hash_key_dot_autopopup.p",
+				"@main[]\n" +
+						"# обезличенный минимальный кейс errors/1.p: auto-popup boolean внутри hash-key через точку\n" +
+						"$data[\n" +
+						"\t$.x(true)\n" +
+						"\t$.y(false)\n" +
+						"]\n" +
+						"$data.y(<caret>)");
+		assertTrue("Набор t в $data.y( должен запускать boolean auto-popup",
+				ru.artlebedev.parser3.completion.P3CompletionUtils.shouldAutoPopupBooleanLiteral(
+						myFixture.getEditor().getDocument().getCharsSequence(),
+						myFixture.getCaretOffset(),
+						't'
+				));
+		myFixture.type("t");
+		myFixture.complete(CompletionType.BASIC);
+		LookupImpl lookup = assertActiveLookupImpl("Boolean auto-popup после $data.y(t");
+		assertActiveLookupFirstItemSelected("Boolean auto-popup после $data.y(t", lookup);
+	}
+
+	public void testBooleanCompletion_inDynamicHashKeyDotRoundExpression() {
+		assertCompletionContains("test_bool_dynamic_hash_key_dot.p",
+				"@main[]\n" +
+						"# обезличенный минимальный кейс errors/1.p: boolean внутри динамического hash-key\n" +
+						"$some.var[name]\n" +
+						"$data.[$some.var](<caret>)",
+				"true", "false");
+
+		configureParser3TextFile("test_bool_dynamic_hash_key_dot_autopopup.p",
+				"@main[]\n" +
+						"# обезличенный минимальный кейс errors/1.p: auto-popup boolean внутри динамического hash-key\n" +
+						"$some.var[name]\n" +
+						"$data.[$some.var](<caret>)");
+		assertTrue("Набор f в $data.[$some.var]( должен запускать boolean auto-popup",
+				ru.artlebedev.parser3.completion.P3CompletionUtils.shouldAutoPopupBooleanLiteral(
+						myFixture.getEditor().getDocument().getCharsSequence(),
+						myFixture.getCaretOffset(),
+						'f'
+				));
+		myFixture.type("f");
+		myFixture.complete(CompletionType.BASIC);
+		LookupImpl lookup = assertActiveLookupImpl("Boolean auto-popup после $data.[$some.var](f");
+		assertActiveLookupFirstItemSelected("Boolean auto-popup после $data.[$some.var](f", lookup);
 	}
 
 	public void testBooleanCompletion_inIfAndWhileExpressions() {
@@ -823,6 +1111,20 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertEquals("Конфигурация перед @auto", typeTexts.get("conf[filespec]"));
 		assertEquals("Автозагрузка классов по имени", typeTexts.get("autouse[className]"));
 		assertEquals("Постобработка результата @main", typeTexts.get("postprocess[body]"));
+	}
+
+	public void testDollarCompletion_autouseParamInsideBracedUsePathKeepsOpeningBrace() {
+		configureParser3TextFile("www/errors/3_autouse_braced_use_path.p",
+				"@autouse[className]\n" +
+						"^use[/api/_lib/${cla<caret>}.p]\n");
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletion("className");
+
+		assertEquals("Выбор className внутри ${cla} должен сохранить opening brace",
+				"@autouse[className]\n" +
+						"^use[/api/_lib/${className}.p]\n",
+				myFixture.getEditor().getDocument().getText());
 	}
 
 	public void testMethodCompletion_dynamicClassStaticMethodPrefix() {
@@ -966,6 +1268,74 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.contains("method1"));
 	}
 
+	public void testBuiltinTypedSqlStaticMethodCompletion() {
+		List<String> intCompletions = getCompletions("builtin_typed_sql_int_completion.p",
+				"@main[]\n" +
+						"# на основе документации Parser3 по int:sql/double:sql\n" +
+						"$count(^int:s<caret>)\n");
+		assertTrue("Completion для ^int:s должен содержать int:sql, есть: " + intCompletions,
+				intCompletions.contains("int:sql"));
+		assertFalse("Completion для ^int:s не должен дублировать короткий sql без класса: " + intCompletions,
+				intCompletions.contains("sql"));
+
+		List<String> doubleCompletions = getCompletions("builtin_typed_sql_double_completion.p",
+				"@main[]\n" +
+						"# на основе документации Parser3 по int:sql/double:sql\n" +
+						"$avg(^double:s<caret>)\n");
+		assertTrue("Completion для ^double:s должен содержать double:sql, есть: " + doubleCompletions,
+				doubleCompletions.contains("double:sql"));
+		assertFalse("Completion для ^double:s не должен дублировать короткий sql без класса: " + doubleCompletions,
+				doubleCompletions.contains("sql"));
+
+		List<String> voidCompletions = getCompletions("builtin_typed_sql_void_completion.p",
+				"@main[]\n" +
+						"# на основе документации Parser3 по void:sql\n" +
+						"^void:s<caret>\n");
+		assertTrue("Completion для ^void:s должен содержать void:sql, есть: " + voidCompletions,
+				voidCompletions.contains("void:sql"));
+		assertFalse("Completion для ^void:s не должен дублировать короткий sql без класса: " + voidCompletions,
+				voidCompletions.contains("sql"));
+	}
+
+	public void testBuiltinConstructorCompletionUsesSingleFullTemplateItems() {
+		List<String> dateCompletions = getCompletions("builtin_date_constructor_full_items.p",
+				"@main[]\n" +
+						"# на основе документации Parser3 по date::create/date::now/date::today/date::unix-timestamp\n" +
+						"^date::<caret>\n");
+
+		assertTrue("Completion для ^date:: должен содержать полный date::create, есть: " + dateCompletions,
+				dateCompletions.contains("date::create"));
+		assertTrue("Completion для ^date:: должен содержать полный date::now, есть: " + dateCompletions,
+				dateCompletions.contains("date::now"));
+		assertTrue("Completion для ^date:: должен содержать полный date::today, есть: " + dateCompletions,
+				dateCompletions.contains("date::today"));
+		assertTrue("Completion для ^date:: должен содержать полный date::unix-timestamp, есть: " + dateCompletions,
+				dateCompletions.contains("date::unix-timestamp"));
+		assertFalse("Completion для ^date:: не должен дублировать короткий create без класса: " + dateCompletions,
+				dateCompletions.contains("create"));
+		assertFalse("Completion для ^date:: не должен дублировать короткий now без класса: " + dateCompletions,
+				dateCompletions.contains("now"));
+		assertFalse("Completion для ^date:: не должен дублировать короткий today без класса: " + dateCompletions,
+				dateCompletions.contains("today"));
+		assertFalse("Completion для ^date:: не должен дублировать короткий unix-timestamp без класса: " + dateCompletions,
+				dateCompletions.contains("unix-timestamp"));
+	}
+
+	public void testBuiltinTypedSqlStaticMethodCompletionSelectsFirstItem() {
+		configureParser3TextFile("builtin_typed_sql_void_autopopup.p",
+				"@main[]\n" +
+						"# на основе документации Parser3 по void:sql\n" +
+						"^v<caret>\n");
+
+		myFixture.complete(CompletionType.BASIC);
+
+		LookupImpl lookup = assertActiveLookupImpl("Popup после ^v");
+		assertActiveLookupFirstItemSelected("Popup после ^v", lookup);
+		List<String> names = getLookupNames(lookup);
+		assertTrue("Popup после ^v должен содержать void:sql, есть: " + names,
+				names.contains("void:sql"));
+	}
+
 	public void testBooleanCompletion_notAfterHashChainInsideIf() {
 		assertCompletionNotContains("test_bool_if_after_hash_chain.p",
 				"@main[]\n" +
@@ -1001,7 +1371,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertExplicitCompletionContainsUserTemplate("test_explicit_user_templates_dollar_dot_without_caret.p",
 				"@main[]\n" +
 						"# на основе parser3/tests/010.html\n" +
-						"$var.t<caret>");
+						"$var.<caret>");
 		assertExplicitCompletionContainsUserTemplate("test_explicit_user_templates_after_finished_dollar_dot_expression.p",
 				"@main[]\n" +
 						"# на основе parser3/tests/010.html\n" +
@@ -1283,6 +1653,85 @@ public class x9_CompletionTest extends Parser3TestCase {
 		}
 	}
 
+	public void testDollarVar_mainLocals_methodCallLocalDoesNotLeakInAllMethodsMode() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS);
+		createParser3FileInDir("www/errors_2_min.p",
+				"@OPTIONS\n" +
+						"locals\n" +
+						"# на основе parser3/tests/176.html\n" +
+						"\n" +
+						"@main_code[]\n" +
+						"$res[^code[]]\n" +
+						"\n" +
+						"@code[]\n" +
+						"$<caret>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/errors_2_min.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> names = elements == null ? List.of() :
+				Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
+
+		assertFalse("Локальная $res из @main_code[] не должна попадать в completion внутри @code[], есть: " + names,
+				names.contains("res"));
+	}
+
+	public void testDollarVar_implicitResultCompletionAndNavigationUseSameVisibleVariable() {
+		createParser3FileInDir("www/implicit_result_visible.p",
+				"@OPTIONS\n" +
+						"locals\n" +
+						"# на основе parser3/tests/176.html\n" +
+						"\n" +
+						"@code[]\n" +
+						"$res<caret>\n"
+		);
+		VirtualFile completionFile = myFixture.findFileInTempDir("www/implicit_result_visible.p");
+		myFixture.configureFromExistingVirtualFile(completionFile);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> names = elements == null ? List.of() :
+				Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
+		assertTrue("$result должен приходить из общего visible-variable слоя, есть: " + names,
+				names.contains("result"));
+
+		createParser3FileInDir("www/implicit_result_navigation.p",
+				"@OPTIONS\n" +
+						"locals\n" +
+						"# на основе parser3/tests/176.html\n" +
+						"\n" +
+						"@code[]\n" +
+						"$result\n"
+		);
+		VirtualFile navigationFile = myFixture.findFileInTempDir("www/implicit_result_navigation.p");
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+		String content = myFixture.getFile().getText();
+		int methodOffset = content.indexOf("@code");
+		int usageOffset = content.indexOf("$result") + 1;
+		assertTrue("Метод @code[] не найден", methodOffset >= 0);
+		assertTrue("Использование $result не найдено", usageOffset > 0);
+
+		myFixture.getEditor().getCaretModel().moveToOffset(usageOffset);
+		com.intellij.psi.PsiElement[] targets =
+				com.intellij.codeInsight.navigation.actions.GotoDeclarationAction.findAllTargetElements(
+						getProject(), myFixture.getEditor(), usageOffset);
+
+		assertNotNull("У неявного $result должен быть navigation target", targets);
+		assertTrue("У неявного $result должен быть хотя бы один navigation target", targets.length > 0);
+		boolean foundMethod = false;
+		for (com.intellij.psi.PsiElement target : targets) {
+			if (target.getContainingFile() != null
+					&& navigationFile.equals(target.getContainingFile().getVirtualFile())
+					&& target.getTextOffset() == methodOffset) {
+				foundMethod = true;
+			}
+		}
+		assertTrue("Неявный $result должен вести к текущему методу @code[], targets="
+				+ Arrays.toString(targets), foundMethod);
+	}
+
 	/**
 	 * $MAIN:<caret> в method2 — видит глобальную $MAIN:gVar.
 	 */
@@ -1460,6 +1909,71 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.contains("beforeGlobal"));
 		assertFalse("$MAIN: не должен видеть локальную переменную из метода после @OPTIONS locals, есть: " + names,
 				names.contains("afterLocal"));
+	}
+
+	public void testMainAndSelfAliasInsideLocalsMethodKeepGlobalRootAndTableShape() {
+		String base =
+				"@get_users[][locals]\n" +
+						"^if(!$MAIN:USERS){\n" +
+						"\t$users[^table::sql{\n" +
+						"\t\tselect\n" +
+						"\t\t\tdistinct LOWER(trim(email)) AS email\n" +
+						"\t\tfrom\n" +
+						"\t\t\tusers\n" +
+						"\t\tWHERE\n" +
+						"\t\t\temail <> ''\n" +
+						"\t}]\n" +
+						"\t$MAIN:USERS[$users]\n" +
+						"}\n" +
+						"$result[$MAIN:USERS]\n" +
+						"\n" +
+						"@method[]\n";
+
+		List<String> mainRoot = getCompletions("www/main_alias_inside_locals_root.p",
+				base + "$MAIN:U<caret>\n");
+		assertTrue("$MAIN:U должен видеть USERS из alias-присваивания внутри [locals]: " + mainRoot,
+				mainRoot.contains("USERS") || mainRoot.contains("USERS."));
+
+		List<String> selfRoot = getCompletions("www/self_alias_inside_locals_root.p",
+				base + "$self.U<caret>\n");
+		assertTrue("$self.U в MAIN должен видеть USERS как эквивалент MAIN-переменной: " + selfRoot,
+				selfRoot.contains("USERS") || selfRoot.contains("USERS."));
+
+		List<String> mainColumns = getCompletions("www/main_alias_inside_locals_table_shape.p",
+				base + "$MAIN:USERS.<caret>\n");
+		assertTrue("$MAIN:USERS. должен сохранить колонку table alias-а $users: " + mainColumns,
+				mainColumns.contains("email"));
+
+		List<String> selfColumns = getCompletions("www/self_alias_inside_locals_table_shape.p",
+				base + "$self.USERS.<caret>\n");
+		assertTrue("$self.USERS. в MAIN должен сохранить колонку table alias-а $users: " + selfColumns,
+				selfColumns.contains("email"));
+	}
+
+	public void testMainReadChainGuardInsideLocalsMethodShowsRootAcrossPlainMainSelf() {
+		String plainBase =
+				"@get_items[][locals]\n" +
+						"^if(!$MAIN:plain_xxx){\n";
+		List<String> plainRoot = getCompletions("www/main_guard_plain_root.p",
+				plainBase + "\t$plain_x<caret>\n}\n");
+		assertTrue("$plain_x внутри guard должен видеть plain_xxx из $MAIN:plain_xxx read-chain: " + plainRoot,
+				plainRoot.contains("plain_xxx") || plainRoot.contains("plain_xxx."));
+
+		String mainBase =
+				"@get_items[][locals]\n" +
+						"^if(!$MAIN:main_xxx){\n";
+		List<String> mainRoot = getCompletions("www/main_guard_main_root.p",
+				mainBase + "\t$MAIN:main_x<caret>\n}\n");
+		assertTrue("$MAIN:main_x внутри guard должен видеть main_xxx из $MAIN:main_xxx read-chain: " + mainRoot,
+				mainRoot.contains("main_xxx") || mainRoot.contains("main_xxx."));
+
+		String selfBase =
+				"@get_items[][locals]\n" +
+						"^if(!$MAIN:self_xxx){\n";
+		List<String> selfRoot = getCompletions("www/main_guard_self_root.p",
+				selfBase + "\t$self.self_x<caret>\n}\n");
+		assertTrue("$self.self_x внутри guard должен видеть self_xxx как MAIN-equivalent read-chain: " + selfRoot,
+				selfRoot.contains("self_xxx") || selfRoot.contains("self_xxx."));
 	}
 
 	public void testDollarVar_classOptionsLocalsDoesNotAffectMethodsAboveIt() {
@@ -2746,6 +3260,71 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.contains("get_info"));
 	}
 
+	public void testDollarCompletion_autouseObjectBaseMethodResultKeepsHashKeys() throws Exception {
+		setDocumentRoot("autouse-object-base-method-result/www");
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		createParser3FileInDir("autouse-object-base-method-result/www/auto.p",
+				"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@autouse[className][locals]\n" +
+						"$file[/api/_lib/${className}.p]\n" +
+						"^if(!-f $file){$file[/api/_lib/data/${className}.p]}\n" +
+						"^use[$file]\n"
+		);
+		setMainAuto("autouse-object-base-method-result/www/auto.p");
+		createParser3FileInDir("autouse-object-base-method-result/www/api/_lib/data/Base.p",
+				"@CLASS\n" +
+						"Base\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@checkFullAccess[id]\n" +
+						"$result[\n" +
+						"\t$.ok(true)\n" +
+						"\t$.code(101)\n" +
+						"]\n"
+		);
+		createParser3FileInDir("autouse-object-base-method-result/www/api/_lib/data/Item.p",
+				"@CLASS\n" +
+						"Item\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@USE\n" +
+						"Base.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Base\n" +
+						"\n" +
+						"@create[]\n" +
+						"^BASE:create[]\n"
+		);
+		createParser3FileInDir("autouse-object-base-method-result/www/api/_mod/page.p",
+				"@mod_code[]\n" +
+						"$item[^Item::create[]]\n" +
+						"$access[^item.checkFullAccess[1]]\n" +
+						"$access.<caret>\n"
+		);
+
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		List<String> names = getCompletionsFromExistingFile("autouse-object-base-method-result/www/api/_mod/page.p");
+		assertTrue("$access. должен видеть ok из $result базового метода через @autouse, есть: " + names,
+				names.contains("ok"));
+		assertTrue("$access. должен видеть code из $result базового метода через @autouse, есть: " + names,
+				names.contains("code"));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup completion должен остаться открытым", lookup);
+		assertNotNull("В popup $access. должен быть выбран первый item", lookup.getCurrentItem());
+		assertEquals("Выбранный item $access. должен совпадать с первым элементом списка",
+				names.get(0), lookup.getCurrentItem().getLookupString());
+	}
+
 	public void testScopeContext_parser226RealAutouseLoadsClassMethod() {
 		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
 
@@ -3409,6 +3988,25 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.contains("create"));
 	}
 
+	public void testProcessGeneratedMethodCompletionUnescapesCaretSemicolonInTailText() {
+		LookupElementPresentation presentation = getCompletionPresentation(
+				"process-generated-method-escaped-tail.p",
+				"@main[]\n" +
+						"^if(^Debug:isDeveloper[]){\n" +
+						"\t^process[$MAIN:CLASS]{@test2[hExcepti^;ontStack]^#0Aasdf}\n" +
+						"}\n" +
+						"^tes<caret>\n",
+				"test2"
+		);
+
+		String tailText = presentation.getTailText();
+		assertNotNull("test2 должен иметь tailText с параметрами", tailText);
+		assertTrue("tailText должен показывать ; без escape-каретки: " + tailText,
+				tailText.contains("[hExcepti;ontStack]"));
+		assertFalse("tailText не должен показывать raw ^; из process-строки: " + tailText,
+				tailText.contains("^;"));
+	}
+
 	public void testScopeContext_getDefaultFromParser178IsNotPlainPropertyCompletion() {
 		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
 		createParser3FileInDir("scope-parser178/a.p",
@@ -3964,6 +4562,110 @@ public class x9_CompletionTest extends Parser3TestCase {
 				result.contains(hiddenPage));
 	}
 
+	public void testScopeContext_reverseClassVisibilityCacheInvalidatesWhenUseChanges() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		VirtualFile userClass = createParser3FileInDir("scope-reverse-class-cache/User.p",
+				"@CLASS\n" +
+						"User\n" +
+						"\n" +
+						"@create[]\n"
+		);
+		VirtualFile page = createParser3FileInDir("scope-reverse-class-cache/page.p",
+				"@main[]\n" +
+						"# на основе parser3/tests/182.html\n" +
+						"^User:create[]\n"
+		);
+
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		List<VirtualFile> firstResult = P3ScopeContext.getReverseClassSearchFiles(getProject(), userClass);
+		assertFalse("До добавления ^use[] класс не должен быть виден из page.p, есть: " + firstResult,
+				firstResult.contains(page));
+		List<VirtualFile> cachedResult = P3ScopeContext.getReverseClassSearchFiles(getProject(), userClass);
+		assertEquals("Повторный запрос обратной видимости должен вернуть тот же результат из кеша",
+				firstResult, cachedResult);
+
+		com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			com.intellij.openapi.editor.Document document =
+					com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(page);
+			assertNotNull("Должен существовать document тестового Parser3-файла", document);
+			int insertOffset = document.getText().indexOf("^User:create[]");
+			assertTrue("Fixture должен содержать вызов ^User:create[]", insertOffset >= 0);
+			document.insertString(insertOffset, "^use[User.p]\n");
+		});
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		List<VirtualFile> secondResult = P3ScopeContext.getReverseClassSearchFiles(getProject(), userClass);
+		assertTrue("После добавления ^use[] кеш обратной видимости должен инвалидироваться, есть: " + secondResult,
+				secondResult.contains(page));
+	}
+
+	public void testScopeContext_reverseClassNavigationUsesIndexedCandidates() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		VirtualFile userClass = createParser3FileInDir("scope-reverse-class-navigation/User.p",
+				"@CLASS\n" +
+						"User\n" +
+						"\n" +
+						"@create[]\n" +
+						"\n" +
+						"@validate[]\n"
+		);
+		VirtualFile page = createParser3FileInDir("scope-reverse-class-navigation/page.p",
+				"@main[]\n" +
+						"^use[User.p]\n" +
+						"^User:create[]\n"
+		);
+		VirtualFile hiddenPage = createParser3FileInDir("scope-reverse-class-navigation/hidden.p",
+				"@main[]\n" +
+						"^User:create[]\n"
+		);
+		VirtualFile childClass = createParser3FileInDir("scope-reverse-class-navigation/Child.p",
+				"@USE\n" +
+						"User.p\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Child\n" +
+						"\n" +
+						"@BASE\n" +
+						"User\n" +
+						"\n" +
+						"@run[]\n" +
+						"^self.validate[]\n"
+		);
+
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		List<VirtualFile> result = P3ScopeContext.getReverseClassNavigationFiles(getProject(), userClass, "User");
+		assertTrue("Файл с явным ^use[] и вызовом класса должен попасть в обратную навигацию: " + result,
+				result.contains(page));
+		assertTrue("Файл с наследником через @BASE должен попасть в обратную навигацию: " + result,
+				result.contains(childClass));
+		assertFalse("Файл с вызовом класса без видимого ^use[] не должен попасть в обратную навигацию: " + result,
+				result.contains(hiddenPage));
+
+		List<VirtualFile> cachedResult = P3ScopeContext.getReverseClassNavigationFiles(getProject(), userClass, "User");
+		assertEquals("Повторный запрос обратной навигации класса должен вернуть тот же результат из кеша",
+				result, cachedResult);
+
+		com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			com.intellij.openapi.editor.Document document =
+					com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(hiddenPage);
+			assertNotNull("Должен существовать document тестового Parser3-файла", document);
+			int insertOffset = document.getText().indexOf("^User:create[]");
+			assertTrue("Fixture должен содержать вызов ^User:create[]", insertOffset >= 0);
+			document.insertString(insertOffset, "^use[User.p]\n");
+		});
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		List<VirtualFile> invalidatedResult = P3ScopeContext.getReverseClassNavigationFiles(getProject(), userClass, "User");
+		assertTrue("После добавления ^use[] кеш обратной навигации класса должен инвалидироваться: " + invalidatedResult,
+				invalidatedResult.contains(hiddenPage));
+	}
+
 	// =============================================================================
 	// РАЗДЕЛ 4: ^var. автокомплит методов объекта
 	// =============================================================================
@@ -4038,6 +4740,119 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.stream().anyMatch(n -> n.contains("join") || n.contains("select")));
 		assertTrue("После ^1&asdf. должны оставаться пользовательские шаблоны: " + names,
 				names.contains("curl:load[]"));
+	}
+
+	public void testCaretMethodCompletion_unknownReceiverShowsBuiltinObjectMethods() {
+		createParser3FileInDir("www/test_method_completion_unknown_receiver_no_builtin_methods.p",
+				"@main[]\n" +
+						"$var[asdf]\n" +
+						"^var.<caret>\n" +
+						"^some.\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/test_method_completion_unknown_receiver_no_builtin_methods.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> names = elements == null ? List.of() : Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+
+		assertTrue("Для неизвестного receiver должны показываться builtin object methods: " + names,
+				names.contains("save") && names.contains("select") && names.contains("join"));
+		assertTrue("Пользовательские шаблоны должны оставаться доступными: " + names,
+				names.contains("foreach[]"));
+
+		myFixture.getEditor().getCaretModel().moveToOffset(myFixture.getFile().getText().indexOf("^some.") + "^some.".length());
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] unresolvedElements = myFixture.getLookupElements();
+		List<String> unresolvedNames = unresolvedElements == null ? List.of() : Arrays.stream(unresolvedElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("Для полностью неизвестного receiver тоже должны показываться builtin object methods: " + unresolvedNames,
+				unresolvedNames.contains("save") && unresolvedNames.contains("select") && unresolvedNames.contains("join"));
+		assertTrue("Для полностью неизвестного receiver пользовательские шаблоны должны оставаться доступными: " + unresolvedNames,
+				unresolvedNames.contains("foreach[]"));
+	}
+
+	public void testCaretMethodCompletion_errors7NestedMethodResultShowsBuiltinMethods() {
+		String content = "@main[]\n" +
+						"$album[^hash::create[]]\n" +
+						"$album.photos[^get_items[\n" +
+						"\t$.album_id($album.id)\n" +
+						"]]\n" +
+						"^album.photos.<caret>\n" +
+						"\n" +
+						"@get_items[setting]\n" +
+						"$list[^array::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, uid, file_name, is_cover, file_size AS size\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE\n" +
+						"\t\talbum_id = '$album.id'\n" +
+						"}]\n" +
+						"^list.foreach[;v]{\n" +
+						"\t$srcs[^get_file_src[$v.uid;$v.file_name]]\n" +
+						"\t$v.preview[$srcs.preview]\n" +
+						"\t$v.big[$srcs.big]\n" +
+						"\t$v.size($v.size)\n" +
+						"\t^if($v.is_cover > 0){\n" +
+						"\t\t$v.cover(true)\n" +
+						"\t}\n" +
+						"\t^v.delete[is_cover]\n" +
+						"\t^v.delete[file_name]\n" +
+						"}\n" +
+						"$result[$list]\n";
+		VirtualFile vf = createParser3FileInDir("www/errors7_nested_method_result_builtin_methods.p", content);
+		myFixture.configureFromExistingVirtualFile(vf);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть элементы completion", elements);
+		assertTrue("Completion должен содержать хотя бы один элемент", elements.length > 0);
+		List<String> completions = elements == null ? List.of() : Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Lookup должен быть открыт", lookup);
+		assertNotNull("Первый элемент completion должен быть выбран автоматически", lookup.getCurrentItem());
+		assertEquals("Выбранный элемент должен быть первым в списке",
+				elements[0].getLookupString(), lookup.getCurrentItem().getLookupString());
+		ru.artlebedev.parser3.index.P3ResolvedMethodResult methodResolve =
+				ru.artlebedev.parser3.index.P3MethodDocTypeResolver.getInstance(getProject()).getMethodResolveResult(
+						"get_items",
+						null,
+						java.util.List.of(myFixture.getFile().getVirtualFile())
+				);
+		ru.artlebedev.parser3.index.P3ResolveResult photosResolve =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).resolveChainResult(
+						"album.photos",
+						new ru.artlebedev.parser3.index.P3ResolverContext(
+								getProject(),
+								myFixture.getFile().getVirtualFile(),
+								myFixture.getCaretOffset(),
+								java.util.List.of(myFixture.getFile().getVirtualFile()),
+								ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
+								ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.CALL
+						).withCompletionItemsRequired(true)
+				);
+
+		assertNotNull("get_items должен резолвиться", methodResolve);
+		assertEquals("$result[$list] внутри @get_items должен иметь array",
+				"array", methodResolve.valueRef.shape.className);
+		assertNotNull("album.photos должен резолвиться", photosResolve);
+		ru.artlebedev.parser3.index.P3ResolvedSegment photosSegment =
+				photosResolve.resolvedSegments.isEmpty() ? null : photosResolve.resolvedSegments.get(photosResolve.resolvedSegments.size() - 1);
+		assertEquals("$result[$list] из @get_items должен отдавать наружу array"
+						+ ", segmentClass=" + (photosSegment != null ? photosSegment.shape.className : "null")
+						+ ", entryClass=" + (photosSegment != null && photosSegment.hashEntry != null ? photosSegment.hashEntry.className : "null")
+						+ ", entryMethod=" + (photosSegment != null && photosSegment.hashEntry != null ? photosSegment.hashEntry.methodName : "null")
+						+ ", entrySource=" + (photosSegment != null && photosSegment.hashEntry != null ? photosSegment.hashEntry.sourceVarKey : "null"),
+				"array", photosResolve.currentShape.className);
+		assertTrue("В ^album.photos. должны быть builtin object methods, есть: " + completions,
+				completions.contains("foreach") && completions.contains("join") && completions.contains("select"));
+		assertTrue("Пользовательский dot-шаблон foreach[] должен оставаться доступен: " + completions,
+				completions.contains("foreach[]"));
 	}
 
 	public void testCaretMethodCompletion_stopCharDotDoesNotAutoPopup() {
@@ -5058,6 +5873,37 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertTrue("Должен содержать 'email', есть: " + names, names.contains("email"));
 	}
 
+	public void testTableSqlColumns_stripHashAndRemComments() {
+		createParser3FileInDir("www/test_table_sql_columns_strip_comments.p",
+				"@main[]\n" +
+						"# реальный минимальный кейс: комментарии внутри SQL не должны становиться колонками\n" +
+						"$list[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, name # comment_field\n" +
+						"\t\t, '#not_comment' AS literal_tag\n" +
+						"#\t\tcomment_field,\n" +
+						"\t\t^rem{comment_field2}\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"}]\n" +
+						"$list.<caret>\n"
+		);
+
+		List<String> names = getCompletionsFromExistingFile("www/test_table_sql_columns_strip_comments.p");
+		assertTrue("SQL table completion должен показать колонку id, есть: " + names,
+				names.contains("id"));
+		assertTrue("SQL table completion должен показать колонку name без хвоста комментария, есть: " + names,
+				names.contains("name"));
+		assertTrue("SQL # внутри строки с AS должен сохранить alias, есть: " + names,
+				names.contains("literal_tag"));
+		assertFalse("Hash-комментарий не должен становиться колонкой, есть: " + names,
+				names.contains("comment_field"));
+		assertFalse("^rem{} не должен становиться колонкой, есть: " + names,
+				names.contains("comment_field2"));
+		assertFalse("Комментарий после name не должен приклеиваться к имени колонки, есть: " + names,
+				names.contains("name # comment_field"));
+	}
+
 	public void testTableMenu_parser064RealTableColumnsVisible() {
 		createParser3FileInDir("www/parser064_real.p",
 				"@main[]\n" +
@@ -5253,6 +6099,42 @@ public class x9_CompletionTest extends Parser3TestCase {
 				completions);
 	}
 
+	public void testVariableCompletion_usedClassMainVariableHasSameKeysAcrossDollarAndCaretAliasesInOneFixture() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		createUsedClassMainVariableFixture("used_class_main_var_keys_parity");
+
+		List<String> plainCompletions = getCompletionsFromExistingFile("used_class_main_var_keys_parity/www/auto.p");
+		List<String> mainCompletions = getCompletionsFromExistingFile("used_class_main_var_keys_parity/www/main_access.p");
+		List<String> selfCompletions = getCompletionsFromExistingFile("used_class_main_var_keys_parity/www/self_access.p");
+		List<String> caretPlainCompletions = getCompletionsFromExistingFile("used_class_main_var_keys_parity/www/caret_plain_access.p");
+		List<String> caretMainCompletions = getCompletionsFromExistingFile("used_class_main_var_keys_parity/www/caret_main_access.p");
+		List<String> caretSelfCompletions = getCompletionsFromExistingFile("used_class_main_var_keys_parity/www/caret_self_access.p");
+
+		assertMainVariableClassKeys(
+				"$VAR_FROM_CLASS. должен видеть реальные и read-chain ключи из общего fixture",
+				plainCompletions);
+		assertMainVariableClassKeys(
+				"$MAIN:VAR_FROM_CLASS. должен видеть те же ключи из общего fixture",
+				mainCompletions);
+		assertMainVariableClassKeys(
+				"$self.VAR_FROM_CLASS. должен видеть те же ключи из общего fixture",
+				selfCompletions);
+		assertMainVariableCaretClassKeys(
+				"^VAR_FROM_CLASS. должен видеть те же ключи из общего fixture",
+				caretPlainCompletions);
+		assertMainVariableCaretClassKeys(
+				"^MAIN:VAR_FROM_CLASS. должен видеть те же ключи из общего fixture",
+				caretMainCompletions);
+		assertMainVariableCaretClassKeys(
+				"^self.VAR_FROM_CLASS. должен видеть те же ключи из общего fixture",
+				caretSelfCompletions);
+		assertMainVariableCompletionParity(plainCompletions, mainCompletions, selfCompletions);
+		assertMainVariableCaretCompletionParity(caretPlainCompletions, caretMainCompletions, caretSelfCompletions);
+		assertMainVariableDollarAndCaretCompletionParity(plainCompletions, caretPlainCompletions);
+		assertMainVariableDollarAndCaretCompletionParity(mainCompletions, caretMainCompletions);
+		assertMainVariableDollarAndCaretCompletionParity(selfCompletions, caretSelfCompletions);
+	}
+
 	public void testDollarCompletion_realAutoUseClassMainVariableKeepsKeysWithoutAssignment() {
 		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
 		createRealAutoStyleMainVariableFixture("real_auto_use_class_main_var_keys", false);
@@ -5366,6 +6248,48 @@ public class x9_CompletionTest extends Parser3TestCase {
 				"Getter-result должен давать ключ tUri, а не только synthetic uri",
 				completions,
 				"tUri");
+	}
+
+	public void testDollarCompletion_getterReadAliasKeepsLocalReadChainKeys() {
+		String base =
+				"@CLASS\n" +
+						"test\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[data]\n" +
+						"$self.data[$data]\n" +
+						"\n" +
+						"@GET_info[]\n" +
+						"$result[\n" +
+						"\t$.id(1)\n" +
+						"\t$.status[error]\n" +
+						"]\n" +
+						"^if(!$result.id){^return[$result]}\n" +
+						"^result.delete[status]\n" +
+						"^return[$result]\n" +
+						"\n" +
+						"@main[]\n" +
+						"$t[^test::create[]]\n";
+
+		List<String> callAliasCompletions = getCompletions("getter_call_alias_result_keys.p",
+				base +
+						"$info[^t.info[]]\n" +
+						"^if(def $info.status){\n" +
+						"\t$info.<caret>\n" +
+						"}\n");
+		assertTrue("$info[^t.info[]] должен сохранить read-chain key status, есть: " + callAliasCompletions,
+				callAliasCompletions.contains("status"));
+
+		List<String> readAliasCompletions = getCompletions("getter_read_alias_result_keys.p",
+				base +
+						"$info[$t.info]\n" +
+						"^if(def $info.status){\n" +
+						"\t$info.<caret>\n" +
+						"}\n");
+		assertTrue("$info[$t.info] должен сохранить read-chain key status, есть: " + readAliasCompletions,
+				readAliasCompletions.contains("status"));
 	}
 
 	public void testDollarCompletion_realClassPGetterResultKeepsHashKeysAfterWeakResultOverride() {
@@ -5504,6 +6428,27 @@ public class x9_CompletionTest extends Parser3TestCase {
 
 		assertEquals("Реальный class.p не должен давать два uriData в completion: " + completions,
 				1, java.util.Collections.frequency(completions, "uriData"));
+	}
+
+	public void testDollarCompletion_localVariableShadowsGetterRootWithDotVariant() {
+		String content =
+				"@CLASS\n" +
+						"ItemPage\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@show[]\n" +
+						"$list[^table::create{id\tname}]\n" +
+						"$work[$list.[$id]]\n" +
+						"$w<caret>\n" +
+						"\n" +
+						"@GET_work[]\n" +
+						"$result[^hash::create[]]\n";
+		List<String> completions = getCompletions("local_variable_shadows_getter_root_with_dot_variant.p", content);
+
+		assertEquals("Локальная $work должна затенять @GET_work в plain $work completion: " + completions,
+				1, countPropertyCompletion(completions, "work"));
 	}
 
 	public void testDollarCompletion_getterResultWeakOverrideKeepsRicherMethodResult() {
@@ -5936,6 +6881,645 @@ public class x9_CompletionTest extends Parser3TestCase {
 				nextLookupStrings.contains("mail:send[]"));
 	}
 
+	public void testDollarMainCompletion_realMethodResultWinsOverHiddenReadChain() throws Throwable {
+		setDocumentRoot("scope_main_person/www");
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS);
+
+		replaceParser3FileInDir("scope_main_person/www/auto.p",
+				"@auto[]\n" +
+						"$person[^getPerson[]]\n" +
+						"\n" +
+						"@getPerson[][locals]\n" +
+						"$person[^hash::create[]]\n" +
+						"$person.login[test_user]\n" +
+						"$person.email[test@example.com]\n" +
+						"$person.fields[^hash::create[]]\n" +
+						"$person.fields.remote[test_value]\n" +
+						"$person.isAdmin(true)\n" +
+						"$result[$person]\n");
+		createParser3FileInDir("scope_main_person/www/_modules/hidden/auto.p",
+				"@CLASS\n" +
+						"HiddenModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[]\n" +
+						"^if(^MAIN:person.hidden_group.contains[1]){}\n");
+		createParser3FileInDir("scope_main_person/www/_modules/unrelated/dev.p",
+				"@CLASS\n" +
+						"UnrelatedDevPage\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[]\n" +
+						"$MAIN:person[^getOtherPerson[]]\n" +
+						"\n" +
+						"@getOtherPerson[][locals]\n" +
+						"$result[\n" +
+						"\t$.wrong_field[test_value]\n" +
+						"]\n");
+		createParser3FileInDir("scope_main_person/www/_modules/source/auto.p",
+				"@CLASS\n" +
+						"SourceModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[]\n" +
+						"^mail:send[\n" +
+						"\t$.from[$MAIN:person.<caret>]\n" +
+						"]\n");
+
+		VirtualFile sourceFile = myFixture.findFileInTempDir("scope_main_person/www/_modules/source/auto.p");
+		VirtualFile rootAuto = myFixture.findFileInTempDir("scope_main_person/www/auto.p");
+		VirtualFile hiddenFile = myFixture.findFileInTempDir("scope_main_person/www/_modules/hidden/auto.p");
+		VirtualFile unrelatedFile = myFixture.findFileInTempDir("scope_main_person/www/_modules/unrelated/dev.p");
+		assertNotNull("Исходный файл должен существовать", sourceFile);
+		assertNotNull("Корневой auto.p должен существовать", rootAuto);
+		assertNotNull("Скрытый соседний модуль должен существовать", hiddenFile);
+		assertNotNull("Нерелевантный all-project файл должен существовать", unrelatedFile);
+		myFixture.configureFromExistingVirtualFile(sourceFile);
+		String text = myFixture.getFile().getText();
+		int usageOffset = text.indexOf("$MAIN:person.") + "$MAIN:".length();
+		assertTrue("Использование $MAIN:person. должно быть найдено", usageOffset > "$MAIN:".length());
+
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), sourceFile, usageOffset);
+		ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject());
+		List<ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable> allVisible =
+				variableIndex.getVisibleVariables(new P3VariableScopeContext(scopeContext));
+		String visiblePersonDebug = allVisible.stream()
+				.filter(v -> "person".equals(v.cleanName))
+				.map(v -> v.varKey + " class=" + v.className
+						+ " file=" + (v.file != null ? v.file.getPath() : "null")
+						+ " hashKeys=" + (v.hashKeys != null ? v.hashKeys.keySet() : null)
+						+ " sourceVarKey=" + v.sourceVarKey
+						+ " methodName=" + v.methodName
+						+ " additive=" + v.isAdditive)
+				.collect(Collectors.joining("; "));
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable personVariable =
+				variableIndex.findVariable("MAIN:person", scopeContext.getVariableSearchFiles(), sourceFile, usageOffset);
+		assertNotNull("Общий resolver должен найти MAIN:person; visible=" + visiblePersonDebug, personVariable);
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableCompletionInfo personInfo =
+				variableIndex.analyzeVariableCompletion(
+						personVariable, scopeContext.getVariableSearchFiles(), sourceFile, usageOffset);
+		assertNotNull("Общий resolver должен собрать hashKeys для результата метода; visible=" + visiblePersonDebug,
+				personInfo.hashKeys);
+		assertTrue("Общий resolver должен видеть поле из результата метода: "
+						+ personInfo.hashKeys.keySet() + "; visible=" + visiblePersonDebug,
+				personInfo.hashKeys.containsKey("login"));
+		assertFalse("Общий resolver не должен оставлять synthetic read-chain из соседнего модуля: "
+						+ personInfo.hashKeys.keySet() + "; visible=" + visiblePersonDebug,
+				personInfo.hashKeys.containsKey("hidden_group"));
+		assertFalse("Позиционно невидимое реальное присваивание из all-project файла не должно перебивать auto.p: "
+						+ personInfo.hashKeys.keySet() + "; visible=" + visiblePersonDebug,
+				personInfo.hashKeys.containsKey("wrong_field"));
+
+		List<String> completions = getCompletionsFromExistingFile("scope_main_person/www/_modules/source/auto.p");
+		assertTrue("MAIN:person должен показывать поле из результата видимого метода: " + completions,
+				completions.contains("login"));
+		assertTrue("MAIN:person должен показывать второе поле из результата видимого метода: " + completions,
+				completions.contains("email"));
+		assertTrue("MAIN:person должен показывать вложенный hash из результата видимого метода: " + completions,
+				completions.contains("fields."));
+		assertTrue("MAIN:person должен показывать additive-поле из результата видимого метода: " + completions,
+				completions.contains("isAdmin"));
+		assertFalse("Synthetic read-chain из соседнего модуля не должен выигрывать у реального источника: " + completions,
+				completions.contains("hidden_group."));
+		assertFalse("Реальное присваивание из нерелевантного all-project файла не должно выигрывать у auto.p: " + completions,
+				completions.contains("wrong_field"));
+
+		myFixture.configureFromExistingVirtualFile(sourceFile);
+
+		myFixture.getEditor().getCaretModel().moveToOffset(usageOffset);
+		com.intellij.psi.PsiElement[] targets =
+				com.intellij.codeInsight.navigation.actions.GotoDeclarationAction.findAllTargetElements(
+						getProject(), myFixture.getEditor(), usageOffset);
+
+		assertNotNull("У $MAIN:person должен быть navigation target", targets);
+		assertTrue("У $MAIN:person должен быть хотя бы один navigation target", targets.length > 0);
+		for (com.intellij.psi.PsiElement target : targets) {
+			VirtualFile targetFile = target.getContainingFile() != null
+					? target.getContainingFile().getVirtualFile()
+					: null;
+			assertFalse("Навигация $MAIN:person не должна вести в соседний модуль с read-chain",
+					hiddenFile.equals(targetFile));
+			assertFalse("Навигация $MAIN:person не должна вести в позиционно невидимый all-project файл",
+					unrelatedFile.equals(targetFile));
+		}
+		boolean foundRootAuto = Arrays.stream(targets)
+				.anyMatch(target -> target.getContainingFile() != null
+						&& rootAuto.equals(target.getContainingFile().getVirtualFile()));
+		assertTrue("Навигация $MAIN:person должна вести к реальному источнику в корневом auto.p, targets="
+				+ Arrays.toString(targets), foundRootAuto);
+	}
+
+	public void testDollarMainCompletion_objectMethodResultFromParentUseKeepsHashSqlAtFields() throws Exception {
+		setDocumentRoot("object_method_parent_use/www");
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		createParser3FileInDir("object_method_parent_use/www/auto.p",
+				"@auto[]\n" +
+						"^use[_lib/Service.p]\n" +
+						"$Service[^Service::create[]]\n" +
+						"$service[$Service]\n");
+		setMainAuto("object_method_parent_use/www/auto.p");
+		createParser3FileInDir("object_method_parent_use/www/_lib/Service.p",
+				"@CLASS\n" +
+						"Service\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[]\n" +
+						"\n" +
+						"@getItems[setting]\n" +
+						"$result[^hash::sql{\n" +
+						"\tSELECT\n" +
+						"\t\ti.item_id, i.login, i.email\n" +
+						"\tFROM\n" +
+						"\t\tusers AS i\n" +
+						"}[$.distinct(true)]]\n" +
+						"\n" +
+						"@getItemById[item_id;setting]\n" +
+						"$result[^self.getItems[\n" +
+						"\t$setting\n" +
+						"\t$.item_id[$item_id]\n" +
+						"]]\n" +
+						"$result[^result.at[first]]\n" +
+						"\n" +
+						"@getItemByChatId[chat_id;setting]\n" +
+						"^if(!($setting is 'hash')){$setting[^hash::create[]]}\n" +
+						"$result[^hash::create[]]\n" +
+						"$item_id[^string:sql{select item_id from users where user_id = '$chat_id'}[$.default[]]]\n" +
+						"^if(def $item_id){\n" +
+						"\t$result[^self.getItemById[$item_id;$setting]]\n" +
+						"}\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/handler_private.p",
+				"@handler_private[][locals]\n" +
+						"$currentData[\n" +
+						"\t$.chat_id[1]\n" +
+						"]\n" +
+						"$MAIN:person[^Service.getItemByChatId[$currentData.chat_id]]\n" +
+						"$MAIN:person.<caret>\n" +
+						"^use[modules/handler.p]\n" +
+						"$MAIN:person.lateOnly[value]\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/handler.p",
+				"@handler[][locals]\n" +
+						"^use[leads.p]\n" +
+						"^use[leads_self.p]\n" +
+						"^use[leads_self_nav.p]\n" +
+						"^use[leads_real_like.p]\n" +
+						"^use[calendar.p]\n" +
+						"^use[leads_alias.p]\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/leads.p",
+				"@CLASS\n" +
+						"TgModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"$MAIN:person.<caret>\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/leads_self.p",
+				"@CLASS\n" +
+						"TgModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"$self.person.<caret>\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/leads_self_nav.p",
+				"@CLASS\n" +
+						"TgModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"$self.person.login\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/leads_real_like.p",
+				"@CLASS\n" +
+						"TgModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"$self.person.<caret>\n" +
+						"$MAIN:person.fname\n" +
+						"#$self.person.login\n" +
+						"\n" +
+						"@create[options]\n" +
+						"^void[$person.person_id]\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/calendar.p",
+				"@CLASS\n" +
+						"TgModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"\n" +
+						"@book[]\n" +
+						"^void[$self.person.login]\n");
+		createParser3FileInDir("object_method_parent_use/www/webhook/token/modules/leads_alias.p",
+				"@CLASS\n" +
+						"TgAliasModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$person[$MAIN:person]\n" +
+						"$person.<caret>\n");
+
+		VirtualFile handlerFile = myFixture.findFileInTempDir(
+				"object_method_parent_use/www/webhook/token/handler_private.p");
+		assertNotNull("handler_private fixture должен существовать", handlerFile);
+		myFixture.configureFromExistingVirtualFile(handlerFile);
+		String handlerText = myFixture.getFile().getText();
+		int handlerMainPersonOffset = handlerText.indexOf("$MAIN:person.") + "$MAIN:".length();
+		P3ScopeContext handlerScope = new P3ScopeContext(getProject(), handlerFile, handlerMainPersonOffset);
+		String handlerVisibleFiles = handlerScope.getVariableSearchFiles().stream()
+				.map(VirtualFile::getPath)
+				.collect(Collectors.joining("; "));
+		ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject());
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable handlerPerson =
+				variableIndex.findVariable(
+						"MAIN:person",
+						handlerScope.getVariableSearchFiles(),
+						handlerFile,
+						handlerMainPersonOffset);
+		assertNotNull("Общий resolver должен найти $MAIN:person в handler_private; visible=" + handlerVisibleFiles,
+				handlerPerson);
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableCompletionInfo handlerPersonInfo =
+				variableIndex.analyzeVariableCompletion(
+						handlerPerson,
+						handlerScope.getVariableSearchFiles(),
+						handlerFile,
+						handlerMainPersonOffset);
+		assertNotNull("Общий resolver должен собрать hashKeys для $MAIN:person из object method; visible="
+						+ handlerVisibleFiles,
+				handlerPersonInfo.hashKeys);
+		assertTrue("Общий resolver должен видеть login у $MAIN:person; keys="
+						+ handlerPersonInfo.hashKeys.keySet() + "; visible=" + handlerVisibleFiles,
+				handlerPersonInfo.hashKeys.containsKey("login"));
+
+		VirtualFile leadsFile = myFixture.findFileInTempDir(
+				"object_method_parent_use/www/webhook/token/modules/leads.p");
+		assertNotNull("leads fixture должен существовать", leadsFile);
+		myFixture.configureFromExistingVirtualFile(leadsFile);
+		String leadsText = myFixture.getFile().getText();
+		int moduleMainPersonOffset = leadsText.indexOf("$MAIN:person.") + "$MAIN:".length();
+		P3ScopeContext moduleScope = new P3ScopeContext(getProject(), leadsFile, moduleMainPersonOffset);
+		String moduleVisibleFiles = moduleScope.getVariableSearchFiles().stream()
+				.map(VirtualFile::getPath)
+				.collect(Collectors.joining("; "));
+		assertTrue("Модуль должен получить caller-context из handler_private через reverse use; visible="
+						+ moduleVisibleFiles,
+				moduleScope.getVariableSearchFiles().contains(handlerFile));
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable modulePerson =
+				variableIndex.findVariable(
+						"MAIN:person",
+						moduleScope.getVariableSearchFiles(),
+						leadsFile,
+						moduleMainPersonOffset);
+		assertNotNull("Общий resolver должен найти $MAIN:person в модуле; visible=" + moduleVisibleFiles,
+				modulePerson);
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableCompletionInfo modulePersonInfo =
+				variableIndex.analyzeVariableCompletion(
+						modulePerson,
+						moduleScope.getVariableSearchFiles(),
+						leadsFile,
+						moduleMainPersonOffset);
+		assertNotNull("Общий resolver должен собрать hashKeys для $MAIN:person в модуле; visible="
+						+ moduleVisibleFiles,
+				modulePersonInfo.hashKeys);
+		assertTrue("Общий resolver должен видеть login у $MAIN:person в модуле; keys="
+						+ modulePersonInfo.hashKeys.keySet() + "; visible=" + moduleVisibleFiles,
+				modulePersonInfo.hashKeys.containsKey("login"));
+		assertFalse("Reverse-use контекст не должен брать присваивания из handler_private после ^use[]; keys="
+						+ modulePersonInfo.hashKeys.keySet() + "; visible=" + moduleVisibleFiles,
+				modulePersonInfo.hashKeys.containsKey("lateOnly"));
+
+		List<String> handlerCompletions = getCompletionsFromExistingFile(
+				"object_method_parent_use/www/webhook/token/handler_private.p");
+		assertTrue("В файле handler_private $MAIN:person должен видеть login из результата object method: "
+						+ handlerCompletions,
+				handlerCompletions.contains("login"));
+		assertTrue("В файле handler_private $MAIN:person должен видеть email из результата object method: "
+						+ handlerCompletions,
+				handlerCompletions.contains("email"));
+		assertFalse("Ключ hash::sql не должен попадать в поля значения: " + handlerCompletions,
+				handlerCompletions.contains("item_id"));
+
+		List<String> moduleCompletions = getCompletionsFromExistingFile(
+				"object_method_parent_use/www/webhook/token/modules/leads.p");
+		assertTrue("В модуле $MAIN:person должен видеть login из результата object method: "
+						+ moduleCompletions,
+				moduleCompletions.contains("login"));
+		assertTrue("В модуле $MAIN:person должен видеть email из результата object method: "
+						+ moduleCompletions,
+				moduleCompletions.contains("email"));
+		assertFalse("Reverse-use completion не должен брать поля из handler_private после ^use[]: "
+						+ moduleCompletions,
+				moduleCompletions.contains("lateOnly"));
+		assertFalse("Ключ hash::sql не должен попадать в поля значения в модуле: " + moduleCompletions,
+				moduleCompletions.contains("item_id"));
+
+		List<String> moduleSelfCompletions = getCompletionsFromExistingFile(
+				"object_method_parent_use/www/webhook/token/modules/leads_self.p");
+		assertTrue("В модуле alias $self.person[$MAIN:person] должен сохранить login: "
+						+ moduleSelfCompletions,
+				moduleSelfCompletions.contains("login"));
+		assertTrue("В модуле alias $self.person[$MAIN:person] должен сохранить email: "
+						+ moduleSelfCompletions,
+				moduleSelfCompletions.contains("email"));
+		assertFalse("Чужой read-chain $self.person.login не должен быть единственным источником структуры: "
+						+ moduleSelfCompletions,
+				moduleSelfCompletions.size() == 1 && moduleSelfCompletions.contains("login"));
+		assertFalse("Reverse-use completion для $self.person не должен брать поля из подключающего файла после ^use[]: "
+						+ moduleSelfCompletions,
+				moduleSelfCompletions.contains("lateOnly"));
+		assertFalse("Ключ hash::sql не должен попадать в поля $self.person: " + moduleSelfCompletions,
+				moduleSelfCompletions.contains("item_id"));
+
+		VirtualFile leadsSelfFile = myFixture.findFileInTempDir(
+				"object_method_parent_use/www/webhook/token/modules/leads_self.p");
+		assertNotNull("leads_self fixture должен существовать", leadsSelfFile);
+		myFixture.configureFromExistingVirtualFile(leadsSelfFile);
+		String leadsSelfText = myFixture.getFile().getText();
+		int selfPersonOffset = leadsSelfText.indexOf("$self.person.") + "$self.".length();
+		P3ScopeContext selfPersonScope = new P3ScopeContext(getProject(), leadsSelfFile, selfPersonOffset);
+		Map<String, ru.artlebedev.parser3.index.P3HashEntry> selfPersonKeys =
+				variableIndex.resolveCompletionHashKeys(
+						"self.person",
+						selfPersonScope.getVariableSearchFiles(),
+						leadsSelfFile,
+						selfPersonOffset);
+		Map<String, ru.artlebedev.parser3.index.P3HashEntry> mainPersonKeys =
+				variableIndex.resolveCompletionHashKeys(
+						"MAIN:person",
+						selfPersonScope.getVariableSearchFiles(),
+						leadsSelfFile,
+						selfPersonOffset);
+		assertTrue("Alias $self.person[$MAIN:person] должен видеть те же source-ключи, что и $MAIN:person; self="
+						+ selfPersonKeys.keySet() + "; main=" + mainPersonKeys.keySet(),
+				selfPersonKeys.keySet().containsAll(mainPersonKeys.keySet()));
+
+		List<String> realLikeSelfCompletions = getCompletionsFromExistingFile(
+				"object_method_parent_use/www/webhook/token/modules/leads_real_like.p");
+		assertTrue("В модуле с соседним $MAIN:person alias $self.person[$MAIN:person] должен сохранить login: "
+						+ realLikeSelfCompletions,
+				realLikeSelfCompletions.contains("login"));
+		assertTrue("В модуле с соседним $MAIN:person alias $self.person[$MAIN:person] должен сохранить email: "
+						+ realLikeSelfCompletions,
+				realLikeSelfCompletions.contains("email"));
+		assertFalse("Закомментированный read-chain не должен быть единственным источником $self.person: "
+						+ realLikeSelfCompletions,
+				realLikeSelfCompletions.size() == 1 && realLikeSelfCompletions.contains("login"));
+
+		VirtualFile leadsSelfNavFile = myFixture.findFileInTempDir(
+				"object_method_parent_use/www/webhook/token/modules/leads_self_nav.p");
+		VirtualFile serviceFile = myFixture.findFileInTempDir("object_method_parent_use/www/_lib/Service.p");
+		VirtualFile calendarFile = myFixture.findFileInTempDir(
+				"object_method_parent_use/www/webhook/token/modules/calendar.p");
+		assertNotNull("leads_self_nav fixture должен существовать", leadsSelfNavFile);
+		assertNotNull("service fixture должен существовать", serviceFile);
+		assertNotNull("calendar fixture должен существовать", calendarFile);
+		myFixture.configureFromExistingVirtualFile(leadsSelfNavFile);
+		String leadsSelfNavText = myFixture.getFile().getText();
+		int selfLoginOffset = leadsSelfNavText.indexOf("$self.person.login") + "$self.person.".length() + 1;
+		assertTrue("Использование $self.person.login должно быть найдено", selfLoginOffset > "$self.person.".length());
+		P3ScopeContext selfNavScope = new P3ScopeContext(getProject(), leadsSelfNavFile, selfLoginOffset);
+		ru.artlebedev.parser3.index.P3VariableIndex.ChainResolveInfo selfLoginChain =
+				variableIndex.resolveEffectiveChain(
+						"self.person.login",
+						selfNavScope.getVariableSearchFiles(),
+						leadsSelfNavFile,
+						selfLoginOffset);
+		assertNotNull("Общий resolver должен распутать $self.person.login", selfLoginChain);
+		assertNotNull("Общий resolver должен найти hash-entry для $self.person.login",
+				selfLoginChain.hashEntry);
+		assertTrue("Hash-entry $self.person.login должен иметь offset в source, entry=" + selfLoginChain.hashEntry,
+				selfLoginChain.hashEntry.offset >= 0);
+		assertEquals("Hash-entry $self.person.login должен знать файл source",
+				serviceFile,
+				selfLoginChain.hashEntry.file);
+		myFixture.getEditor().getCaretModel().moveToOffset(selfLoginOffset);
+		com.intellij.psi.PsiElement[] selfLoginTargets =
+				com.intellij.codeInsight.navigation.actions.GotoDeclarationAction.findAllTargetElements(
+						getProject(), myFixture.getEditor(), selfLoginOffset);
+		assertNotNull("У $self.person.login должен быть navigation target", selfLoginTargets);
+		assertTrue("У $self.person.login должен быть хотя бы один navigation target",
+				selfLoginTargets.length > 0);
+		for (com.intellij.psi.PsiElement target : selfLoginTargets) {
+			VirtualFile targetFile = target.getContainingFile() != null
+					? target.getContainingFile().getVirtualFile()
+					: null;
+			assertFalse("Навигация $self.person.login не должна вести в соседний read-chain",
+					calendarFile.equals(targetFile));
+		}
+		boolean foundService = Arrays.stream(selfLoginTargets)
+				.anyMatch(target -> target.getContainingFile() != null
+						&& serviceFile.equals(target.getContainingFile().getVirtualFile()));
+		assertTrue("Навигация $self.person.login должна вести к source метода, targets="
+				+ Arrays.toString(selfLoginTargets), foundService);
+
+		List<String> moduleAliasCompletions = getCompletionsFromExistingFile(
+				"object_method_parent_use/www/webhook/token/modules/leads_alias.p");
+		assertTrue("В модуле alias $person[$MAIN:person] должен сохранить login: "
+						+ moduleAliasCompletions,
+				moduleAliasCompletions.contains("login"));
+		assertTrue("В модуле alias $person[$MAIN:person] должен сохранить email: "
+						+ moduleAliasCompletions,
+				moduleAliasCompletions.contains("email"));
+	}
+
+	public void testDollarMainNavigation_useOnlyAutouseClassReadChainDoesNotWinOverVisibleSource() throws Throwable {
+		setDocumentRoot("www");
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		replaceParser3FileInDir("www/auto.p",
+						"@autouse[className]\n" +
+						"# test autouse marker\n" +
+						"\n" +
+						"$person[^getPerson[]]\n" +
+						"^if($person.isAdmin){\n" +
+						"\t$person[^getPerson[$cookie:login_emulated]]\n" +
+						"}\n" +
+						"$module[^DashboardModule::create[]]\n" +
+						"\n" +
+						"@getPerson[][locals]\n" +
+						"$person[^hash::create[]]\n" +
+						"$person.login[test_user]\n" +
+						"$person.fname[Test]\n" +
+						"$person.lname[User]\n" +
+						"$person.email[test@example.com]\n" +
+						"$result[$person]\n");
+		setMainAuto("www/auto.p");
+		createParser3FileInDir("www/_modules/users/auto.p",
+				"@CLASS\n" +
+						"DashboardModule\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.config[\n" +
+						"\t$.title[Test]\n" +
+						"\t$.admin($MAIN:person.isAdmin)\n" +
+						"\t$.manager($MAIN:person.isManager)\n" +
+						"]\n" +
+						"^if(^MAIN:person.groups.contains[1]){}\n");
+		createParser3FileInDir("www/_modules/other/auto.p",
+				"@CLASS\n" +
+						"DashboardModule\n" +
+						"\n" +
+						"@create[]\n" +
+						"^MAIN:person.add[$.setting[$.id[1]]]\n" +
+						"^MAIN:person.add[$.flags[$.active[1]]]\n");
+		createParser3FileInDir("www/_modules/source/auto.p",
+				"@CLASS\n" +
+						"DashboardModuleHtml\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[]\n" +
+						"^void[$MAIN:person.login]\n" +
+						"$module[^DashboardModule::create[]]\n" +
+						"^mail:send[\n" +
+						"\t$.from[$MAIN:person.fname $MAIN:person.lname<caret>]\n" +
+						"]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"DashboardModule\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.config[\n" +
+						"\t$.title[Source]\n" +
+						"]\n");
+
+		VirtualFile sourceFile = myFixture.findFileInTempDir("www/_modules/source/auto.p");
+		VirtualFile rootAuto = myFixture.findFileInTempDir("www/auto.p");
+		VirtualFile autouseClassFile = myFixture.findFileInTempDir("www/_modules/users/auto.p");
+		VirtualFile siblingClassFile = myFixture.findFileInTempDir("www/_modules/other/auto.p");
+		assertNotNull("Исходный файл должен существовать", sourceFile);
+		assertNotNull("Корневой auto.p должен существовать", rootAuto);
+		assertNotNull("Autouse class-файл должен существовать", autouseClassFile);
+		assertNotNull("Соседний autouse class-файл должен существовать", siblingClassFile);
+		myFixture.configureFromExistingVirtualFile(sourceFile);
+		String text = myFixture.getFile().getText();
+		int firstUsageOffset = text.indexOf("person.fname");
+		int secondUsageOffset = text.indexOf("person.lname");
+		assertTrue("Первое использование $MAIN:person. должно быть найдено", firstUsageOffset > "$MAIN:".length());
+		assertTrue("Второе использование $MAIN:person. должно быть найдено", secondUsageOffset > firstUsageOffset);
+		myFixture.configureFromExistingVirtualFile(rootAuto);
+		String rootText = myFixture.getFile().getText();
+		int rootPersonOffset = rootText.indexOf("$person[^getPerson[$cookie:login_emulated]]");
+		assertTrue("Основное определение $person в корневом auto.p должно быть найдено", rootPersonOffset >= 0);
+		myFixture.configureFromExistingVirtualFile(sourceFile);
+
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), sourceFile, firstUsageOffset);
+		assertTrue("Соседний class-файл должен участвовать в полной autouse-видимости",
+				scopeContext.getVariableSearchFiles().contains(siblingClassFile));
+		ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject());
+		List<ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable> allVisible =
+				variableIndex.getVisibleVariables(new P3VariableScopeContext(scopeContext));
+		String visiblePersonDebug = allVisible.stream()
+				.filter(v -> "person".equals(v.cleanName))
+				.map(v -> v.varKey + " class=" + v.className
+						+ " file=" + (v.file != null ? v.file.getPath() : "null")
+						+ " hashKeys=" + (v.hashKeys != null ? v.hashKeys.keySet() : null)
+						+ " sourceVarKey=" + v.sourceVarKey
+						+ " methodName=" + v.methodName
+						+ " additive=" + v.isAdditive)
+				.collect(Collectors.joining("; "));
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable personVariable =
+				variableIndex.findVariable("MAIN:person", scopeContext.getVariableSearchFiles(), sourceFile, firstUsageOffset);
+		assertNotNull("Общий resolver должен найти MAIN:person; visible=" + visiblePersonDebug, personVariable);
+		assertEquals("MAIN:person должен вести к реальному source из корневого auto.p, visible=" + visiblePersonDebug,
+				rootAuto, personVariable.file);
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableCompletionInfo personInfo =
+				variableIndex.analyzeVariableCompletion(
+						personVariable, scopeContext.getVariableSearchFiles(), sourceFile, firstUsageOffset);
+		assertNotNull("Общий resolver должен собрать hashKeys для результата метода; visible=" + visiblePersonDebug,
+				personInfo.hashKeys);
+		assertTrue("MAIN:person должен показывать поле из результата корневого метода: "
+						+ personInfo.hashKeys.keySet() + "; visible=" + visiblePersonDebug,
+				personInfo.hashKeys.containsKey("fname"));
+		assertEquals("После merge source должен оставаться в корневом auto.p, visible=" + visiblePersonDebug,
+				rootAuto, personInfo.variable.file);
+		assertTrue("MAIN:person должен сохранить поля из соседнего additive-source: "
+						+ personInfo.hashKeys.keySet() + "; visible=" + visiblePersonDebug,
+				personInfo.hashKeys.containsKey("setting"));
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableDefinitionLocation location =
+				variableIndex.findVariableDefinitionLocation(
+						"MAIN:person",
+						scopeContext,
+						text.lastIndexOf("$MAIN:person."));
+		assertNotNull("У $MAIN:person должен быть definition location", location);
+		assertEquals("Definition location должен вести в корневой auto.p, visible=" + visiblePersonDebug,
+				rootAuto, location.file);
+		assertEquals("Definition location должен вести к явному $person[^getPerson[]], а не к read-chain",
+				rootPersonOffset, location.offset);
+
+		assertDollarMainPersonNavigationTarget(
+				firstUsageOffset,
+				rootAuto,
+				rootPersonOffset,
+				new VirtualFile[]{autouseClassFile, siblingClassFile},
+				"первому person");
+		assertDollarMainPersonNavigationTarget(
+				secondUsageOffset,
+				rootAuto,
+				rootPersonOffset,
+				new VirtualFile[]{autouseClassFile, siblingClassFile},
+				"второму person");
+	}
+
+	private void assertDollarMainPersonNavigationTarget(
+			int usageOffset,
+			VirtualFile rootAuto,
+			int rootPersonOffset,
+			VirtualFile[] forbiddenFiles,
+			String clickDescription
+	) {
+		myFixture.getEditor().getCaretModel().moveToOffset(usageOffset);
+		com.intellij.psi.PsiElement[] targets =
+				com.intellij.codeInsight.navigation.actions.GotoDeclarationAction.findAllTargetElements(
+						getProject(), myFixture.getEditor(), usageOffset);
+
+		for (com.intellij.psi.PsiElement target : targets != null ? targets : new com.intellij.psi.PsiElement[0]) {
+			VirtualFile targetFile = target.getContainingFile() != null
+					? target.getContainingFile().getVirtualFile()
+					: null;
+			for (VirtualFile forbiddenFile : forbiddenFiles) {
+				assertFalse("Навигация по " + clickDescription + " не должна вести в class-файл с additive/read-chain",
+						forbiddenFile.equals(targetFile));
+			}
+		}
+		boolean foundRootPersonDefinition = Arrays.stream(targets != null ? targets : new com.intellij.psi.PsiElement[0])
+				.anyMatch(target -> target.getContainingFile() != null
+						&& rootAuto.equals(target.getContainingFile().getVirtualFile())
+						&& target.getTextOffset() == rootPersonOffset);
+		assertTrue("Навигация по " + clickDescription + " должна вести к явному source в корневом auto.p, targets="
+						+ Arrays.toString(targets),
+				foundRootPersonDefinition);
+	}
+
 	public void testDollarCompletion_manualTypedDotOpensHashKeysPopup() throws Throwable {
 		try {
 			setDocumentRoot("www");
@@ -5956,6 +7540,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"\n" +
 						"@OPTIONS\n" +
 						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
 						"\n" +
 						"@create[]\n" +
 						"<caret>\n");
@@ -6019,6 +7606,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"@OPTIONS\n" +
 						"locals\n" +
 						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"\n" +
 						"@create[]\n" +
 						"$pers<caret>\n");
 		VirtualFile vf = myFixture.findFileInTempDir("www/_mod/active_variable_popup_dot.p");
@@ -6076,6 +7666,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"\n" +
 						"@OPTIONS\n" +
 						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
 						"\n" +
 						"@create[]\n" +
 						"<caret>\n");
@@ -6150,6 +7743,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"@OPTIONS\n" +
 						"locals\n" +
 						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"\n" +
 						"@create[]\n" +
 						"$per<caret>\n");
 		VirtualFile vf = myFixture.findFileInTempDir("www/_mod/continue_existing_variable_dot.p");
@@ -6221,6 +7817,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"@OPTIONS\n" +
 						"locals\n" +
 						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"\n" +
 						"@create[]\n" +
 						"$per<caret>\n" +
 						"$person.subgroups[^hash::create[]]\n" +
@@ -6288,6 +7887,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"\n" +
 						"@OPTIONS\n" +
 						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.person[$MAIN:person]\n" +
 						"\n" +
 						"@create[]\n" +
 						"$person<caret>\n");
@@ -6523,6 +8125,10 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"@OPTIONS\n" +
 						"locals\n" +
 						"\n" +
+						"@auto[]\n" +
+						"$self.personName[$MAIN:personName]\n" +
+						"$self.person[$MAIN:person]\n" +
+						"\n" +
 						"@create[]\n" +
 						"$person<caret>\n");
 		VirtualFile vf = myFixture.findFileInTempDir("www/_mod/active_variable_popup_wrong_item_dot.p");
@@ -6603,6 +8209,180 @@ public class x9_CompletionTest extends Parser3TestCase {
 		}
 	}
 
+	public void testDollarHashKeyDotExplicitCompletionAfterTypedPrefixHidesUserTemplates() {
+		withUserTemplates(createDotUserTemplates(), () -> {
+			List<String> completions = getCompletions(
+					"hash_key_dot_explicit_typed_prefix_hides_user_templates.p",
+					"@main[]\n" +
+							"$person[\n" +
+							"\t$.fields[]\n" +
+							"\t$.filter[]\n" +
+							"]\n" +
+							"$person.fie<caret>\n"
+			);
+
+			assertRealKeysWithoutDotTemplates(
+					"Explicit completion после $person.fie",
+					completions,
+					List.of("fields"),
+					List.of("foreach[]", "mail:send[]"));
+		});
+	}
+
+	public void testDollarHashKeyDotResolveCacheInvalidatesWhenCurrentPrefixChanges() {
+		configureParser3TextFile(
+				"hash_key_dot_resolve_cache_invalidates_prefix_change.p",
+				"@main[]\n" +
+						"$person[\n" +
+						"\t$.fields[]\n" +
+						"]\n" +
+						"$person.<caret>\n"
+		);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] firstElements = myFixture.getLookupElements();
+		assertNotNull("Первый completion должен показать ключи хеша", firstElements);
+		List<String> firstNames = Arrays.stream(firstElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("Первый completion должен содержать fields, есть: " + firstNames,
+				firstNames.contains("fields"));
+
+		Lookup activeLookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		if (activeLookup != null) {
+			assertTrue("Активный popup должен быть LookupImpl", activeLookup instanceof LookupImpl);
+			((LookupImpl) activeLookup).hideLookup(false);
+		}
+		int caretOffset = myFixture.getEditor().getCaretModel().getOffset();
+
+		com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			com.intellij.openapi.editor.Document document = myFixture.getEditor().getDocument();
+			int start = document.getText().indexOf("$.fields");
+			assertTrue("Fixture должен содержать $.fields", start >= 0);
+			document.replaceString(start, start + "$.fields".length(), "$.filter");
+		});
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		myFixture.getEditor().getCaretModel().moveToOffset(caretOffset);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] secondElements = myFixture.getLookupElements();
+		assertNotNull("Повторный completion должен показать ключи хеша", secondElements);
+		List<String> secondNames = Arrays.stream(secondElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("После изменения определения должен появиться filter, есть: " + secondNames,
+				secondNames.contains("filter"));
+		assertFalse("После изменения определения не должен остаться fields из старого кеша, есть: " + secondNames,
+				secondNames.contains("fields"));
+	}
+
+	public void testDollarHashKeyDotExternalResolveCacheInvalidatesWhenExternalFileChanges() {
+		VirtualFile externalFile = createParser3FileInDir(
+				"hash_key_dot_external_cache/www/person_lib.p",
+				"$person[\n" +
+						"\t$.fields[]\n" +
+						"]\n"
+		);
+		configureParser3TextFile(
+				"hash_key_dot_external_cache/www/page.p",
+				"@main[]\n" +
+						"^use[person_lib.p]\n" +
+						"$person.<caret>\n"
+		);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] firstElements = myFixture.getLookupElements();
+		assertNotNull("Первый completion должен показать внешние ключи хеша", firstElements);
+		List<String> firstNames = Arrays.stream(firstElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("Первый completion должен содержать fields из внешнего файла, есть: " + firstNames,
+				firstNames.contains("fields"));
+
+		Lookup activeLookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		if (activeLookup != null) {
+			assertTrue("Активный popup должен быть LookupImpl", activeLookup instanceof LookupImpl);
+			((LookupImpl) activeLookup).hideLookup(false);
+		}
+		int caretOffset = myFixture.getEditor().getCaretModel().getOffset();
+
+		com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			com.intellij.openapi.editor.Document document =
+					com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(externalFile);
+			assertNotNull("Должен существовать document внешнего Parser3-файла", document);
+			int start = document.getText().indexOf("$.fields");
+			assertTrue("Внешний fixture должен содержать $.fields", start >= 0);
+			document.replaceString(start, start + "$.fields".length(), "$.filter");
+		});
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+		myFixture.getEditor().getCaretModel().moveToOffset(caretOffset);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] secondElements = myFixture.getLookupElements();
+		assertNotNull("Повторный completion должен показать внешние ключи хеша", secondElements);
+		List<String> secondNames = Arrays.stream(secondElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("После изменения внешнего файла должен появиться filter, есть: " + secondNames,
+				secondNames.contains("filter"));
+		assertFalse("После изменения внешнего файла не должен остаться fields из старого кеша, есть: " + secondNames,
+				secondNames.contains("fields"));
+	}
+
+	public void testDollarHashKeyDotReusesVisibleSnapshotForNextExternalVariable() {
+		createParser3FileInDir(
+				"hash_key_dot_snapshot_reuse/www/person_lib.p",
+				"$person[\n" +
+						"\t$.fields[]\n" +
+						"]\n" +
+						"$personAdmin[\n" +
+						"\t$.permissions[]\n" +
+						"]\n"
+		);
+		configureParser3TextFile(
+				"hash_key_dot_snapshot_reuse/www/page.p",
+				"@main[]\n" +
+						"^use[person_lib.p]\n" +
+						"$person.<caret>\n"
+		);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] firstElements = myFixture.getLookupElements();
+		assertNotNull("Первый completion должен показать ключи первого внешнего хеша", firstElements);
+		List<String> firstNames = Arrays.stream(firstElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("Первый completion должен содержать fields из внешнего файла, есть: " + firstNames,
+				firstNames.contains("fields"));
+
+		Lookup activeLookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		if (activeLookup != null) {
+			assertTrue("Активный popup должен быть LookupImpl", activeLookup instanceof LookupImpl);
+			((LookupImpl) activeLookup).hideLookup(false);
+		}
+
+		com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			com.intellij.openapi.editor.Document document = myFixture.getEditor().getDocument();
+			int start = document.getText().indexOf("$person.");
+			assertTrue("Fixture должен содержать $person.", start >= 0);
+			document.replaceString(start, start + "$person.".length(), "$personAdmin.");
+			myFixture.getEditor().getCaretModel().moveToOffset(start + "$personAdmin.".length());
+		});
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] secondElements = myFixture.getLookupElements();
+		assertNotNull("Повторный completion должен показать ключи второго внешнего хеша", secondElements);
+		List<String> secondNames = Arrays.stream(secondElements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("После смены имени переменной должен появиться permissions, есть: " + secondNames,
+				secondNames.contains("permissions"));
+		assertFalse("Ключи первого хеша не должны протекать во второй popup, есть: " + secondNames,
+				secondNames.contains("fields"));
+	}
+
 	public void testDollarHashKeyDotAutoPopupInsideMethodArgumentShowsDotUserTemplatesLast() throws Throwable {
 		configureParser3TextFile("hash_key_dot_auto_dot_user_templates_last.p",
 				"@main[]\n" +
@@ -6633,7 +8413,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertHashKeyDotAutoCompletionWithDotUserTemplates("autopopup", names);
 	}
 
-	public void testDollarHashKeyDotDelayedAutoPopupKeepsDotUserTemplatesLastAfterTypedPrefix() throws Throwable {
+	public void testDollarHashKeyDotDelayedAutoPopupHidesDotUserTemplatesAfterTypedPrefix() throws Throwable {
 		withUserTemplates(createDotUserTemplates(), () -> {
 			configureParser3TextFile("hash_key_dot_delayed_prefix_filters_templates.p",
 					"@main[]\n" +
@@ -6663,7 +8443,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 					.collect(Collectors.toList());
 			assertTrue("Delayed popup после $data.id должен содержать ключ id, есть: " + names,
 					names.contains("id"));
-			assertRealKeysAboveDotTemplates(
+			assertRealKeysWithoutDotTemplates(
 					"Delayed popup после $data.id",
 					names,
 					List.of("id"),
@@ -6671,6 +8451,45 @@ public class x9_CompletionTest extends Parser3TestCase {
 			LookupElement selected = activeLookup.getCurrentItem();
 			assertNotNull("После delayed popup первый пункт должен быть выбран", selected);
 			assertEquals("Выбранным должен быть первый пункт popup", names.get(0), selected.getLookupString());
+		});
+	}
+
+	public void testDollarHashKeyDotDelayedAutoPopupHidesDotUserTemplatesForLongPrefix() throws Throwable {
+		withUserTemplates(createDotUserTemplates(), () -> {
+			configureParser3TextFile("hash_key_dot_delayed_long_prefix_hides_templates.p",
+					"@main[]\n" +
+							"$person[\n" +
+							"\t$.fields[]\n" +
+							"\t$.filter[]\n" +
+							"]\n" +
+							"$person<caret>\n");
+
+			TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+				myFixture.type(".fie");
+				com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+				try {
+					AutoPopupController.getInstance(getProject()).waitForDelayedActions(5, TimeUnit.SECONDS);
+				} catch (java.util.concurrent.TimeoutException e) {
+					throw new AssertionError("Не дождались delayed popup после быстрого ввода $person.fie", e);
+				}
+				com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+			});
+
+			Lookup activeLookup = LookupManager.getActiveLookup(myFixture.getEditor());
+			assertNotNull("После быстрого ввода $person.fie должен открыться popup с ключом fields", activeLookup);
+			assertTrue("Popup после $person.fie должен быть LookupImpl", activeLookup instanceof LookupImpl);
+			waitForDefaultLookupSelection((LookupImpl) activeLookup);
+			List<String> names = activeLookup.getItems().stream()
+					.map(LookupElement::getLookupString)
+					.collect(Collectors.toList());
+			assertRealKeysWithoutDotTemplates(
+					"Delayed popup после $person.fie",
+					names,
+					List.of("fields"),
+					List.of("foreach[]", "mail:send[]"));
+			LookupElement selected = activeLookup.getCurrentItem();
+			assertNotNull("После delayed popup $person.fie первый пункт должен быть выбран", selected);
+			assertEquals("После $person.fie выбранным должен быть fields", "fields", selected.getLookupString());
 		});
 	}
 
@@ -6832,18 +8651,19 @@ public class x9_CompletionTest extends Parser3TestCase {
 
 	public void testDollarMainCompletion_doesNotUseSyntheticReadChainWhenExplicitMainShapeExists() {
 		try {
-			setDocumentRoot("www");
+			setDocumentRoot("synthetic_main_shape/www");
 		} catch (java.io.IOException e) {
 			throw new AssertionError("Не удалось настроить document_root для обезличенного fixture", e);
 		}
-		replaceParser3FileInDir("www/auto.p",
+		replaceParser3FileInDir("synthetic_main_shape/www/auto.p",
 				"@USE\n" +
 						"search.p\n" +
 						"\n" +
 						"@auto[]\n" +
 						"$user[^hash::create[]]\n" +
 						"$user.login[test_user]\n");
-		replaceParser3FileInDir("www/search.p",
+		setMainAuto("synthetic_main_shape/www/auto.p");
+		replaceParser3FileInDir("synthetic_main_shape/www/search.p",
 				"@search[]\n" +
 						"$result[\n" +
 						"\t$.itemFlag($MAIN:user.itemFlag)\n" +
@@ -6858,7 +8678,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"\n" +
 						"@create[]\n" +
 						"$MAIN:user.<caret>\n";
-		List<String> completions = getCompletions("www/_mod/auto.p", content);
+		List<String> completions = getCompletions("synthetic_main_shape/www/_mod/auto.p", content);
 
 		assertTrue("$MAIN:user. должен брать реальные ключи из parent auto, есть: " + completions,
 				completions.contains("login"));
@@ -6866,7 +8686,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 				completions.contains("itemFlag"));
 	}
 
-	public void testDollarCompletion_readOnlyLocalChainDoesNotShadowMainHashShape() {
+	public void testDollarCompletion_plainClassReadUsesSelfShapeNotMainShapeWithLocals() {
 		try {
 			setDocumentRoot("www");
 		} catch (java.io.IOException e) {
@@ -6875,9 +8695,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 		replaceParser3FileInDir("www/auto.p",
 				"@auto[]\n" +
 						"$user[\n" +
-						"\t$.login[test_user]\n" +
-						"\t$.email[test@example.com]\n" +
-						"\t$.roles[^hash::create[]]\n" +
+						"\t$.mainOnly[test]\n" +
 						"]\n");
 
 		String content =
@@ -6887,15 +8705,24 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"@OPTIONS\n" +
 						"locals\n" +
 						"\n" +
+						"@auto[]\n" +
+						"$self.user[\n" +
+						"\t$.login[test_user]\n" +
+						"\t$.email[test@example.com]\n" +
+						"\t$.roles[^hash::create[]]\n" +
+						"]\n" +
+						"\n" +
 						"@create[]\n" +
 						"$user.login\n" +
 						"$user.<caret>\n";
 		List<String> completions = getCompletions("www/_mod/auto.p", content);
 
-		assertTrue("Read-only $user.login не должен затенять MAIN hash key email, есть: " + completions,
+		assertTrue("Голый $user внутри класса должен читать $self.user и видеть email, есть: " + completions,
 				completions.contains("email"));
-		assertTrue("Read-only $user.login должен сохранить MAIN hash key roles, есть: " + completions,
+		assertTrue("Голый $user внутри класса должен читать $self.user и видеть roles, есть: " + completions,
 				completions.contains("roles"));
+		assertFalse("Голый $user внутри класса не должен брать MAIN-only ключи, есть: " + completions,
+				completions.contains("mainOnly"));
 		assertEquals("login не должен дублироваться: " + completions,
 				1, java.util.Collections.frequency(completions, "login"));
 	}
@@ -6920,6 +8747,13 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"\n" +
 						"@OPTIONS\n" +
 						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$self.user[\n" +
+						"\t$.login[test_user]\n" +
+						"\t$.email[test@example.com]\n" +
+						"\t$.settings[$.enabled(true)]\n" +
+						"]\n" +
 						"\n" +
 						"@create[]\n" +
 						"$user.login\n" +
@@ -7167,17 +9001,17 @@ public class x9_CompletionTest extends Parser3TestCase {
 				completions.contains("va"));
 	}
 
-	public void testDollarCompletion_keepsWeakCandidateForShorterPrefix() {
+	public void testDollarCompletion_doesNotSynthesizeCurrentSegmentForShorterPrefix() {
 		String content =
 				"@main[]\n" +
-						"# реальный минимальный кейс keep weak candidate for shorter prefix\n" +
+						"# реальный минимальный кейс без синтеза текущего segment на shorter prefix\n" +
 						"$item.data.var[x]\n" +
 						"$item.data.v<caret>a\n";
 		List<String> completions = getCompletions("weak_shorter_prefix_visible.p", content);
 
 		assertTrue("Доказанный key 'var' должен оставаться в completion, есть: " + completions,
 				completions.contains("var"));
-		assertTrue("Слабый key 'va' должен показываться на более коротком префиксе 'v': " + completions,
+		assertFalse("Текущий недописанный слабый key 'va' не должен показываться на shorter prefix: " + completions,
 				completions.contains("va"));
 	}
 
@@ -7249,19 +9083,19 @@ public class x9_CompletionTest extends Parser3TestCase {
 						"$item.data.var[x]\n" +
 						"$item.data.va\n";
 
-		java.util.Map<String, java.util.List<ru.artlebedev.parser3.index.P3VariableFileIndex.VariableTypeInfo>> fileData =
+		java.util.Map<String, java.util.List<ru.artlebedev.parser3.index.P3VariableFileIndex.VariableRecord>> fileData =
 				ru.artlebedev.parser3.index.P3VariableFileIndex.parseVariablesFromText(content);
 
-		java.util.List<ru.artlebedev.parser3.index.P3VariableFileIndex.VariableTypeInfo> itemInfos = fileData.get("item");
+		java.util.List<ru.artlebedev.parser3.index.P3VariableFileIndex.VariableRecord> itemInfos = fileData.get("item");
 		assertNotNull("Для переменной item должны быть записи в сыром fileData", itemInfos);
 
-		java.util.Map<String, ru.artlebedev.parser3.index.HashEntryInfo> merged = new java.util.LinkedHashMap<>();
-		for (ru.artlebedev.parser3.index.P3VariableFileIndex.VariableTypeInfo info : itemInfos) {
+		java.util.Map<String, ru.artlebedev.parser3.index.P3HashEntry> merged = new java.util.LinkedHashMap<>();
+		for (ru.artlebedev.parser3.index.P3VariableFileIndex.VariableRecord info : itemInfos) {
 			if (info.hashKeys == null) continue;
-			for (java.util.Map.Entry<String, ru.artlebedev.parser3.index.HashEntryInfo> entry : info.hashKeys.entrySet()) {
-				ru.artlebedev.parser3.index.HashEntryInfo oldInfo = merged.get(entry.getKey());
+			for (java.util.Map.Entry<String, ru.artlebedev.parser3.index.P3HashEntry> entry : info.hashKeys.entrySet()) {
+				ru.artlebedev.parser3.index.P3HashEntry oldInfo = merged.get(entry.getKey());
 				if (oldInfo != null && oldInfo.nestedKeys != null && entry.getValue().nestedKeys != null) {
-					java.util.Map<String, ru.artlebedev.parser3.index.HashEntryInfo> mergedNested =
+					java.util.Map<String, ru.artlebedev.parser3.index.P3HashEntry> mergedNested =
 							new java.util.LinkedHashMap<>(oldInfo.nestedKeys);
 					mergedNested.putAll(entry.getValue().nestedKeys);
 					merged.put(entry.getKey(), oldInfo.withNestedKeys(mergedNested));
@@ -7475,6 +9309,63 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertFalse("После полного override не должен оставаться synthetic key id, есть: " + completions, completions.contains("id"));
 	}
 
+	public void testDollarCompletion_guardedFallbackHashDoesNotDropRicherTableShape() {
+		String content =
+				"@main[]\n" +
+						"# минимальный кейс: fallback $data внутри ^if(!$data) не должен обеднять table shape\n" +
+						"$data[^hash::create[]]\n" +
+						"^if($itemId){\n" +
+						"\t$data[^table::sql{SELECT id, name, title, url, created_at, preview FROM items WHERE id = '$itemId'}]\n" +
+						"}\n" +
+						"^if(!$data){\n" +
+						"\t$now[^date::now[]]\n" +
+						"\t$createdAt[^now.sql-string[]]\n" +
+						"\t$createdAt[^createdAt.split[ ;lh]]\n" +
+						"\t$data[\n" +
+						"\t\t$.created_at[$createdAt.0]\n" +
+						"\t]\n" +
+						"}\n" +
+						"$data.<caret>\n";
+		java.util.List<String> completions = getCompletions("guarded_fallback_hash_keeps_table_shape.p", content);
+
+		assertTrue("Fallback ^if(!$data) должен сохранить SQL-column id, есть: " + completions,
+				completions.contains("id"));
+		assertTrue("Fallback ^if(!$data) должен сохранить SQL-column name, есть: " + completions,
+				completions.contains("name"));
+		assertTrue("Fallback ^if(!$data) должен сохранить SQL-column title, есть: " + completions,
+				completions.contains("title"));
+		assertTrue("Fallback ^if(!$data) должен сохранить SQL-column url, есть: " + completions,
+				completions.contains("url"));
+		assertTrue("Fallback ^if(!$data) должен сохранить SQL-column preview, есть: " + completions,
+				completions.contains("preview"));
+		assertEquals("created_at не должен дублироваться между SQL-column и fallback hash key: " + completions,
+				1, java.util.Collections.frequency(completions, "created_at"));
+	}
+
+	public void testDollarCompletion_positiveIfHashOverrideDoesNotKeepOldTableColumns() {
+		String content =
+				"@main[]\n" +
+						"# положительный ^if($data) не является fallback-значением: поздний hash должен заменить table shape\n" +
+						"$data[^table::create{id\tname}]\n" +
+						"^if($data){\n" +
+						"\t$data[\n" +
+						"\t\t$.xxx[]\n" +
+						"\t\t$.yyyy[]\n" +
+						"\t]\n" +
+						"}\n" +
+						"$data.<caret>\n";
+		java.util.List<String> completions = getCompletions("positive_if_hash_override_drops_table_columns.p", content);
+
+		assertTrue("После hash override внутри ^if($data) должен быть key xxx, есть: " + completions,
+				completions.contains("xxx"));
+		assertTrue("После hash override внутри ^if($data) должен быть key yyyy, есть: " + completions,
+				completions.contains("yyyy"));
+		assertFalse("Положительный ^if($data) не должен сохранять старую table-column id, есть: " + completions,
+				completions.contains("id"));
+		assertFalse("Положительный ^if($data) не должен сохранять старую table-column name, есть: " + completions,
+				completions.contains("name"));
+	}
+
 	public void testDollarCompletion_hashCreateOverrideAfterTableSelectDoesNotKeepOldColumns() {
 		String content =
 				"@main[]\n" +
@@ -7680,6 +9571,31 @@ public class x9_CompletionTest extends Parser3TestCase {
 		List<String> names = Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
 		assertTrue("Должен быть 'value', есть: " + names, names.contains("value"));
 		assertFalse("Не должно быть 'value.' без известной структуры, есть: " + names, names.contains("value."));
+	}
+
+	public void testForeachValueParam_readChainFromPreviousLoopEnrichesSameSourceElement() {
+		createParser3FileInDir("www/test_foreach_value_read_chain_same_source.p",
+				"@method[list]\n" +
+						"^list.foreach[;v]{\n" +
+						"\t^continue(!$v.invite_id)\n" +
+						"\t$ids.[$v.invite_id][]\n" +
+						"}\n" +
+						"\n" +
+						"^list.foreach[;v]{\n" +
+						"\t$v.in<caret>\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/test_foreach_value_read_chain_same_source.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$v.in во втором foreach должен получить completion", elements);
+		List<String> names = Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
+		assertTrue("Второй foreach по тому же list должен видеть invite_id из read-chain первого foreach, есть: " + names,
+				names.contains("invite_id"));
+		assertEquals("Первый lookup должен быть выбран автоматически",
+				elements[0], com.intellij.codeInsight.lookup.LookupManager.getActiveLookup(myFixture.getEditor()).getCurrentItem());
 	}
 
 	public void testForeachFieldValue_unknownSource_noDotInDollarCompletion() {
@@ -9378,6 +11294,52 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.stream().anyMatch(name -> "WHERE".equalsIgnoreCase(name)));
 	}
 
+	public void testSqlInjectedNestedInIfArgumentAutoPopup() throws Throwable {
+		createParser3FileInDir("www/errors/1_sql_nested_if_argument_autopopup.p",
+				"@main[]\n" +
+						"^if(!^int:sql{<caret>})\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/errors/1_sql_nested_if_argument_autopopup.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		typeWithAutoPopup("sel", "Не дождались SQL popup после sel внутри ^if(!^int:sql{})");
+
+		LookupImpl lookup = assertActiveLookupImpl("SQL popup после sel внутри ^if(!^int:sql{})");
+		assertActiveLookupFirstItemSelected("SQL popup после sel внутри ^if(!^int:sql{})", lookup);
+		List<String> names = getLookupNames(lookup);
+		assertTrue("SQL popup после sel должен содержать SELECT, есть: " + names,
+				names.stream().anyMatch(name -> "SELECT".equalsIgnoreCase(name)));
+	}
+
+	public void testSqlInjectedSqlKeywordAutoPopupDoesNotCrashAfterEditorChange() throws Throwable {
+		createParser3FileInDir("www/errors/1_sql_delayed_autopopup_stale_editor.p",
+				"@main[]\n" +
+						"$list[^table::sql{SELECT id, name FROM users <caret>}]\n"
+		);
+		VirtualFile sqlFile = myFixture.findFileInTempDir("www/errors/1_sql_delayed_autopopup_stale_editor.p");
+		VirtualFile otherFile = createParser3FileInDir("www/errors/1_sql_delayed_autopopup_other.p",
+				"@main[]\n" +
+						"$value[test]\n"
+		);
+		myFixture.configureFromExistingVirtualFile(sqlFile);
+
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type("W");
+			myFixture.configureFromExistingVirtualFile(otherFile);
+			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+			try {
+				AutoPopupController.getInstance(getProject()).waitForDelayedActions(5, TimeUnit.SECONDS);
+			} catch (java.util.concurrent.TimeoutException e) {
+				throw new AssertionError("Не дождались delayed actions после SQL auto-popup и смены editor", e);
+			}
+			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+		});
+
+		assertNoActiveLookup("После смены editor не должен открываться поздний SQL popup");
+		assertTrue("Тест должен остаться в другом файле после delayed SQL auto-popup",
+				myFixture.getFile().getVirtualFile() == otherFile);
+	}
+
 	public void testSqlInjectedDollarVariableAutoPopupInsideIfArgumentDoesNotCrash() throws Throwable {
 		createParser3FileInDir("www/sql_injected_if_dollar_variable_autopopup.p",
 				"@main[]\n" +
@@ -9422,7 +11384,621 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertEquals("Выбранным должен быть первый пункт SQL popup", names.get(0), selected.getLookupString());
 	}
 
-	public void testSqlInjectedDollarHashKeyFastTypedPrefixKeepsDotTemplatesLast() throws Throwable {
+	public void testSqlInjectedBuiltinEnvPropertyInsertDoesNotCutHostText() {
+		createParser3FileInDir("www/sql_injected_env_property_insert_keeps_host_text.p",
+				"@create[]\n" +
+						"^void:sql{\n" +
+						"\tINSERT INTO\n" +
+						"\t\talbums\n" +
+						"\tSET\n" +
+						"\t\tperson_id = '$MAIN:person.person_id',\n" +
+						"\t\tlogin = '$MAIN:person.login',\n" +
+						"\t\tip_create = '$env:<caret>'\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/sql_injected_env_property_insert_keeps_host_text.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("REMOTE_ADDR");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка $env:REMOTE_ADDR не должна резать предыдущую строку person_id: " + text,
+				text.contains("person_id = '$MAIN:person.person_id',"));
+		assertTrue("Вставка $env:REMOTE_ADDR не должна резать строку login: " + text,
+				text.contains("login = '$MAIN:person.login',"));
+		assertTrue("REMOTE_ADDR должен вставиться только в текущий SQL literal: " + text,
+				text.contains("ip_create = '$env:REMOTE_ADDR'"));
+		assertFalse("После вставки не должен оставаться набранный префикс рядом с lookup: " + text,
+				text.contains("$env:REMOTE_ADDRREMOTE_ADDR"));
+	}
+
+	public void testSqlInjectedDollarMainVariableInsertKeepsMainPrefix() {
+		createParser3FileInDir("www/sql_injected_main_variable_insert_keeps_prefix.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.login[test]\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"\n" +
+						"@mod_code_delete[]\n" +
+						"$photo[^table::sql{SELECT id, item_id FROM items WHERE uid = '$form:uid'}]\n" +
+						"^if(!^int:sql{SELECT COUNT(*) FROM items WHERE id = '$photo.item_id' AND person_id = '$MAIN:pe<caret>'})\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/sql_injected_main_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		assertDotInsertOpenedKeyPopup("SQL popup после вставки $MAIN:person.", "person.", "login", "person_id");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $MAIN:pe внутри SQL должна сохранить MAIN-префикс: " + text,
+				text.contains("person_id = '$MAIN:person.'"));
+		assertFalse("Вставка person. не должна превращать $MAIN:pe в $MAIN:.: " + text,
+				text.contains("$MAIN:."));
+		assertTrue("Вставка person. не должна резать предыдущую строку SQL: " + text,
+				text.contains("$photo[^table::sql{SELECT id, item_id FROM items WHERE uid = '$form:uid'}]"));
+	}
+
+	public void testSqlInjectedDollarSelfMainVariableInsertOpensKeysPopup() {
+		createParser3FileInDir("www/sql_injected_self_main_variable_insert_opens_keys_popup.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.login[test]\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"^void:sql{\n" +
+						"\tINSERT INTO\n" +
+						"\t\tusers\n" +
+						"\tSET\n" +
+						"\t\tlogin = '$self.pe<caret>'\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/sql_injected_self_main_variable_insert_opens_keys_popup.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		assertDotInsertOpenedKeyPopup("SQL popup после вставки $self.person.", "person.", "login", "person_id");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $self.pe внутри SQL должна сохранить self-префикс: " + text,
+				text.contains("login = '$self.person.'"));
+		assertFalse("Вставка person. не должна превращать $self.pe в $self.: " + text,
+				text.contains("login = '$self.'"));
+	}
+
+	public void testSqlInjectedDollarMainReceiverInsertKeepsHostText() {
+		createParser3FileInDir("www/sql_injected_main_receiver_insert_keeps_host_text.p",
+				"@main[]\n" +
+						"^void:sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE\n" +
+						"\t\tperson_id = '$MA<caret>'\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/sql_injected_main_receiver_insert_keeps_host_text.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("MAIN:");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка MAIN: после $MA внутри SQL должна сохранить $-префикс: " + text,
+				text.contains("person_id = '$MAIN:'"));
+		assertTrue("Вставка MAIN: не должна резать SELECT: " + text,
+				text.contains("\tSELECT\n"));
+		assertFalse("После вставки MAIN: не должен оставаться старый префикс MA: " + text,
+				text.contains("$MAIN:MA"));
+	}
+
+	public void testSqlInjectedCaretMainVariableInsertKeepsMainPrefix() {
+		createParser3FileInDir("www/sql_injected_caret_main_variable_insert_keeps_prefix.p",
+				"@main[]\n" +
+						"$MAIN:person[^hash::create[]]\n" +
+						"\n" +
+						"@check[]\n" +
+						"^void:sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE\n" +
+						"\t\t^if(^MAIN:pe<caret>)\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/sql_injected_caret_main_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("person.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после ^MAIN:pe внутри SQL должна сохранить MAIN-префикс: " + text,
+				text.contains("^if(^MAIN:person.)"));
+		assertFalse("Вставка person. не должна превращать ^MAIN:pe в ^MAIN:.: " + text,
+				text.contains("^MAIN:."));
+		assertTrue("Вставка person. не должна резать строку SELECT: " + text,
+				text.contains("\tSELECT\n"));
+	}
+
+	public void testSqlInjectedDollarSelfVariableInsertKeepsSelfPrefix() {
+		createParser3FileInDir("www/sql_injected_self_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"Test\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.user[\n" +
+						"\t$.user_id[]\n" +
+						"]\n" +
+						"^void:sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE\n" +
+						"\t\tuser_id = '$self.us<caret>'\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/sql_injected_self_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("user.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка user. после $self.us внутри SQL должна сохранить self-префикс: " + text,
+				text.contains("user_id = '$self.user.'"));
+		assertFalse("Вставка user. не должна превращать $self.us в $self.: " + text,
+				text.contains("user_id = '$self.'"));
+		assertTrue("Вставка user. не должна резать строку SELECT: " + text,
+				text.contains("\tSELECT\n"));
+	}
+
+	public void testHtmlInjectedDollarMainVariableInsertKeepsMainPrefix() {
+		createParser3FileInDir("www/html_injected_main_variable_insert_keeps_prefix.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.login[test]\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"<div data-user=\"$MAIN:pe<caret>\">test</div>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/html_injected_main_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		assertDotInsertOpenedKeyPopup("HTML popup после вставки $MAIN:person.", "person.", "login", "person_id");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $MAIN:pe внутри HTML должна сохранить MAIN-префикс: " + text,
+				text.contains("<div data-user=\"$MAIN:person.\">test</div>"));
+		assertFalse("Вставка person. не должна превращать $MAIN:pe в $MAIN:. внутри HTML: " + text,
+				text.contains("$MAIN:."));
+		assertTrue("Вставка person. не должна резать HTML-тег: " + text,
+				text.contains("</div>"));
+	}
+
+	public void testHtmlInjectedDollarSelfMainVariableInsertOpensKeysPopup() {
+		createParser3FileInDir("www/html_injected_self_main_variable_insert_opens_keys_popup.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.login[test]\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"<div data-user=\"$self.pe<caret>\">test</div>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/html_injected_self_main_variable_insert_opens_keys_popup.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		assertDotInsertOpenedKeyPopup("HTML popup после вставки $self.person.", "person.", "login", "person_id");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $self.pe внутри HTML должна сохранить self-префикс: " + text,
+				text.contains("<div data-user=\"$self.person.\">test</div>"));
+		assertFalse("Вставка person. не должна превращать $self.pe в $self. внутри HTML: " + text,
+				text.contains("data-user=\"$self.\""));
+	}
+
+	public void testHtmlInjectedDollarSelfVariableInsertKeepsSelfPrefix() {
+		createParser3FileInDir("www/html_injected_self_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"Test\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.user[\n" +
+						"\t$.user_id[]\n" +
+						"]\n" +
+						"<span data-user=\"$self.us<caret>\">test</span>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/html_injected_self_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("user.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка user. после $self.us внутри HTML должна сохранить self-префикс: " + text,
+				text.contains("<span data-user=\"$self.user.\">test</span>"));
+		assertFalse("Вставка user. не должна превращать $self.us в $self. внутри HTML: " + text,
+				text.contains("data-user=\"$self.\""));
+		assertTrue("Вставка user. не должна резать HTML-тег: " + text,
+				text.contains("</span>"));
+	}
+
+	public void testHtmlInjectedDollarBaseVariableInsertKeepsBasePrefix() {
+		createParser3FileInDir("www/html_injected_base_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"BaseTest\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.profile[\n" +
+						"\t$.login[]\n" +
+						"]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"ChildTest\n" +
+						"\n" +
+						"@BASE\n" +
+						"BaseTest\n" +
+						"\n" +
+						"@create[]\n" +
+						"<a data-profile=\"$BASE:pro<caret>\">test</a>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/html_injected_base_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("profile.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка profile. после $BASE:pro внутри HTML должна сохранить BASE-префикс: " + text,
+				text.contains("<a data-profile=\"$BASE:profile.\">test</a>"));
+		assertFalse("Вставка profile. не должна превращать $BASE:pro в $BASE:. внутри HTML: " + text,
+				text.contains("$BASE:."));
+		assertTrue("Вставка profile. не должна резать HTML-тег: " + text,
+				text.contains("</a>"));
+	}
+
+	public void testCssInjectedDollarMainVariableInsertKeepsMainPrefix() {
+		createParser3FileInDir("www/css_injected_main_variable_insert_keeps_prefix.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.login[test]\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"<style>\n" +
+						".item { content: \"$MAIN:pe<caret>\"; }\n" +
+						"</style>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/css_injected_main_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		assertDotInsertOpenedKeyPopup("CSS popup после вставки $MAIN:person.", "person.", "login", "person_id");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $MAIN:pe внутри CSS должна сохранить MAIN-префикс: " + text,
+				text.contains(".item { content: \"$MAIN:person.\"; }"));
+		assertFalse("Вставка person. не должна превращать $MAIN:pe в $MAIN:. внутри CSS: " + text,
+				text.contains("$MAIN:."));
+		assertTrue("Вставка person. не должна резать style-блок: " + text,
+				text.contains("</style>"));
+	}
+
+	public void testCssInjectedDollarSelfMainVariableInsertOpensKeysPopup() {
+		createParser3FileInDir("www/css_injected_self_main_variable_insert_opens_keys_popup.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.login[test]\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"<style>\n" +
+						".item { content: \"$self.pe<caret>\"; }\n" +
+						"</style>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/css_injected_self_main_variable_insert_opens_keys_popup.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		assertDotInsertOpenedKeyPopup("CSS popup после вставки $self.person.", "person.", "login", "person_id");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $self.pe внутри CSS должна сохранить self-префикс: " + text,
+				text.contains(".item { content: \"$self.person.\"; }"));
+		assertFalse("Вставка person. не должна превращать $self.pe в $self. внутри CSS: " + text,
+				text.contains("content: \"$self.\""));
+	}
+
+	public void testCssInjectedDollarSelfVariableInsertKeepsSelfPrefix() {
+		createParser3FileInDir("www/css_injected_self_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"Test\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.user[\n" +
+						"\t$.user_id[]\n" +
+						"]\n" +
+						"<style>\n" +
+						".item { content: \"$self.us<caret>\"; }\n" +
+						"</style>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/css_injected_self_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("user.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка user. после $self.us внутри CSS должна сохранить self-префикс: " + text,
+				text.contains(".item { content: \"$self.user.\"; }"));
+		assertFalse("Вставка user. не должна превращать $self.us в $self. внутри CSS: " + text,
+				text.contains("content: \"$self.\""));
+		assertTrue("Вставка user. не должна резать style-блок: " + text,
+				text.contains("</style>"));
+	}
+
+	public void testCssInjectedDollarBaseVariableInsertKeepsBasePrefix() {
+		createParser3FileInDir("www/css_injected_base_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"BaseTest\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.profile[\n" +
+						"\t$.login[]\n" +
+						"]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"ChildTest\n" +
+						"\n" +
+						"@BASE\n" +
+						"BaseTest\n" +
+						"\n" +
+						"@create[]\n" +
+						"<style>\n" +
+						".item { content: \"$BASE:pro<caret>\"; }\n" +
+						"</style>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/css_injected_base_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("profile.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка profile. после $BASE:pro внутри CSS должна сохранить BASE-префикс: " + text,
+				text.contains(".item { content: \"$BASE:profile.\"; }"));
+		assertFalse("Вставка profile. не должна превращать $BASE:pro в $BASE:. внутри CSS: " + text,
+				text.contains("$BASE:."));
+		assertTrue("Вставка profile. не должна резать style-блок: " + text,
+				text.contains("</style>"));
+	}
+
+	public void testJsInjectedDollarMainVariableInsertKeepsMainPrefix() {
+		createParser3FileInDir("www/js_injected_main_variable_insert_keeps_prefix.p",
+				"@main[]\n" +
+						"$MAIN:person[\n" +
+						"\t$.person_id[]\n" +
+						"]\n" +
+						"<script>\n" +
+						"const value = \"$MAIN:pe<caret>\";\n" +
+						"</script>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/js_injected_main_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("person.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка person. после $MAIN:pe внутри JS должна сохранить MAIN-префикс: " + text,
+				text.contains("const value = \"$MAIN:person.\";"));
+		assertFalse("Вставка person. не должна превращать $MAIN:pe в $MAIN:. внутри JS: " + text,
+				text.contains("$MAIN:."));
+		assertTrue("Вставка person. не должна резать script-блок: " + text,
+				text.contains("</script>"));
+	}
+
+	public void testJsInjectedDollarSelfVariableInsertKeepsSelfPrefix() {
+		createParser3FileInDir("www/js_injected_self_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"Test\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.user[\n" +
+						"\t$.user_id[]\n" +
+						"]\n" +
+						"<script>\n" +
+						"const value = \"$self.us<caret>\";\n" +
+						"</script>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/js_injected_self_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("user.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка user. после $self.us внутри JS должна сохранить self-префикс: " + text,
+				text.contains("const value = \"$self.user.\";"));
+		assertFalse("Вставка user. не должна превращать $self.us в $self. внутри JS: " + text,
+				text.contains("value = \"$self.\""));
+		assertTrue("Вставка user. не должна резать script-блок: " + text,
+				text.contains("</script>"));
+	}
+
+	public void testJsInjectedDollarBaseVariableInsertKeepsBasePrefix() {
+		createParser3FileInDir("www/js_injected_base_variable_insert_keeps_prefix.p",
+				"@CLASS\n" +
+						"BaseTest\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.profile[\n" +
+						"\t$.login[]\n" +
+						"]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"ChildTest\n" +
+						"\n" +
+						"@BASE\n" +
+						"BaseTest\n" +
+						"\n" +
+						"@create[]\n" +
+						"<script>\n" +
+						"const value = \"$BASE:pro<caret>\";\n" +
+						"</script>\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/js_injected_base_variable_insert_keeps_prefix.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("profile.");
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка profile. после $BASE:pro внутри JS должна сохранить BASE-префикс: " + text,
+				text.contains("const value = \"$BASE:profile.\";"));
+		assertFalse("Вставка profile. не должна превращать $BASE:pro в $BASE:. внутри JS: " + text,
+				text.contains("$BASE:."));
+		assertTrue("Вставка profile. не должна резать script-блок: " + text,
+				text.contains("</script>"));
+	}
+
+	public void testHtmlCssJsInjectedDollarMainReceiverInsertKeepsHostText() {
+		assertInjectedCompletionInsertKeepsHostText(
+				"www/html_injected_main_receiver_insert_keeps_host_text.p",
+				"@main[]\n<div data-user=\"$MA<caret>\">test</div>\n",
+				"MAIN:",
+				"<div data-user=\"$MAIN:\">test</div>",
+				"$MAIN:MA",
+				"</div>");
+		assertInjectedCompletionInsertKeepsHostText(
+				"www/css_injected_main_receiver_insert_keeps_host_text.p",
+				"@main[]\n<style>\n.item { content: \"$MA<caret>\"; }\n</style>\n",
+				"MAIN:",
+				".item { content: \"$MAIN:\"; }",
+				"$MAIN:MA",
+				"</style>");
+		assertInjectedCompletionInsertKeepsHostText(
+				"www/js_injected_main_receiver_insert_keeps_host_text.p",
+				"@main[]\n<script>\nconst value = \"$MA<caret>\";\n</script>\n",
+				"MAIN:",
+				"const value = \"$MAIN:\";",
+				"$MAIN:MA",
+				"</script>");
+	}
+
+	public void testHtmlCssJsInjectedBuiltinClassNameInsertKeepsHostText() {
+		assertInjectedCompletionInsertKeepsHostText(
+				"www/html_injected_builtin_class_insert_keeps_host_text.p",
+				"@main[]\n<div data-env=\"$en<caret>\">test</div>\n",
+				"env:",
+				"<div data-env=\"$env:\">test</div>",
+				"$env:en",
+				"</div>");
+		assertInjectedCompletionInsertKeepsHostText(
+				"www/css_injected_builtin_class_insert_keeps_host_text.p",
+				"@main[]\n<style>\n.item { content: \"$en<caret>\"; }\n</style>\n",
+				"env:",
+				".item { content: \"$env:\"; }",
+				"$env:en",
+				"</style>");
+		assertInjectedCompletionInsertKeepsHostText(
+				"www/js_injected_builtin_class_insert_keeps_host_text.p",
+				"@main[]\n<script>\nconst value = \"$en<caret>\";\n</script>\n",
+				"env:",
+				"const value = \"$env:\";",
+				"$env:en",
+				"</script>");
+	}
+
+	private void assertInjectedCompletionInsertKeepsHostText(
+			@NotNull String path,
+			@NotNull String content,
+			@NotNull String lookupString,
+			@NotNull String expectedText,
+			@NotNull String forbiddenText,
+			@NotNull String preservedText
+	) {
+		createParser3FileInDir(path, content);
+		VirtualFile vf = myFixture.findFileInTempDir(path);
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter(lookupString);
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		String text = hostDocument.getText();
+		assertTrue("Вставка " + lookupString + " должна сохранить host-текст: " + text,
+				text.contains(expectedText));
+		assertFalse("Вставка " + lookupString + " не должна оставлять старый префикс: " + text,
+				text.contains(forbiddenText));
+		assertTrue("Вставка " + lookupString + " не должна резать surrounding-текст: " + text,
+				text.contains(preservedText));
+	}
+
+	public void testSqlInjectedDollarHashKeyFastTypedPrefixHidesDotTemplates() throws Throwable {
 		withUserTemplates(createDotUserTemplates(), () -> {
 			createParser3FileInDir("www/sql_injected_hash_key_fast_typed_prefix.p",
 					"@main[]\n" +
@@ -9449,7 +12025,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 			List<String> names = getLookupNames(lookup);
 			assertEquals("После SQL $data.id выбранным должен быть реальный ключ id", "id",
 					lookup.getCurrentItem().getLookupString());
-			assertRealKeysAboveDotTemplates(
+			assertRealKeysWithoutDotTemplates(
 					"SQL popup после $data.id",
 					names,
 					List.of("id"),
@@ -10791,6 +13367,47 @@ public class x9_CompletionTest extends Parser3TestCase {
 
 		assertTrue("Read-chain inference должен сохранить read_key, есть: " + completions,
 				completions.contains("read_key"));
+	}
+
+	public void testDollarCompletion_sqlInjectedIfReadChainBeforeWordOperatorAddsHashKey() {
+		List<String> completions = getCompletions(
+				"sql_injected_if_read_chain_before_word_operator.p",
+				"@main[]\n" +
+						"$get[^loadData[]]\n" +
+						"^if($get.xxx){ok}\n" +
+						"^void:sql{\n" +
+						"\tUPDATE\n" +
+						"\t\titems\n" +
+						"\tSET\n" +
+						"\t\t^if($get.status eq 'completed'){updated_at = NOW(),}\n" +
+						"\t\tresponse = '$get.response'\n" +
+						"\tWHERE\n" +
+						"\t\tid = '$get.id'\n" +
+						"}\n" +
+						"$get.<caret>\n"
+		);
+
+		assertTrue("Read-chain снаружи SQL должен сохранить xxx, есть: " + completions,
+				completions.contains("xxx"));
+		assertTrue("Read-chain внутри SQL Parser3-выражения перед eq должен сохранить status, есть: " + completions,
+				completions.contains("status"));
+		assertTrue("Read-chain внутри SQL-строки должен сохранить response, есть: " + completions,
+				completions.contains("response"));
+		assertTrue("Read-chain внутри SQL WHERE должен сохранить id, есть: " + completions,
+				completions.contains("id"));
+	}
+
+	public void testDollarCompletion_readChainBeforePlainTextAfterSpaceAddsHashKey() {
+		List<String> completions = getCompletions(
+				"read_chain_before_plain_text_after_space.p",
+				"@main[]\n" +
+						"$get[^loadData[]]\n" +
+						"$get.name то нет?\n" +
+						"$get.<caret>\n"
+		);
+
+		assertTrue("Read-chain перед обычным текстом после пробела должен сохранить name, есть: " + completions,
+				completions.contains("name"));
 	}
 
 	public void testBuiltinDateFieldReadChain_doesNotRewriteHashEntryType() {

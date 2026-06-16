@@ -8,6 +8,76 @@ package ru.artlebedev.parser3;
  */
 public class x7_EnterHandlerCommentTest extends Parser3TestCase {
 
+	public void testEnterBeforeParser3VariableInSqlBlockKeepsHostOffset() {
+		createParser3FileInDir("www/sql_enter_before_parser3_variable.p",
+				"@main[]\n" +
+						"$filter_sql[]\n" +
+						"$list[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, name\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE<caret>$filter_sql\n" +
+						"\t\tAND item_id = '$item_id'\n" +
+						"\t\tAND dt_delete IS NULL\n" +
+						"\tORDER BY sort_order\n" +
+						"}]\n"
+		);
+		com.intellij.openapi.vfs.VirtualFile vf = myFixture.findFileInTempDir("www/sql_enter_before_parser3_variable.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.type("\n");
+
+		com.intellij.openapi.editor.Document hostDocument =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(vf);
+		assertNotNull("Должен существовать document исходного Parser3-файла", hostDocument);
+		assertEquals(
+				"@main[]\n" +
+						"$filter_sql[]\n" +
+						"$list[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, name\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE\n" +
+						"\t$filter_sql\n" +
+						"\t\tAND item_id = '$item_id'\n" +
+						"\t\tAND dt_delete IS NULL\n" +
+						"\tORDER BY sort_order\n" +
+						"}]\n",
+				hostDocument.getText()
+		);
+	}
+
+	public void testInjectedSqlEnterOffsetAfterCollapsedParser3VariableMovesBeforeVariable() throws Exception {
+		String text =
+				"@main[]\n" +
+						"$filter_sql[]\n" +
+						"$list[^table::sql{\n" +
+						"\tSELECT\n" +
+						"\t\tid, name\n" +
+						"\tFROM\n" +
+						"\t\titems\n" +
+						"\tWHERE$filter_sql\n" +
+						"\t\tAND item_id = '$item_id'\n" +
+						"\t\tAND dt_delete IS NULL\n" +
+						"\tORDER BY sort_order\n" +
+						"}]\n";
+		int hostOffsetAfterFilter = text.indexOf("WHERE$filter_sql") + "WHERE$filter_sql".length();
+		int hostOffsetBeforeFilter = text.indexOf("$filter_sql\n");
+		java.lang.reflect.Method method = ru.artlebedev.parser3.formatting.Parser3EnterHandler.class.getDeclaredMethod(
+				"adjustInjectedSqlEnterHostOffset",
+				CharSequence.class,
+				int.class
+		);
+		method.setAccessible(true);
+
+		int adjustedOffset = (Integer) method.invoke(null, text, hostOffsetAfterFilter);
+
+		assertEquals("Enter в injected SQL placeholder должен вставляться перед Parser3-переменной",
+				hostOffsetBeforeFilter, adjustedOffset);
+	}
+
 	// =====================================================
 	// CASE COMMENT 1: Блок документации перед @method
 	// =====================================================
