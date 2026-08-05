@@ -1,14 +1,19 @@
 package ru.artlebedev.parser3.visibility;
 
+import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.fileEditor.FileDocumentManager;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectRootModificationTracker;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.util.PsiModificationTracker;
+import com.intellij.psi.PsiDocumentManager;
 import com.intellij.util.indexing.FileBasedIndex;
 import com.intellij.psi.search.GlobalSearchScope;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.Parser3Language;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.index.P3ClassIndex;
 import ru.artlebedev.parser3.index.P3IndexMaintenance;
 import ru.artlebedev.parser3.index.P3MethodIndex;
@@ -18,9 +23,9 @@ import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.use.P3UseResolver;
+import ru.artlebedev.parser3.utils.Parser3FileTextUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -30,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,10 +56,15 @@ public final class P3ScopeContext {
 	private static final int REVERSE_CLASS_CACHE_MAX_SIZE = 256;
 	private static final int MAX_REVERSE_USE_CONTEXT_DEPTH = 3;
 	private static final int MAX_REVERSE_USE_CONTEXTS = 64;
+	private static final int CLASS_SEARCH_FILES_CACHE_LIMIT = 256;
+	private static final int INHERITED_MAIN_LOCALS_CACHE_LIMIT = 256;
+	private static final int REVERSE_USE_CALLER_ORDERING_OFFSET = Integer.MIN_VALUE + 1;
 	private static final @NotNull Object REVERSE_CLASS_SEARCH_CACHE_LOCK = new Object();
 	private static final @NotNull Map<ReverseClassSearchCacheKey, List<VirtualFile>> REVERSE_CLASS_SEARCH_CACHE = new ConcurrentHashMap<>();
 	private static final @NotNull Object REVERSE_CLASS_NAVIGATION_CACHE_LOCK = new Object();
 	private static final @NotNull Map<ReverseClassNavigationCacheKey, List<VirtualFile>> REVERSE_CLASS_NAVIGATION_CACHE = new ConcurrentHashMap<>();
+	private static final @NotNull Object REVERSE_USE_CONTEXT_CACHE_LOCK = new Object();
+	private static final @NotNull Map<ReverseClassSearchCacheKey, ReverseUseContextData> REVERSE_USE_CONTEXT_CACHE = new ConcurrentHashMap<>();
 	private static final Pattern REPLACE_USE_PATTERN = Pattern.compile(
 			"\\^use\\s*\\[\\s*([^\\];]+)\\s*;[^\\]]*\\$\\.replace\\s*\\(\\s*true\\s*\\)[^\\]]*\\]",
 			Pattern.MULTILINE | Pattern.CASE_INSENSITIVE
@@ -72,88 +83,216 @@ public final class P3ScopeContext {
 	private final @NotNull List<VirtualFile> positionallyVisibleFiles;
 	private final @NotNull List<VirtualFile> allProjectFiles;
 	private final @NotNull List<VirtualFile> methodSearchFiles;
-	private @Nullable List<VirtualFile> classSearchFiles;
-	private final @NotNull Map<String, List<VirtualFile>> classSearchFilesForClass = new HashMap<>();
+	private volatile @Nullable List<VirtualFile> classSearchFiles;
+	private final @NotNull SharedClassSearchData sharedClassSearchData;
+	private final @NotNull P3BoundedCache<String, List<VirtualFile>> classSearchFilesForClass;
 	private final @NotNull List<VirtualFile> variableSearchFiles;
 	private final @NotNull Map<VirtualFile, Integer> useOffsetMap;
+	private final long useOffsetRevision;
 	private final @NotNull Map<VirtualFile, Integer> variableUseOffsetMap;
 	private final @NotNull Map<VirtualFile, Integer> variableSourceMaxOffsetMap;
+	private final long variableOffsetRevision;
+	private final boolean offsetSnapshotConsistent;
+	private final @NotNull P3ScopeOffsetTracker offsetTracker;
 	private final @NotNull Map<VirtualFile, Boolean> inheritedMainLocalsMap;
-	private final @Nullable P3ClassDeclaration currentClass;
+	private final @NotNull P3BoundedCache<VirtualFile, Boolean> inheritedMainLocalsFallbackCache;
+	private final @NotNull SharedCurrentClassData sharedCurrentClassData;
+	private final @NotNull SharedExternalScopeHash sharedExternalScopeHash;
 	private final boolean hasAutouse;
+
+	static void clearProjectCaches(@NotNull Project project) {
+		String projectLocationHash = project.getLocationHash();
+		if (projectLocationHash == null) {
+			projectLocationHash = "";
+		}
+		String locationHash = projectLocationHash;
+		synchronized (REVERSE_CLASS_SEARCH_CACHE_LOCK) {
+			REVERSE_CLASS_SEARCH_CACHE.keySet().removeIf(
+					key -> key.projectLocationHash.equals(locationHash));
+		}
+		synchronized (REVERSE_CLASS_NAVIGATION_CACHE_LOCK) {
+			REVERSE_CLASS_NAVIGATION_CACHE.keySet().removeIf(
+					key -> key.projectLocationHash.equals(locationHash));
+		}
+		synchronized (REVERSE_USE_CONTEXT_CACHE_LOCK) {
+			REVERSE_USE_CONTEXT_CACHE.keySet().removeIf(
+					key -> key.projectLocationHash.equals(locationHash));
+		}
+	}
 
 	public P3ScopeContext(
 			@NotNull Project project,
 			@NotNull VirtualFile currentFile,
 			int cursorOffset
 	) {
+		this(P3ScopeSnapshotCache.getInstance(project).getPrototype(currentFile, cursorOffset), cursorOffset);
+	}
+
+	private P3ScopeContext(@NotNull P3ScopeContext source, int cursorOffset) {
+		this.project = source.project;
+		this.currentFile = source.currentFile;
+		this.cursorOffset = cursorOffset;
+		this.allMethodsMode = source.allMethodsMode;
+		this.visibleFiles = source.visibleFiles;
+		this.positionallyVisibleFiles = source.positionallyVisibleFiles;
+		this.allProjectFiles = source.allProjectFiles;
+		this.methodSearchFiles = source.methodSearchFiles;
+		this.sharedClassSearchData = source.sharedClassSearchData;
+		this.classSearchFiles = sharedClassSearchData.files;
+		this.classSearchFilesForClass = sharedClassSearchData.filesForClass;
+		this.variableSearchFiles = source.variableSearchFiles;
+		this.useOffsetMap = source.useOffsetMap;
+		this.useOffsetRevision = source.useOffsetRevision;
+		this.variableUseOffsetMap = source.variableUseOffsetMap;
+		this.variableSourceMaxOffsetMap = source.variableSourceMaxOffsetMap;
+		this.variableOffsetRevision = source.variableOffsetRevision;
+		this.offsetSnapshotConsistent = source.offsetSnapshotConsistent;
+		this.offsetTracker = source.offsetTracker;
+		this.inheritedMainLocalsMap = source.inheritedMainLocalsMap;
+		this.inheritedMainLocalsFallbackCache = source.inheritedMainLocalsFallbackCache;
+		this.sharedCurrentClassData = source.sharedCurrentClassData;
+		this.sharedExternalScopeHash = source.sharedExternalScopeHash;
+		this.hasAutouse = source.hasAutouse;
+	}
+
+	/**
+	 * Создаёт дешёвое представление того же structural segment для точного offset курсора.
+	 */
+	public @NotNull P3ScopeContext atCursorOffset(int cursorOffset) {
+		return this.cursorOffset == cursorOffset ? this : new P3ScopeContext(this, cursorOffset);
+	}
+
+	static @NotNull StableFacts buildStableFacts(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			@NotNull P3ScopeOffsetTracker offsetTracker
+	) {
+		return computeAtStableOffsetRevision(offsetTracker, offsetRevision -> {
+			boolean allMethodsMode = Parser3ProjectSettings.getInstance(project).getMethodCompletionMode()
+					== Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS;
+			P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
+			long visibleStart = perfNow();
+			List<VirtualFile> visibleFiles = List.copyOf(visibilityService.getVisibleFiles(currentFile));
+			logPerf("getVisibleFiles", visibleStart, currentFile, -1,
+					"visibleFiles=" + visibleFiles.size());
+			long allProjectStart = perfNow();
+			List<VirtualFile> allProjectFiles = allMethodsMode
+					? List.copyOf(visibilityService.getAllProjectFiles())
+					: List.of();
+			logPerf("getAllProjectFiles", allProjectStart, currentFile, -1,
+					"allMethodsMode=" + allMethodsMode + " allProjectFiles=" + allProjectFiles.size());
+			long useOffsetStart = perfNow();
+			Map<VirtualFile, Integer> useOffsetMap = Map.copyOf(buildUseOffsetMap(project, currentFile));
+			logPerf("buildUseOffsetMap", useOffsetStart, currentFile, -1,
+					"useOffsets=" + useOffsetMap.size());
+			return new StableFacts(
+					allMethodsMode,
+					visibleFiles,
+					allProjectFiles,
+					useOffsetMap,
+					offsetTracker,
+					offsetRevision);
+		});
+	}
+
+	static <T> @NotNull T computeAtStableOffsetRevision(
+			@NotNull P3ScopeOffsetTracker offsetTracker,
+			@NotNull LongFunction<T> computation
+	) {
+		for (int attempt = 0; attempt < 3; attempt++) {
+			long revision = offsetTracker.getRevision();
+			T result = computation.apply(revision);
+			if (offsetTracker.getRevision() == revision) {
+				return result;
+			}
+			P3CompletionPerfLog.recordCounter("scope.stableFacts.concurrentRetry");
+		}
+		throw new ProcessCanceledException();
+	}
+
+	static @NotNull P3ScopeContext createFromStableFacts(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			int cursorOffset,
+			@NotNull StableFacts stableFacts
+	) {
+		return new P3ScopeContext(project, currentFile, cursorOffset, stableFacts);
+	}
+
+	private P3ScopeContext(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			int cursorOffset,
+			@NotNull StableFacts stableFacts
+	) {
 		this.project = project;
 		this.currentFile = currentFile;
 		this.cursorOffset = cursorOffset;
-		this.allMethodsMode = Parser3ProjectSettings.getInstance(project).getMethodCompletionMode()
-				== Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS;
+		this.allMethodsMode = stableFacts.allMethodsMode;
+		this.visibleFiles = stableFacts.visibleFiles;
+		this.allProjectFiles = stableFacts.allProjectFiles;
+		this.useOffsetMap = stableFacts.useOffsetMap;
+		this.useOffsetRevision = stableFacts.useOffsetRevision;
+		this.offsetTracker = stableFacts.offsetTracker;
+		this.sharedClassSearchData = new SharedClassSearchData();
+		this.classSearchFilesForClass = sharedClassSearchData.filesForClass;
+		this.inheritedMainLocalsFallbackCache =
+				new P3BoundedCache<>(INHERITED_MAIN_LOCALS_CACHE_LIMIT);
+		P3ScopeOffsetTracker.OffsetMapSnapshot<VirtualFile> currentUseOffsets =
+				stableFacts.currentUseOffsetMap();
+		Map<VirtualFile, Integer> currentUseOffsetMap = currentUseOffsets.offsets;
+		long currentOffsetRevision = currentUseOffsets.revision;
 
-		long totalStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
-		long visibleStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		this.visibleFiles = visibilityService.getVisibleFiles(currentFile);
-		logPerf("getVisibleFiles", visibleStart, currentFile, cursorOffset,
-				"visibleFiles=" + visibleFiles.size());
-		long allProjectStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		this.allProjectFiles = allMethodsMode
-				? visibilityService.getAllProjectFiles()
-				: new ArrayList<>();
-		logPerf("getAllProjectFiles", allProjectStart, currentFile, cursorOffset,
-				"allMethodsMode=" + allMethodsMode + " allProjectFiles=" + allProjectFiles.size());
-		long useOffsetStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		this.useOffsetMap = buildUseOffsetMap(project, currentFile);
-		logPerf("buildUseOffsetMap", useOffsetStart, currentFile, cursorOffset,
-				"useOffsets=" + useOffsetMap.size());
-		long positionalStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		this.positionallyVisibleFiles = filterPositionallyVisibleFiles(
-				visibleFiles, currentFile, useOffsetMap, cursorOffset);
+		long totalStart = perfNow();
+		long positionalStart = perfNow();
+		this.positionallyVisibleFiles = List.copyOf(filterPositionallyVisibleFiles(
+				visibleFiles, currentFile, currentUseOffsetMap, cursorOffset));
 		logPerf("filterPositionallyVisibleFiles", positionalStart, currentFile, cursorOffset,
 				"positionallyVisibleFiles=" + positionallyVisibleFiles.size());
-		long modeStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		this.methodSearchFiles = buildModeSearchFiles();
+		long modeStart = perfNow();
+		this.methodSearchFiles = List.copyOf(buildModeSearchFiles());
 		logPerf("buildModeSearchFiles", modeStart, currentFile, cursorOffset,
 				"methodSearchFiles=" + methodSearchFiles.size());
-		long inheritedStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+		long inheritedStart = perfNow();
 		this.inheritedMainLocalsMap = P3EffectiveScopeService.getInstance(project)
-				.buildInheritedMainLocalsMap(positionallyVisibleFiles, currentFile);
+				.buildInheritedMainLocalsMap(positionallyVisibleFiles, currentFile, currentUseOffsetMap);
 		logPerf("buildInheritedMainLocalsMap", inheritedStart, currentFile, cursorOffset,
 				"inheritedMainLocals=" + inheritedMainLocalsMap.size());
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		long classStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		this.currentClass = classIndex.findClassAtOffset(currentFile, cursorOffset);
+		long classStart = perfNow();
+		this.sharedCurrentClassData = loadCurrentClassData();
+		this.sharedExternalScopeHash = new SharedExternalScopeHash();
 		logPerf("findClassAtOffset", classStart, currentFile, cursorOffset,
-				"currentClass=" + (currentClass != null ? currentClass.getName() : "null"));
-		long autouseStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+				"currentClass=" + (sharedCurrentClassData.currentClass != null
+						? sharedCurrentClassData.currentClass.getName()
+						: "null"));
+		long autouseStart = perfNow();
 		this.hasAutouse = hasAutouseInFiles(project, methodSearchFiles);
 		logPerf("hasAutouseInFiles", autouseStart, currentFile, cursorOffset,
 				"hasAutouse=" + hasAutouse);
-		long variableSearchStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+		long variableSearchStart = perfNow();
 		VariableSearchData variableSearchData = buildVariableSearchData(
-				project, currentFile, methodSearchFiles, hasAutouse && !allMethodsMode, List.of(), useOffsetMap);
-		this.variableSearchFiles = variableSearchData.files;
-		this.variableUseOffsetMap = variableSearchData.useOffsetMap;
-		this.variableSourceMaxOffsetMap = variableSearchData.sourceMaxOffsetMap;
+				project, currentFile, methodSearchFiles, hasAutouse && !allMethodsMode,
+				List.of(), currentUseOffsetMap);
+		this.variableSearchFiles = List.copyOf(variableSearchData.files);
+		this.variableUseOffsetMap = Map.copyOf(variableSearchData.useOffsetMap);
+		this.variableSourceMaxOffsetMap = Map.copyOf(variableSearchData.sourceMaxOffsetMap);
+		this.variableOffsetRevision = currentOffsetRevision;
+		this.offsetSnapshotConsistent = offsetTracker.getRevision() == currentOffsetRevision;
 		logPerf("buildVariableSearchFiles", variableSearchStart, currentFile, cursorOffset,
 				"variableSearchFiles=" + variableSearchFiles.size()
 						+ " variableUseOffsets=" + variableUseOffsetMap.size());
-		if (DEBUG_PERF) {
-			System.out.println("[P3ScopeContext.PERF] TOTAL: "
-					+ (System.currentTimeMillis() - totalStart) + "ms"
-					+ " file=" + currentFile.getName()
-					+ " offset=" + cursorOffset
-					+ " allMethodsMode=" + allMethodsMode
-					+ " visibleFiles=" + visibleFiles.size()
-					+ " positionallyVisibleFiles=" + positionallyVisibleFiles.size()
-					+ " methodSearchFiles=" + methodSearchFiles.size()
-					+ " classSearchFiles=lazy"
-					+ " variableSearchFiles=" + variableSearchFiles.size()
-					+ " hasAutouse=" + hasAutouse);
-		}
+		logPerf("total", totalStart, currentFile, cursorOffset,
+				"allMethodsMode=" + allMethodsMode
+						+ " visibleFiles=" + visibleFiles.size()
+						+ " positionallyVisibleFiles=" + positionallyVisibleFiles.size()
+						+ " methodSearchFiles=" + methodSearchFiles.size()
+						+ " classSearchFiles=lazy"
+						+ " variableSearchFiles=" + variableSearchFiles.size()
+						+ " hasAutouse=" + hasAutouse);
+	}
+
+	private static long perfNow() {
+		return DEBUG_PERF || P3CompletionPerfLog.metricsEnabled() ? System.currentTimeMillis() : 0;
 	}
 
 	private static void logPerf(
@@ -163,12 +302,97 @@ public final class P3ScopeContext {
 			int cursorOffset,
 			@NotNull String details
 	) {
+		if (startTime <= 0) return;
+		long elapsed = System.currentTimeMillis() - startTime;
+		if (P3CompletionPerfLog.metricsEnabled()) {
+			P3CompletionPerfLog.recordStage("P3ScopeContext", "stage=" + step, elapsed);
+		}
 		if (!DEBUG_PERF) return;
 		System.out.println("[P3ScopeContext.PERF] " + step + ": "
-				+ (System.currentTimeMillis() - startTime) + "ms"
+				+ elapsed + "ms"
 				+ " file=" + file.getName()
 				+ " offset=" + cursorOffset
 				+ " " + details);
+	}
+
+	static final class StableFacts {
+		final boolean allMethodsMode;
+		final @NotNull List<VirtualFile> visibleFiles;
+		final @NotNull List<VirtualFile> allProjectFiles;
+		final @NotNull Map<VirtualFile, Integer> useOffsetMap;
+		final @NotNull P3ScopeOffsetTracker offsetTracker;
+		final long useOffsetRevision;
+
+		private StableFacts(
+				boolean allMethodsMode,
+				@NotNull List<VirtualFile> visibleFiles,
+				@NotNull List<VirtualFile> allProjectFiles,
+				@NotNull Map<VirtualFile, Integer> useOffsetMap,
+				@NotNull P3ScopeOffsetTracker offsetTracker,
+				long useOffsetRevision
+		) {
+			this.allMethodsMode = allMethodsMode;
+			this.visibleFiles = visibleFiles;
+			this.allProjectFiles = allProjectFiles;
+			this.useOffsetMap = useOffsetMap;
+			this.offsetTracker = offsetTracker;
+			this.useOffsetRevision = useOffsetRevision;
+		}
+
+		private @NotNull P3ScopeOffsetTracker.OffsetMapSnapshot<VirtualFile> currentUseOffsetMap() {
+			return offsetTracker.translateOffsets(useOffsetMap, useOffsetRevision);
+		}
+
+		@NotNull StableFacts rebased(@NotNull P3ScopeOffsetTracker rebasedOffsetTracker) {
+			P3ScopeOffsetTracker.OffsetMapSnapshot<VirtualFile> currentOffsets =
+					currentUseOffsetMap();
+			return new StableFacts(
+					allMethodsMode,
+					visibleFiles,
+					allProjectFiles,
+					currentOffsets.offsets,
+					rebasedOffsetTracker,
+					rebasedOffsetTracker.getRevision());
+		}
+	}
+
+	private static final class SharedClassSearchData {
+		private volatile @Nullable List<VirtualFile> files;
+		private final @NotNull P3BoundedCache<String, List<VirtualFile>> filesForClass =
+				new P3BoundedCache<>(CLASS_SEARCH_FILES_CACHE_LIMIT);
+	}
+
+	private static final class SharedCurrentClassData {
+		private volatile @Nullable P3ClassDeclaration currentClass;
+		private volatile @Nullable CurrentClassRevision revision;
+
+		private SharedCurrentClassData(
+				@Nullable P3ClassDeclaration currentClass,
+				@Nullable CurrentClassRevision revision
+		) {
+			this.currentClass = currentClass;
+			this.revision = revision;
+		}
+	}
+
+	private static final class SharedExternalScopeHash {
+		private @Nullable Long value;
+
+		synchronized @Nullable Long get() {
+			return value;
+		}
+
+		synchronized long putIfAbsent(long hash) {
+			if (value == null) value = hash;
+			return value;
+		}
+	}
+
+	private record CurrentClassRevision(
+			boolean hasDocument,
+			long documentStamp,
+			long fileStamp
+	) {
 	}
 
 	private @NotNull List<VirtualFile> buildModeSearchFiles() {
@@ -218,14 +442,25 @@ public final class P3ScopeContext {
 		if (cached != null) {
 			return cached;
 		}
+		cached = sharedClassSearchData.files;
+		if (cached != null) {
+			this.classSearchFiles = cached;
+			return cached;
+		}
 
-		P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
-		long classSearchStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		List<VirtualFile> computed = buildClassSearchFiles(visibilityService);
-		this.classSearchFiles = computed;
-		logPerf("buildClassSearchFiles", classSearchStart, currentFile, cursorOffset,
-				"classSearchFiles=" + computed.size());
-		return computed;
+		synchronized (sharedClassSearchData) {
+			cached = sharedClassSearchData.files;
+			if (cached == null) {
+				P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
+				long classSearchStart = perfNow();
+				cached = List.copyOf(buildClassSearchFiles(visibilityService));
+				sharedClassSearchData.files = cached;
+				logPerf("buildClassSearchFiles", classSearchStart, currentFile, cursorOffset,
+						"classSearchFiles=" + cached.size());
+			}
+			this.classSearchFiles = cached;
+			return cached;
+		}
 	}
 
 	public @NotNull List<VirtualFile> getClassSearchFilesForClass(@NotNull String className) {
@@ -245,20 +480,17 @@ public final class P3ScopeContext {
 		List<VirtualFile> result;
 		if (allMethodsMode) {
 			result = classSearchFiles;
-			classSearchFilesForClass.put(className, result);
-			return result;
+			return cacheClassSearchFiles(className, result);
 		}
 		if (hasAutouse) {
 			result = extendWithAutouseClassFiles(className, classSearchFiles);
-			classSearchFilesForClass.put(className, result);
-			return result;
+			return cacheClassSearchFiles(className, result);
 		}
 
 		int replaceOffset = findLastReplaceUseOffsetForClass(className);
 		if (replaceOffset < 0) {
 			result = classSearchFiles;
-			classSearchFilesForClass.put(className, result);
-			return result;
+			return cacheClassSearchFiles(className, result);
 		}
 
 		result = new ArrayList<>();
@@ -268,13 +500,20 @@ public final class P3ScopeContext {
 				continue;
 			}
 
-			Integer useOffset = useOffsetMap.get(file);
-			if (useOffset != null && useOffset >= replaceOffset) {
+			int useOffset = getUseOffset(file);
+			if (useOffset >= replaceOffset) {
 				result.add(file);
 			}
 		}
-		classSearchFilesForClass.put(className, result);
-		return result;
+		return cacheClassSearchFiles(className, result);
+	}
+
+	private @NotNull List<VirtualFile> cacheClassSearchFiles(
+			@NotNull String className,
+			@NotNull List<VirtualFile> files
+	) {
+		List<VirtualFile> immutableFiles = List.copyOf(files);
+		return classSearchFilesForClass.putIfAbsent(className, immutableFiles);
 	}
 
 	private @NotNull List<VirtualFile> extendWithAutouseClassFiles(
@@ -300,8 +539,59 @@ public final class P3ScopeContext {
 		return variableSearchFiles;
 	}
 
+	boolean isOffsetSnapshotConsistent() {
+		return offsetSnapshotConsistent;
+	}
+
 	public @Nullable P3ClassDeclaration getCurrentClass() {
-		return currentClass;
+		CurrentClassRevision revision = getCurrentClassRevision();
+		if (revision == null) {
+			return P3ClassIndex.getInstance(project).findClassAtOffset(currentFile, cursorOffset);
+		}
+		if (revision.equals(sharedCurrentClassData.revision)) {
+			return sharedCurrentClassData.currentClass;
+		}
+
+		synchronized (sharedCurrentClassData) {
+			revision = getCurrentClassRevision();
+			if (revision == null) {
+				return P3ClassIndex.getInstance(project).findClassAtOffset(currentFile, cursorOffset);
+			}
+			if (!revision.equals(sharedCurrentClassData.revision)) {
+				SharedCurrentClassData refreshed = loadCurrentClassData();
+				sharedCurrentClassData.currentClass = refreshed.currentClass;
+				sharedCurrentClassData.revision = refreshed.revision;
+			}
+			return sharedCurrentClassData.currentClass;
+		}
+	}
+
+	private @NotNull SharedCurrentClassData loadCurrentClassData() {
+		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
+		for (int attempt = 0; attempt < 3; attempt++) {
+			CurrentClassRevision before = getCurrentClassRevision();
+			P3ClassDeclaration currentClass = classIndex.findClassAtOffset(currentFile, cursorOffset);
+			if (before == null) {
+				return new SharedCurrentClassData(currentClass, null);
+			}
+			CurrentClassRevision after = getCurrentClassRevision();
+			if (before.equals(after)) {
+				return new SharedCurrentClassData(currentClass, before);
+			}
+		}
+		throw new ProcessCanceledException();
+	}
+
+	private @Nullable CurrentClassRevision getCurrentClassRevision() {
+		FileDocumentManager documentManager = FileDocumentManager.getInstance();
+		Document document = documentManager.getCachedDocument(currentFile);
+		if (document != null && !PsiDocumentManager.getInstance(project).isCommitted(document)) {
+			return null;
+		}
+		return new CurrentClassRevision(
+				document != null,
+				document != null ? document.getModificationStamp() : -1L,
+				currentFile.getModificationStamp());
 	}
 
 	public boolean hasAutouse() {
@@ -317,6 +607,23 @@ public final class P3ScopeContext {
 
 	public boolean canSeeClassSourceFile(@NotNull VirtualFile sourceFile) {
 		return getClassSearchFiles().contains(sourceFile);
+	}
+
+	/**
+	 * Проверяет видимость source-файла переменной в текущей позиции.
+	 */
+	public boolean canSeeVariableSourceFile(
+			@NotNull VirtualFile sourceFile,
+			@Nullable String ownerClassName
+	) {
+		if (allMethodsMode || sourceFile.equals(currentFile)) {
+			return true;
+		}
+		if (ownerClassName != null) {
+			return getClassSearchFilesForClass(ownerClassName).contains(sourceFile);
+		}
+		return variableSearchFiles.contains(sourceFile)
+				&& isVariableSourceVisibleAtCursor(sourceFile);
 	}
 
 	private boolean canSeeClassSourceFile(
@@ -338,15 +645,20 @@ public final class P3ScopeContext {
 	}
 
 	public int getUseOffset(@NotNull VirtualFile sourceFile) {
-		return useOffsetMap.getOrDefault(sourceFile, -1);
+		return offsetTracker.toCurrentOffset(
+				useOffsetMap.getOrDefault(sourceFile, -1), useOffsetRevision);
 	}
 
 	public int getVariableUseOffset(@NotNull VirtualFile sourceFile) {
-		return variableUseOffsetMap.getOrDefault(sourceFile, -1);
+		return offsetTracker.toCurrentOffset(
+				variableUseOffsetMap.getOrDefault(sourceFile, -1), variableOffsetRevision);
 	}
 
 	public int getVariableSourceMaxOffset(@NotNull VirtualFile sourceFile) {
-		return variableSourceMaxOffsetMap.getOrDefault(sourceFile, Integer.MAX_VALUE);
+		int offset = variableSourceMaxOffsetMap.getOrDefault(sourceFile, Integer.MAX_VALUE);
+		return sourceFile.equals(currentFile)
+				? offsetTracker.toCurrentOffset(offset, variableOffsetRevision)
+				: offset;
 	}
 
 	public boolean hasVariableUseOffset(@NotNull VirtualFile sourceFile) {
@@ -358,12 +670,15 @@ public final class P3ScopeContext {
 	}
 
 	public boolean isVariableSourceVisibleAtCursor(@NotNull VirtualFile sourceFile) {
-		return allMethodsMode || isSourcePositionallyVisibleAtCursor(
-				sourceFile, currentFile, variableUseOffsetMap, cursorOffset);
+		if (allMethodsMode || sourceFile.equals(currentFile)) return true;
+		int useOffset = getVariableUseOffset(sourceFile);
+		return useOffset < 0 || useOffset < cursorOffset;
 	}
 
 	public boolean isSourcePositionallyVisibleAtCursor(@NotNull VirtualFile sourceFile) {
-		return isSourcePositionallyVisibleAtCursor(sourceFile, currentFile, useOffsetMap, cursorOffset);
+		if (sourceFile.equals(currentFile)) return true;
+		int useOffset = getUseOffset(sourceFile);
+		return useOffset < 0 || useOffset < cursorOffset;
 	}
 
 	public boolean hasInheritedMainLocalsForSourceFile(@NotNull VirtualFile sourceFile) {
@@ -371,8 +686,19 @@ public final class P3ScopeContext {
 		if (inheritedFromCurrentVisibility != null) {
 			return inheritedFromCurrentVisibility;
 		}
-		return P3EffectiveScopeService.getInstance(project)
-				.hasInheritedMainLocals(sourceFile, getFileEndOffset(sourceFile));
+		Boolean cached = inheritedMainLocalsFallbackCache.get(sourceFile);
+		if (cached != null) return cached;
+		boolean computed = P3EffectiveScopeService.getInstance(project)
+				.hasInheritedMainLocalsAtFileEnd(sourceFile);
+		return inheritedMainLocalsFallbackCache.putIfAbsent(sourceFile, computed);
+	}
+
+	public @Nullable Long getCachedExternalVariableScopeHash() {
+		return sharedExternalScopeHash.get();
+	}
+
+	public long cacheExternalVariableScopeHash(long hash) {
+		return sharedExternalScopeHash.putIfAbsent(hash);
 	}
 
 	public static @NotNull List<VirtualFile> getAllProjectFiles(@NotNull Project project) {
@@ -790,6 +1116,27 @@ public final class P3ScopeContext {
 		return result;
 	}
 
+	public static @NotNull List<VirtualFile> filterFilesThatCanSeeVariable(
+			@NotNull Project project,
+			@NotNull VirtualFile sourceFile,
+			@Nullable String ownerClassName,
+			@NotNull List<VirtualFile> candidateFiles
+	) {
+		if (isAllMethodsMode(project)) {
+			return candidateFiles;
+		}
+
+		List<VirtualFile> result = new ArrayList<>();
+		for (VirtualFile candidateFile : candidateFiles) {
+			P3ScopeContext candidateContext =
+					new P3ScopeContext(project, candidateFile, Integer.MAX_VALUE);
+			if (candidateContext.canSeeVariableSourceFile(sourceFile, ownerClassName)) {
+				result.add(candidateFile);
+			}
+		}
+		return result;
+	}
+
 	private static boolean isAllMethodsMode(@NotNull Project project) {
 		return Parser3ProjectSettings.getInstance(project).getMethodCompletionMode()
 				== Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS;
@@ -821,31 +1168,12 @@ public final class P3ScopeContext {
 	}
 
 	private static @NotNull String readFileTextSmart(@NotNull VirtualFile file) {
-		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
-				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
-		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
-		if (document != null && documentManager.isDocumentUnsaved(document)) {
-			return document.getText();
-		}
-		try {
-			return new String(file.contentsToByteArray(), StandardCharsets.UTF_8);
-		} catch (Exception ignored) {
-			return "";
-		}
+		String text = Parser3FileTextUtils.readTextForEditorOffsets(file);
+		return text != null ? text : "";
 	}
 
 	private static int getFileEndOffset(@NotNull VirtualFile file) {
-		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
-				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
-		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
-		if (document != null && documentManager.isDocumentUnsaved(document)) {
-			return document.getTextLength();
-		}
-		try {
-			return new String(file.contentsToByteArray(), StandardCharsets.UTF_8).length();
-		} catch (Exception ignored) {
-			return 0;
-		}
+		return readFileTextSmart(file).length();
 	}
 
 	public static @NotNull List<VirtualFile> filterPositionallyVisibleFiles(
@@ -883,20 +1211,42 @@ public final class P3ScopeContext {
 		visited.add(currentFile);
 
 		P3UseResolver useResolver = P3UseResolver.getInstance(project);
-		FileBasedIndex index = FileBasedIndex.getInstance();
-		Map<String, List<P3UseFileIndex.UseInfo>> useData = index.getFileData(P3UseFileIndex.NAME, currentFile, project);
+		addAlwaysVisibleAutoUseOffsets(project, currentFile, map, visited, useResolver);
 
-		for (List<P3UseFileIndex.UseInfo> infos : useData.values()) {
-			for (P3UseFileIndex.UseInfo info : infos) {
-				if (info.inComment) continue;
-				VirtualFile resolved = useResolver.resolve(info.fullPath, currentFile);
-				if (resolved != null && !visited.contains(resolved)) {
+		for (P3UseFileIndex.UseInfo info : P3UseFileIndex.getUseInfosSmart(currentFile, project, true)) {
+			VirtualFile resolved = useResolver.resolve(info.fullPath, currentFile);
+			if (resolved != null) {
+				if (info.main) {
+					addMainOptionAutoChainUseOffsets(project, resolved, info.offset, map, visited, useResolver, 0);
+				}
+				if (!visited.contains(resolved)) {
 					addTransitiveUseOffsets(project, resolved, info.offset, map, visited, useResolver, 0);
 				}
 			}
 		}
 
 		return map;
+	}
+
+	private static void addAlwaysVisibleAutoUseOffsets(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			@NotNull Map<VirtualFile, Integer> map,
+			@NotNull Set<VirtualFile> visited,
+			@NotNull P3UseResolver useResolver
+	) {
+		Parser3ProjectSettings settings = Parser3ProjectSettings.getInstance(project);
+		VirtualFile mainAuto = settings.getMainAuto();
+		if (mainAuto != null && mainAuto.isValid() && !mainAuto.equals(currentFile)) {
+			addTransitiveUseOffsets(project, mainAuto, -1, map, visited, useResolver, 0);
+		}
+
+		P3AutoChainService autoChainService = P3AutoChainService.getInstance(project);
+		for (VirtualFile autoP : autoChainService.buildChain(currentFile)) {
+			if (!autoP.equals(currentFile)) {
+				addTransitiveUseOffsets(project, autoP, -1, map, visited, useResolver, 0);
+			}
+		}
 	}
 
 	public static @NotNull VariableSearchData buildVariableSearchData(
@@ -937,6 +1287,55 @@ public final class P3ScopeContext {
 			@NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap,
 			@NotNull LinkedHashSet<VirtualFile> resultFiles
 	) {
+		ReverseUseContextData data = getReverseUseContextData(project, currentFile);
+		P3ScopeSnapshotCache.getInstance(project).registerReverseDependencies(
+				currentFile, data.sourceMaxOffsetMap.keySet());
+		resultFiles.addAll(data.files);
+		for (Map.Entry<VirtualFile, Integer> entry : data.useOffsetMap.entrySet()) {
+			variableUseOffsetMap.putIfAbsent(entry.getKey(), entry.getValue());
+		}
+		for (Map.Entry<VirtualFile, Integer> entry : data.sourceMaxOffsetMap.entrySet()) {
+			Integer existingMaxOffset = sourceMaxOffsetMap.get(entry.getKey());
+			if (existingMaxOffset == null || entry.getValue() < existingMaxOffset) {
+				sourceMaxOffsetMap.put(entry.getKey(), entry.getValue());
+			}
+		}
+	}
+
+	private static @NotNull ReverseUseContextData getReverseUseContextData(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile
+	) {
+		ReverseClassSearchCacheKey cacheKey = buildReverseClassSearchCacheKey(project, currentFile);
+		ReverseUseContextData cached = REVERSE_USE_CONTEXT_CACHE.get(cacheKey);
+		if (cached != null) {
+			P3CompletionPerfLog.recordCache("reverseUseContext", "hit");
+			return cached;
+		}
+
+		synchronized (REVERSE_USE_CONTEXT_CACHE_LOCK) {
+			cached = REVERSE_USE_CONTEXT_CACHE.get(cacheKey);
+			if (cached != null) {
+				P3CompletionPerfLog.recordCache("reverseUseContext", "lockedHit");
+				return cached;
+			}
+			P3CompletionPerfLog.recordCache("reverseUseContext", "miss");
+			ReverseUseContextData computed = computeReverseUseContextData(project, currentFile);
+			if (REVERSE_USE_CONTEXT_CACHE.size() >= REVERSE_CLASS_CACHE_MAX_SIZE) {
+				REVERSE_USE_CONTEXT_CACHE.clear();
+			}
+			REVERSE_USE_CONTEXT_CACHE.put(cacheKey, computed);
+			return computed;
+		}
+	}
+
+	private static @NotNull ReverseUseContextData computeReverseUseContextData(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile
+	) {
+		Map<VirtualFile, Integer> variableUseOffsetMap = new HashMap<>();
+		Map<VirtualFile, Integer> sourceMaxOffsetMap = new HashMap<>();
+		LinkedHashSet<VirtualFile> resultFiles = new LinkedHashSet<>();
 		P3UseResolver useResolver = P3UseResolver.getInstance(project);
 		P3VisibilityService visibilityService = P3VisibilityService.getInstance(project);
 		FileBasedIndex index = FileBasedIndex.getInstance();
@@ -956,6 +1355,12 @@ public final class P3ScopeContext {
 				visitedEdges,
 				contextCount,
 				0);
+		P3CompletionPerfLog.recordCounter("scope.reverseUse.contexts", contextCount[0]);
+		P3CompletionPerfLog.recordCounter("scope.reverseUse.compute");
+		return new ReverseUseContextData(
+				List.copyOf(resultFiles),
+				Map.copyOf(variableUseOffsetMap),
+				Map.copyOf(sourceMaxOffsetMap));
 	}
 
 	private static void addReverseUseCallerContexts(
@@ -983,9 +1388,8 @@ public final class P3ScopeContext {
 			if (contextCount[0] >= MAX_REVERSE_USE_CONTEXTS) return;
 			if (!callerFile.isValid() || callerFile.equals(targetFile)) continue;
 
-			Map<String, List<P3UseFileIndex.UseInfo>> fileData =
-					index.getFileData(P3UseFileIndex.NAME, callerFile, project);
-			List<P3UseFileIndex.UseInfo> useInfos = fileData.get(targetFile.getName());
+			List<P3UseFileIndex.UseInfo> useInfos =
+					P3UseFileIndex.getUseInfosSmart(callerFile, project, true);
 			if (useInfos == null || useInfos.isEmpty()) continue;
 
 			for (P3UseFileIndex.UseInfo useInfo : useInfos) {
@@ -1040,7 +1444,7 @@ public final class P3ScopeContext {
 		);
 		for (VirtualFile visibleFile : callerVisiblePrefix) {
 			resultFiles.add(visibleFile);
-			variableUseOffsetMap.putIfAbsent(visibleFile, -1);
+			variableUseOffsetMap.putIfAbsent(visibleFile, REVERSE_USE_CALLER_ORDERING_OFFSET);
 			if (visibleFile.equals(callerFile)) {
 				Integer existingMaxOffset = sourceMaxOffsetMap.get(visibleFile);
 				if (existingMaxOffset == null || useOffset < existingMaxOffset) {
@@ -1226,6 +1630,22 @@ public final class P3ScopeContext {
 		}
 	}
 
+	private static final class ReverseUseContextData {
+		private final @NotNull List<VirtualFile> files;
+		private final @NotNull Map<VirtualFile, Integer> useOffsetMap;
+		private final @NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap;
+
+		private ReverseUseContextData(
+				@NotNull List<VirtualFile> files,
+				@NotNull Map<VirtualFile, Integer> useOffsetMap,
+				@NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap
+		) {
+			this.files = files;
+			this.useOffsetMap = useOffsetMap;
+			this.sourceMaxOffsetMap = sourceMaxOffsetMap;
+		}
+	}
+
 	private static void addTransitiveUseOffsets(
 			@NotNull Project project,
 			@NotNull VirtualFile file,
@@ -1239,17 +1659,33 @@ public final class P3ScopeContext {
 
 		map.put(file, rootUseOffset);
 
-		FileBasedIndex index = FileBasedIndex.getInstance();
-		Map<String, List<P3UseFileIndex.UseInfo>> useData = index.getFileData(P3UseFileIndex.NAME, file, project);
-
-		for (List<P3UseFileIndex.UseInfo> infos : useData.values()) {
-			for (P3UseFileIndex.UseInfo info : infos) {
-				if (info.inComment) continue;
-				VirtualFile resolved = useResolver.resolve(info.fullPath, file);
-				if (resolved != null && !visited.contains(resolved)) {
+		for (P3UseFileIndex.UseInfo info : P3UseFileIndex.getUseInfosSmart(file, project, true)) {
+			VirtualFile resolved = useResolver.resolve(info.fullPath, file);
+			if (resolved != null) {
+				if (info.main) {
+					addMainOptionAutoChainUseOffsets(project, resolved, rootUseOffset, map, visited, useResolver, depth + 1);
+				}
+				if (!visited.contains(resolved)) {
 					addTransitiveUseOffsets(project, resolved, rootUseOffset, map, visited, useResolver, depth + 1);
 				}
 			}
+		}
+	}
+
+	private static void addMainOptionAutoChainUseOffsets(
+			@NotNull Project project,
+			@NotNull VirtualFile targetFile,
+			int rootUseOffset,
+			@NotNull Map<VirtualFile, Integer> map,
+			@NotNull Set<VirtualFile> visited,
+			@NotNull P3UseResolver useResolver,
+			int depth
+	) {
+		if (depth >= MAX_USE_OFFSET_DEPTH) return;
+
+		P3AutoChainService autoChainService = P3AutoChainService.getInstance(project);
+		for (VirtualFile autoP : autoChainService.buildChain(targetFile)) {
+			addTransitiveUseOffsets(project, autoP, rootUseOffset, map, visited, useResolver, depth + 1);
 		}
 	}
 
@@ -1257,17 +1693,7 @@ public final class P3ScopeContext {
 			@NotNull Project project,
 			@NotNull List<VirtualFile> files
 	) {
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		for (VirtualFile file : files) {
-			List<P3MethodDeclaration> methods = methodIndex.findInFiles("autouse", java.util.Collections.singletonList(file));
-			for (P3MethodDeclaration method : methods) {
-				P3ClassDeclaration clazz = classIndex.findClassAtOffset(method.getFile(), method.getOffset());
-				if (clazz == null || clazz.isMainClass() || "MAIN".equals(clazz.getName())) {
-					return true;
-				}
-			}
-		}
-		return false;
+		return P3MethodIndex.getInstance(project)
+				.hasTopLevelMethodInFiles("autouse", files);
 	}
 }

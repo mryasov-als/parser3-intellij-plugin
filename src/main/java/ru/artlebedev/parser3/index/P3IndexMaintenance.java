@@ -11,6 +11,7 @@ import com.intellij.util.concurrency.AppExecutorUtil;
 import com.intellij.util.indexing.FileBasedIndex;
 import com.intellij.util.indexing.ID;
 import org.jetbrains.annotations.NotNull;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
 
@@ -18,7 +19,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Обслуживание Parser3-индексов после установки и обновления плагина.
@@ -28,12 +28,14 @@ public final class P3IndexMaintenance {
 	private static final boolean DEBUG = false;
 
 	private static final List<ID<?, ?>> PARSER3_INDEXES = List.of(
+			P3ProjectFileIndex.NAME,
 			P3MethodFileIndex.NAME,
 			P3ClassFileIndex.NAME,
 			P3UseFileIndex.NAME,
 			P3MethodCallFileIndex.NAME,
 			P3VariableFileIndex.NAME,
 			P3OperationFileIndex.NAME,
+			P3OperationUsageFileIndex.NAME,
 			P3CssClassFileIndex.NAME
 	);
 
@@ -130,8 +132,9 @@ public final class P3IndexMaintenance {
 	}
 
 	public static @NotNull List<VirtualFile> getIndexedParser3Files(@NotNull Project project) {
-		LinkedHashSet<VirtualFile> result = new LinkedHashSet<>(Parser3FileUtils.getProjectParser3Files(project));
+		LinkedHashSet<VirtualFile> result = new LinkedHashSet<>();
 		if (DumbService.getInstance(project).isDumb()) {
+			result.addAll(Parser3FileUtils.getProjectParser3Files(project));
 			if (DEBUG) {
 				System.out.println("[P3IndexMaintenance] getIndexedParser3Files dumb project=" + project.getName()
 						+ " files=" + result.size());
@@ -139,51 +142,132 @@ public final class P3IndexMaintenance {
 			return new ArrayList<>(result);
 		}
 
-		FileBasedIndex index = FileBasedIndex.getInstance();
-		GlobalSearchScope scope = getParser3IndexScope(project);
-
-		int beforeIndexKeys = result.size();
-		collectFilesFromMethodIndex(index, project, scope, result);
-		collectFilesFromClassIndex(index, project, scope, result);
+		ArrayList<VirtualFile> projectFiles = new ArrayList<>();
+		ArrayList<VirtualFile> indexedExternalFiles = new ArrayList<>();
+		P3CompletionPerfLog.recordIndexAccess(
+				"processValuesProjectFileSet", "parser3.files");
+		FileBasedIndex.getInstance().processValues(
+				P3ProjectFileIndex.NAME,
+				P3ProjectFileIndex.ALL_FILES_KEY,
+				null,
+				(file, value) -> {
+					if (!file.isValid() || !Parser3FileUtils.isParser3File(file)) return true;
+					if (isProjectIndexableForOrdering(project, file)) {
+						projectFiles.add(file);
+					} else if (P3ProjectFileIndex.isTextFileValue(value)) {
+						indexedExternalFiles.add(file);
+					}
+					return true;
+				},
+				getParser3IndexScope(project));
+		projectFiles.addAll(Parser3FileUtils.getUnindexedProjectParser3Files(project));
+		List<VirtualFile> ordered = orderCategorizedParser3Files(
+				projectFiles, indexedExternalFiles);
 
 		if (DEBUG) {
 			System.out.println("[P3IndexMaintenance] getIndexedParser3Files project=" + project.getName()
-					+ " beforeIndexKeys=" + beforeIndexKeys
-					+ " total=" + result.size()
-					+ " sample=" + samplePaths(result));
+					+ " total=" + ordered.size()
+					+ " sample=" + samplePaths(ordered));
 		}
 
-		return new ArrayList<>(result);
+		return ordered;
 	}
 
-	private static void collectFilesFromMethodIndex(
-			@NotNull FileBasedIndex index,
+	/**
+	 * Возвращает не более {@code limit + 1} файлов из того же набора, что и
+	 * полный каталог. Лишний элемент сообщает вызывающей стороне, что нужно фоновое обновление.
+	 */
+	public static @NotNull List<VirtualFile> getBoundedIndexedParser3Files(
 			@NotNull Project project,
-			@NotNull GlobalSearchScope scope,
-			@NotNull Set<VirtualFile> result
+			int limit
 	) {
-		for (String methodName : index.getAllKeys(P3MethodFileIndex.NAME, project)) {
-			for (VirtualFile file : index.getContainingFiles(P3MethodFileIndex.NAME, methodName, scope)) {
-				if (file.isValid()) {
-					result.add(file);
-				}
+		int safeLimit = Math.max(1, limit);
+		if (DumbService.getInstance(project).isDumb()) {
+			List<VirtualFile> files = orderCategorizedParser3Files(
+					Parser3FileUtils.getProjectParser3Files(project), List.of());
+			return files.size() <= safeLimit
+					? files
+					: List.copyOf(files.subList(0, safeLimit + 1));
+		}
+
+		LinkedHashSet<VirtualFile> projectCandidates = new LinkedHashSet<>();
+		LinkedHashSet<VirtualFile> externalCandidates = new LinkedHashSet<>();
+		P3CompletionPerfLog.recordIndexAccess(
+				"processValuesProjectFileSetBounded", "parser3.files");
+		FileBasedIndex.getInstance().processValues(
+				P3ProjectFileIndex.NAME,
+				P3ProjectFileIndex.ALL_FILES_KEY,
+				null,
+				(file, value) -> {
+					if (file.isValid() && Parser3FileUtils.isParser3File(file)) {
+						if (isProjectIndexableForOrdering(project, file)) {
+							projectCandidates.add(file);
+						} else if (P3ProjectFileIndex.isTextFileValue(value)) {
+							externalCandidates.add(file);
+						}
+					}
+					return projectCandidates.size() + externalCandidates.size() <= safeLimit;
+				},
+				getParser3IndexScope(project));
+		if (projectCandidates.size() + externalCandidates.size() <= safeLimit) {
+			for (VirtualFile file : Parser3FileUtils.getUnindexedProjectParser3Files(project)) {
+				projectCandidates.add(file);
+				if (projectCandidates.size() + externalCandidates.size() > safeLimit) break;
 			}
 		}
+		return orderCategorizedParser3Files(projectCandidates, externalCandidates);
 	}
 
-	private static void collectFilesFromClassIndex(
-			@NotNull FileBasedIndex index,
+	/**
+	 * Единый порядок полного каталога и точных холодных кандидатов.
+	 */
+	public static @NotNull List<VirtualFile> orderIndexedParser3Files(
 			@NotNull Project project,
-			@NotNull GlobalSearchScope scope,
-			@NotNull Set<VirtualFile> result
+			@NotNull Collection<VirtualFile> files
 	) {
-		for (String className : index.getAllKeys(P3ClassFileIndex.NAME, project)) {
-			for (VirtualFile file : index.getContainingFiles(P3ClassFileIndex.NAME, className, scope)) {
-				if (file.isValid()) {
-					result.add(file);
-				}
+		ArrayList<VirtualFile> projectFiles = new ArrayList<>();
+		ArrayList<VirtualFile> indexedExternalFiles = new ArrayList<>();
+		for (VirtualFile file : files) {
+			if (!file.isValid() || !Parser3FileUtils.isParser3File(file)) continue;
+			if (isProjectIndexableForOrdering(project, file)) {
+				projectFiles.add(file);
+			} else {
+				indexedExternalFiles.add(file);
 			}
 		}
+		return orderCategorizedParser3Files(projectFiles, indexedExternalFiles);
+	}
+
+	private static @NotNull List<VirtualFile> orderCategorizedParser3Files(
+			@NotNull Collection<VirtualFile> projectFiles,
+			@NotNull Collection<VirtualFile> indexedExternalFiles
+	) {
+		ArrayList<VirtualFile> orderedProjectFiles = new ArrayList<>();
+		for (VirtualFile file : projectFiles) {
+			if (file.isValid() && Parser3FileUtils.isParser3File(file)) {
+				orderedProjectFiles.add(file);
+			}
+		}
+		ArrayList<VirtualFile> orderedExternalFiles = new ArrayList<>();
+		for (VirtualFile file : indexedExternalFiles) {
+			if (file.isValid() && Parser3FileUtils.isParser3File(file)) {
+				orderedExternalFiles.add(file);
+			}
+		}
+		orderedProjectFiles.sort(Parser3FileUtils::compareCanonicalProjectFiles);
+		orderedExternalFiles.sort(Parser3FileUtils::compareCanonicalProjectFiles);
+		LinkedHashSet<VirtualFile> ordered = new LinkedHashSet<>();
+		ordered.addAll(orderedProjectFiles);
+		ordered.addAll(orderedExternalFiles);
+		return List.copyOf(ordered);
+	}
+
+	private static boolean isProjectIndexableForOrdering(
+			@NotNull Project project,
+			@NotNull VirtualFile file
+	) {
+		P3CompletionPerfLog.recordCounter("indexMaintenance.projectClassification.calls");
+		return Parser3FileUtils.isProjectIndexableParser3File(project, file);
 	}
 
 	private static @NotNull String samplePaths(@NotNull Collection<VirtualFile> files) {

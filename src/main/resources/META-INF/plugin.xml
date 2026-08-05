@@ -54,6 +54,10 @@
 				language="Parser3"
 				implementationClass="ru.artlebedev.parser3.lang.Parser3ParserDefinition"/>
 
+		<lang.psiStructureViewFactory
+				language="Parser3"
+				implementationClass="ru.artlebedev.parser3.structure.P3StructureViewFactory"/>
+
 		<lang.fileViewProviderFactory
 				language="Parser3"
 				implementationClass="ru.artlebedev.parser3.psi.Parser3FileViewProviderFactory"/>
@@ -86,10 +90,6 @@
 
 		<!-- js внутри <script> -->
 		<multiHostInjector implementation="ru.artlebedev.parser3.injector.Parser3JsInjector"/>
-
-		<!-- Расширяем scope поиска CSS классов чтобы включить Parser3 файлы -->
-
-		<!-- PolySymbols: связываем CSS классы в Parser3 для подсветки unused -->
 
 		<!-- Reference contributor для CSS классов в injected HTML -->
 		<psi.referenceContributor
@@ -125,6 +125,18 @@
 		<!-- Find Usages for .p files -->
 		<referencesSearch
 				implementation="ru.artlebedev.parser3.references.P3FileReferencesSearcher"/>
+
+		<!-- Find Usages для корневых переменных Parser3 -->
+		<usageTargetProvider
+				implementation="ru.artlebedev.parser3.references.P3VariableUsageTargetProvider"
+				order="first"/>
+		<findUsagesHandlerFactory
+				implementation="ru.artlebedev.parser3.references.P3VariableFindUsagesHandlerFactory"/>
+		<findUsagesHandlerFactory
+				implementation="ru.artlebedev.parser3.references.P3MethodFindUsagesHandlerFactory"/>
+		<lang.findUsagesProvider
+				language="Parser3"
+				implementationClass="ru.artlebedev.parser3.references.P3VariableFindUsagesProvider"/>
 
 		<!-- Find Usages for CSS classes in Parser3 files -->
 
@@ -180,12 +192,14 @@
 
 		<!-- индексы для методов, классов, USE и вызовов методов -->
 		<indexedRootsProvider implementation="ru.artlebedev.parser3.index.P3IndexableSetContributor"/>
+		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3ProjectFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3MethodFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3ClassFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3UseFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3MethodCallFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3VariableFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3OperationFileIndex"/>
+		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3OperationUsageFileIndex"/>
 		<fileBasedIndex implementation="ru.artlebedev.parser3.index.P3CssClassFileIndex"/>
 
 		<!-- форматирование -->

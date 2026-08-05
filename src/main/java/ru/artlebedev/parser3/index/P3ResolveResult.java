@@ -91,9 +91,9 @@ public final class P3ResolveResult {
 		this.navigationFile = currentValue.navigationFile;
 		this.navigationOffset = currentValue.navigationOffset;
 		this.currentOccurrence = currentOccurrence;
-		this.resolvedSegments = Collections.unmodifiableList(resolvedSegments);
-		this.completionItems = Collections.unmodifiableList(completionItems);
-		this.diagnostics = Collections.unmodifiableList(diagnostics);
+		this.resolvedSegments = List.copyOf(resolvedSegments);
+		this.completionItems = List.copyOf(completionItems);
+		this.diagnostics = List.copyOf(diagnostics);
 	}
 
 	public @NotNull P3ResolveResult withCompletionItems(@NotNull List<P3ResolvedElement> completionItems) {

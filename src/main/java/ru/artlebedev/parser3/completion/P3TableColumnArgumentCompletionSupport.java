@@ -15,7 +15,6 @@ import ru.artlebedev.parser3.index.P3ResolveResult;
 import ru.artlebedev.parser3.index.P3ResolverContext;
 import ru.artlebedev.parser3.index.P3ResolvedElement;
 import ru.artlebedev.parser3.index.P3VariableIndex;
-import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -78,7 +77,13 @@ public final class P3TableColumnArgumentCompletionSupport {
 		}
 
 		CompletionResultSet columnResult = result.withPrefixMatcher(context.typedPrefix);
+		P3CompletionPerfLog.recordCounter("lookup.candidate.tableColumnArgument", columns.size());
+		long allocationStart = P3CompletionPerfLog.now();
+		long allocatedCount = 0;
 		for (P3ResolvedElement column : columns) {
+			if (!columnResult.getPrefixMatcher().prefixMatches(column.lookupName)) {
+				continue;
+			}
 			LookupElementBuilder element = LookupElementBuilder
 					.create(column.lookupName)
 					.withIcon(Parser3Icons.FileVariable)
@@ -90,7 +95,12 @@ public final class P3TableColumnArgumentCompletionSupport {
 			}
 			element.putUserData(P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY, column);
 			columnResult.addElement(PrioritizedLookupElement.withPriority(element, COLUMN_ARGUMENT_PRIORITY));
+			allocatedCount++;
 		}
+		P3CompletionPerfLog.recordLookupAllocation(
+				"tableColumnArgument",
+				allocatedCount,
+				P3CompletionPerfLog.now() - allocationStart);
 		if (DEBUG_PERF) {
 			System.out.println("[P3TableColumnCompletion.PERF] addCompletions TOTAL: "
 					+ (System.currentTimeMillis() - startTime) + "ms"
@@ -151,7 +161,9 @@ public final class P3TableColumnArgumentCompletionSupport {
 		long startTime = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		P3VariableIndex variableIndex = P3VariableIndex.getInstance(project);
 		long scopeStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		List<VirtualFile> visibleFiles = new P3ScopeContext(project, currentFile, cursorOffset).getVariableSearchFiles();
+		List<VirtualFile> visibleFiles = variableIndex
+				.getScopeContextForCompletion(currentFile, cursorOffset)
+				.getVariableSearchFiles();
 		if (DEBUG_PERF) {
 			System.out.println("[P3TableColumnCompletion.PERF] resolveColumns scopeContext: "
 					+ (System.currentTimeMillis() - scopeStart) + "ms"

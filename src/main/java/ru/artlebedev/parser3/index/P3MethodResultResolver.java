@@ -1,7 +1,9 @@
 package ru.artlebedev.parser3.index;
 
+import com.intellij.openapi.progress.ProgressManager;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.lexer.Parser3LexerUtils;
 import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 
@@ -11,7 +13,160 @@ import ru.artlebedev.parser3.utils.Parser3ClassUtils;
  */
 public final class P3MethodResultResolver {
 
+	private static final ThreadLocal<SameFileMethodResultContext> SAME_FILE_METHOD_RESULT_CONTEXT = new ThreadLocal<>();
+	private static final ThreadLocal<java.util.Set<String>> OPERATION_SOURCE_REF_STACK = ThreadLocal.withInitial(java.util.HashSet::new);
+	private static final int OPERATION_SOURCE_REF_MAX_DEPTH = 8;
+
 	private P3MethodResultResolver() {
+	}
+
+	private static <T> T withSameFileMethodResultContext(
+			@Nullable String text,
+			@Nullable java.util.List<P3ParserOperation> operations,
+			@NotNull java.util.function.Supplier<T> action
+	) {
+		if (text == null) return action.get();
+		SameFileMethodResultContext previous = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		if (previous != null && previous.matches(text)) {
+			previous.update(operations);
+			return action.get();
+		}
+
+		SameFileMethodResultContext context = new SameFileMethodResultContext(text, operations);
+		SAME_FILE_METHOD_RESULT_CONTEXT.set(context);
+		try {
+			return action.get();
+		} finally {
+			if (previous != null) {
+				SAME_FILE_METHOD_RESULT_CONTEXT.set(previous);
+			} else {
+				SAME_FILE_METHOD_RESULT_CONTEXT.remove();
+			}
+		}
+	}
+
+	static <T> T withFileAnalysisContext(
+			@NotNull P3MethodFileAnalysisContext analysisContext,
+			@NotNull java.util.function.Supplier<T> action
+	) {
+		SameFileMethodResultContext previous = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		if (previous != null && previous.analysisContext == analysisContext) {
+			return action.get();
+		}
+
+		SameFileMethodResultContext context = new SameFileMethodResultContext(analysisContext);
+		SAME_FILE_METHOD_RESULT_CONTEXT.set(context);
+		try {
+			return action.get();
+		} finally {
+			if (previous != null) {
+				SAME_FILE_METHOD_RESULT_CONTEXT.set(previous);
+			} else {
+				SAME_FILE_METHOD_RESULT_CONTEXT.remove();
+			}
+		}
+	}
+
+	static <T> T withIsolatedFileAnalysisContext(
+			@NotNull P3MethodFileAnalysisContext analysisContext,
+			@NotNull java.util.function.Supplier<T> action
+	) {
+		SameFileMethodResultContext previous = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		SameFileMethodResultContext context = new SameFileMethodResultContext(analysisContext, true);
+		SAME_FILE_METHOD_RESULT_CONTEXT.set(context);
+		try {
+			return action.get();
+		} finally {
+			if (previous != null) {
+				SAME_FILE_METHOD_RESULT_CONTEXT.set(previous);
+			} else {
+				SAME_FILE_METHOD_RESULT_CONTEXT.remove();
+			}
+		}
+	}
+
+	private static final class SameFileMethodResultContext {
+		private final @NotNull String text;
+		private final @Nullable P3MethodFileAnalysisContext analysisContext;
+		private final boolean isolatedAnalysis;
+		private @Nullable java.util.List<Parser3ClassUtils.ClassBoundary> classes;
+		private @Nullable java.util.List<Parser3ClassUtils.MethodBoundary> methods;
+		private @Nullable java.util.List<P3ParserOperation> operations;
+		private final @NotNull java.util.Map<String, P3ResolvedValue> methodResultCache;
+		private final @NotNull java.util.Set<String> methodResultInProgress;
+
+		private SameFileMethodResultContext(
+				@NotNull String text,
+				@Nullable java.util.List<P3ParserOperation> operations
+		) {
+			this.text = text;
+			this.analysisContext = null;
+			this.isolatedAnalysis = false;
+			this.operations = operations;
+			this.methodResultCache = new java.util.HashMap<>();
+			this.methodResultInProgress = new java.util.HashSet<>();
+		}
+
+		private SameFileMethodResultContext(@NotNull P3MethodFileAnalysisContext analysisContext) {
+			this(analysisContext, false);
+		}
+
+		private SameFileMethodResultContext(
+				@NotNull P3MethodFileAnalysisContext analysisContext,
+				boolean isolatedAnalysis
+		) {
+			this.text = analysisContext.text();
+			this.analysisContext = analysisContext;
+			this.isolatedAnalysis = isolatedAnalysis;
+			this.classes = analysisContext.classes();
+			this.methods = analysisContext.methods();
+			this.operations = analysisContext.operations();
+			this.methodResultCache = isolatedAnalysis
+					? new java.util.HashMap<>()
+					: analysisContext.sameFileMethodResultCache();
+			this.methodResultInProgress = isolatedAnalysis
+					? new java.util.HashSet<>()
+					: analysisContext.sameFileMethodResultInProgress();
+		}
+
+		private boolean matches(@NotNull String text) {
+			return this.text == text || this.text.equals(text);
+		}
+
+		private void update(@Nullable java.util.List<P3ParserOperation> operations) {
+			if (analysisContext == null && this.operations == null && operations != null) {
+				this.operations = operations;
+			}
+		}
+
+		private @NotNull java.util.List<Parser3ClassUtils.ClassBoundary> classes() {
+			if (classes == null) {
+				classes = Parser3ClassUtils.findClassBoundaries(text);
+			}
+			return classes;
+		}
+
+		private @NotNull java.util.List<Parser3ClassUtils.MethodBoundary> methods() {
+			if (methods == null) {
+				methods = Parser3ClassUtils.findMethodBoundaries(text, classes());
+			}
+			return methods;
+		}
+
+		private @NotNull java.util.List<P3ParserOperation> operations() {
+			if (operations == null) {
+				operations = P3VariableParser.parseOperations(text, classes(), methods());
+			}
+			return operations;
+		}
+
+		private @NotNull java.util.List<P3ParserOperation> methodOperations(
+				@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+		) {
+			return analysisContext != null
+					? analysisContext.methodOperations(methodBoundary)
+					: P3MethodResultResolver.methodOperations(operations(), methodBoundary);
+		}
 	}
 
 	public static @Nullable P3ResolvedValue inferResult(
@@ -80,25 +235,153 @@ public final class P3MethodResultResolver {
 			@NotNull java.util.List<P3ParserOperation> operations,
 			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
 	) {
+		return inferResultEffectFromOperations(text, operations, methodBoundary, null);
+	}
+
+	public static @Nullable P3MethodResultEffect inferResultEffectFromOperations(
+			@Nullable String text,
+			@NotNull java.util.List<P3ParserOperation> operations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier
+	) {
+		long start = P3CompletionPerfLog.now();
+		SameFileMethodResultContext currentContext = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		java.util.List<P3ParserOperation> measuredOperations = currentContext != null
+				&& currentContext.analysisContext != null
+				? currentContext.methodOperations(methodBoundary)
+				: operations;
+		P3CompletionPerfLog.recordCounter("methodResult.calls");
+		P3CompletionPerfLog.recordCounter("methodResult.effect.calls");
+		P3CompletionPerfLog.recordCounter("operations.scanned", measuredOperations.size());
+		if (text != null) {
+			P3CompletionPerfLog.recordParsedChars(
+					"methodResultEffect",
+					currentContext != null && currentContext.analysisContext != null
+							? methodLength(text, methodBoundary)
+							: text.length()
+			);
+		}
+		P3MethodResultEffect result = withSameFileMethodResultContext(
+				text,
+				operations,
+				() -> inferResultEffectFromOperations(
+						text,
+						operations,
+						methodBoundary,
+						parsedVariablesSupplier,
+						new java.util.HashSet<>()));
+		P3CompletionPerfLog.recordStage("P3MethodResult", "stage=effect",
+				start > 0 ? System.currentTimeMillis() - start : 0);
+		return result;
+	}
+
+	static @Nullable P3ResolvedValue inferResultForIndexing(
+			@NotNull P3MethodFileAnalysisContext analysisContext,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+	) {
+		ProgressManager.checkCanceled();
+		P3MethodResultEffect resultEffect = inferResultEffectFromOperations(
+				analysisContext.text(),
+				analysisContext.operations(),
+				methodBoundary,
+				analysisContext.parsedVariablesSupplier()
+		);
+		P3ResolvedValue compatibilityResult = inferCompatibilityResult(
+				analysisContext.text(),
+				methodBoundary,
+				analysisContext.parsedVariablesSupplier()
+		);
+		P3ResolvedValue operationResult = resultEffect != null
+				? resultEffect.valueRef.shape.toResolvedValue()
+				: null;
+		P3ResolvedValue result = combineResultEffectWithCompatibility(
+				resultEffect,
+				operationResult,
+				compatibilityResult
+		);
+		return resolveSameFileNestedHashEntryMethodResults(
+				result,
+				analysisContext.text(),
+				analysisContext.operations(),
+				methodBoundary,
+				analysisContext.parsedVariablesSupplier()
+		);
+	}
+
+	private static @Nullable P3MethodResultEffect inferResultEffectFromOperations(
+			@Nullable String text,
+			@NotNull java.util.List<P3ParserOperation> operations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
 		java.util.List<P3ParserOperation> methodOperations = methodOperations(operations, methodBoundary);
+		java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>>
+				localParsedVariablesSupplier = operationParsedVariablesSupplier(text, parsedVariablesSupplier);
 		P3ResolvedValue value = null;
+		P3ResolvedValue returnedBranchValue = null;
 		P3ResolvedValue mutationOverlayValue = null;
 		int resultOffset = -1;
 		boolean strongRootReset = false;
+		java.util.List<P3ParserOperation> beforeOperations = new java.util.ArrayList<>();
+		int coveredRootValueStartOffset = -1;
+		int coveredRootValueEndOffset = -1;
+		java.util.Set<Integer> additiveRootResultOffsets = null;
 
-		for (P3ParserOperation operation : methodOperations) {
-			if (!isResultOperationForMethod(operation, methodBoundary)) continue;
+		for (int operationIndex = 0; operationIndex < methodOperations.size(); operationIndex++) {
+			if ((operationIndex & 127) == 0) ProgressManager.checkCanceled();
+			P3ParserOperation operation = methodOperations.get(operationIndex);
+			if (coveredRootValueStartOffset >= 0
+					&& operation.startOffset > coveredRootValueStartOffset
+					&& operation.startOffset < coveredRootValueEndOffset
+					&& isResultOperationForMethod(operation, methodBoundary)
+					&& operation.segments.size() > 1) {
+				continue;
+			}
+			if (!isResultOperationForMethod(operation, methodBoundary)) {
+				beforeOperations.add(operation);
+				continue;
+			}
 			if (operation.segments.size() == 1) {
-				P3ResolvedValue rootValue = valueFromResultRootOperation(text, operation, methodOperations, methodBoundary);
+				P3ResolvedValue rootValue = valueFromRootOperation(
+						text,
+						operation,
+						methodOperations,
+						methodBoundary,
+						localParsedVariablesSupplier,
+						resolvingLocalMethods);
 				RootRelativeSourceValue rootRelativeValue = resolveRootRelativeSourceValue(
 						rootValue,
 						"result",
-						value);
+						value,
+						beforeOperations,
+						methodBoundary);
 				if (rootRelativeValue != null) {
 					rootValue = rootRelativeValue.value;
 				}
+				boolean additiveRootResult = false;
+				if (value != null
+						&& rootValue != null
+						&& "hash".equals(rootValue.className)) {
+					if (additiveRootResultOffsets == null) {
+						additiveRootResultOffsets = additiveRootResultOffsets(
+								localParsedVariablesSupplier,
+								methodBoundary
+						);
+					}
+					additiveRootResult =
+							additiveRootResultOffsets.contains(operation.startOffset);
+				}
 				if (rootValue != null) {
-					if (value == null || !isWeakResult(rootValue) || isWeakResult(value)) {
+					if (isReturnOperation(text, operation)) {
+						returnedBranchValue = returnedBranchValue != null
+								? mergeResolvedValues(returnedBranchValue, rootValue)
+								: rootValue;
+					}
+					if (additiveRootResult) {
+						value = mergeResolvedValues(value, rootValue);
+						strongRootReset = false;
+					} else if (value == null || !isWeakResult(rootValue) || isWeakResult(value)) {
 						value = rootValue;
 						strongRootReset = rootRelativeValue == null && isStrongRootResetValue(rootValue);
 						if (strongRootReset) {
@@ -107,6 +390,8 @@ public final class P3MethodResultResolver {
 					}
 					resultOffset = operation.startOffset;
 				}
+				coveredRootValueStartOffset = operation.startOffset;
+				coveredRootValueEndOffset = Math.max(coveredRootValueEndOffset, operation.endOffset);
 			} else {
 				java.util.Map<String, P3HashEntry> nestedKeys = mutationResultHashKeys(text, operation);
 				boolean mutationOverlay = nestedKeys != null;
@@ -115,12 +400,44 @@ public final class P3MethodResultResolver {
 					if (operation instanceof P3IteratorBindingOperation iteratorOperation) {
 						nestedKeys = addIteratorReceiverHashKey(nestedKeys, iteratorOperation);
 					} else if (operation instanceof P3MutationOperation) {
+						if (isKnownNonArrayMutationReceiver(operation, value)) {
+							beforeOperations.add(operation);
+							continue;
+						}
+						P3ResolvedValue mutationValue = valueFromArrayMutationOperation(
+								text,
+								operation,
+								methodOperations,
+								methodBoundary,
+								localParsedVariablesSupplier,
+								resolvingLocalMethods);
+						if (mutationValue != null) {
+							mutationValue = normalizeMutationValueForReceiver(operation, value, mutationValue);
+							mutationValue = wrapMutationValueAtReceiverPath(operation, mutationValue);
+							value = value != null ? mergeResolvedValues(value, mutationValue) : mutationValue;
+							mutationOverlayValue = mutationOverlayValue != null
+									? mergeResolvedValues(mutationOverlayValue, mutationValue)
+									: mutationValue;
+							resultOffset = operation.startOffset;
+							strongRootReset = false;
+						}
+						beforeOperations.add(operation);
 						continue;
 					} else {
-						addResultHashKey(text, nestedKeys, operation, methodOperations, methodBoundary);
+						addResultHashKey(
+								text,
+								nestedKeys,
+								operation,
+								methodOperations,
+								methodBoundary,
+								localParsedVariablesSupplier,
+								resolvingLocalMethods);
 					}
 				}
-				if (nestedKeys.isEmpty()) continue;
+				if (nestedKeys.isEmpty()) {
+					beforeOperations.add(operation);
+					continue;
+				}
 				P3ResolvedValue nestedValue = P3ResolvedValue.of(
 						"hash",
 						null,
@@ -139,10 +456,36 @@ public final class P3MethodResultResolver {
 				resultOffset = operation.startOffset;
 				strongRootReset = false;
 			}
+			beforeOperations.add(operation);
 		}
 
+		if (returnedBranchValue != null) {
+			value = value != null ? mergeResolvedValues(returnedBranchValue, value) : returnedBranchValue;
+		}
 		value = enrichSourceValueWithGraphItems(value, "result", methodOperations, methodBoundary);
 		if (value == null) return null;
+		if (text != null) {
+			java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables =
+					getParsedVariables(text, localParsedVariablesSupplier);
+			value = resolveSameFileNestedHashEntryMethodResults(
+					value,
+					text,
+					parsedVariables,
+					methodOperations,
+					methodBoundary,
+					resolvingLocalMethods,
+					5
+			);
+			mutationOverlayValue = resolveSameFileNestedHashEntryMethodResults(
+					mutationOverlayValue,
+					text,
+					parsedVariables,
+					methodOperations,
+					methodBoundary,
+					resolvingLocalMethods,
+					5
+			);
+		}
 
 		P3Provenance provenance = new P3Provenance(
 				P3Provenance.Kind.METHOD,
@@ -161,6 +504,52 @@ public final class P3MethodResultResolver {
 				strongRootReset,
 				provenance
 		);
+	}
+
+	private static @NotNull java.util.Set<Integer> additiveRootResultOffsets(
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>>
+					parsedVariablesSupplier,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+	) {
+		if (parsedVariablesSupplier == null) return java.util.Set.of();
+		java.util.List<P3VariableFileIndex.VariableRecord> records =
+				parsedVariablesSupplier.get().get("result");
+		if (records == null || records.isEmpty()) return java.util.Set.of();
+
+		java.util.Set<Integer> result = new java.util.HashSet<>();
+		for (P3VariableFileIndex.VariableRecord record : records) {
+			if (record.isAdditive
+					&& java.util.Objects.equals(
+							record.ownerClass,
+							methodBoundary.ownerClass)
+					&& java.util.Objects.equals(
+							record.ownerMethod,
+							methodBoundary.name)) {
+				result.add(record.offset);
+			}
+		}
+		return result;
+	}
+
+	private static @Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>>
+	operationParsedVariablesSupplier(
+			@Nullable String text,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier
+	) {
+		if (parsedVariablesSupplier != null) return parsedVariablesSupplier;
+		if (text == null) return null;
+		java.util.concurrent.atomic.AtomicReference<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>>
+				parsedVariablesRef = new java.util.concurrent.atomic.AtomicReference<>();
+		return () -> {
+			java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables =
+					parsedVariablesRef.get();
+			if (parsedVariables != null) {
+				return parsedVariables;
+			}
+			java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsed = parseVariables(text);
+			parsedVariablesRef.compareAndSet(null, parsed);
+			return parsedVariablesRef.get();
+		};
 	}
 
 	public static @Nullable P3ResolvedValue combineResultEffectWithCompatibility(
@@ -194,6 +583,9 @@ public final class P3MethodResultResolver {
 			@NotNull P3ResolvedValue effectValue,
 			@NotNull P3ResolvedValue compatibilityResult
 	) {
+		if (isConcreteEmptyBuiltinContainer(effectValue)) {
+			return effectValue;
+		}
 		if (effectValue.hashKeys == null || effectValue.hashKeys.isEmpty()
 				|| compatibilityResult.hashKeys == null || compatibilityResult.hashKeys.isEmpty()) {
 			return chooseRicherResult(effectValue, compatibilityResult);
@@ -201,7 +593,7 @@ public final class P3MethodResultResolver {
 		java.util.Map<String, P3HashEntry> mergedKeys = new java.util.LinkedHashMap<>();
 		for (java.util.Map.Entry<String, P3HashEntry> entry : effectValue.hashKeys.entrySet()) {
 			P3HashEntry compatibilityEntry = compatibilityResult.hashKeys.get(entry.getKey());
-			mergedKeys.put(entry.getKey(), mergeHashEntry(compatibilityEntry, entry.getValue()));
+			mergedKeys.put(entry.getKey(), mergeStrongRootResetHashEntry(compatibilityEntry, entry.getValue()));
 		}
 		return new P3ResolvedValue(
 				chooseRicherClassName(effectValue.className, compatibilityResult.className),
@@ -217,11 +609,51 @@ public final class P3MethodResultResolver {
 		);
 	}
 
+	private static @NotNull P3HashEntry mergeStrongRootResetHashEntry(
+			@Nullable P3HashEntry compatibilityEntry,
+			@NotNull P3HashEntry effectEntry
+	) {
+		if (compatibilityEntry == null) return effectEntry;
+		if (effectEntry.nestedKeys == null || effectEntry.nestedKeys.isEmpty()) {
+			return mergeHashEntry(compatibilityEntry, effectEntry);
+		}
+		return new P3HashEntry(
+				chooseRicherClassName(compatibilityEntry.className, effectEntry.className),
+				effectEntry.columns != null ? effectEntry.columns : compatibilityEntry.columns,
+				effectEntry.columnShape != null ? effectEntry.columnShape : compatibilityEntry.columnShape,
+				effectEntry.nestedKeys,
+				effectEntry.offset >= 0 ? effectEntry.offset : compatibilityEntry.offset,
+				effectEntry.sourceVarKey != null ? effectEntry.sourceVarKey : compatibilityEntry.sourceVarKey,
+				effectEntry.methodName != null ? effectEntry.methodName : compatibilityEntry.methodName,
+				effectEntry.targetClassName != null ? effectEntry.targetClassName : compatibilityEntry.targetClassName,
+				effectEntry.receiverVarKey != null ? effectEntry.receiverVarKey : compatibilityEntry.receiverVarKey
+		);
+	}
+
 	private static boolean isStrongRootResetValue(@NotNull P3ResolvedValue value) {
 		if (isWeakResult(value)) return false;
 		if (P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(value.className)) return false;
 		if (value.methodName != null || value.targetClassName != null || value.receiverVarKey != null) return false;
-		return hasHashKeys(value) || hasColumns(value) || hasHashSourceVars(value) || value.sourceVarKey != null;
+		return hasHashKeys(value)
+				|| hasColumns(value)
+				|| hasHashSourceVars(value)
+				|| value.sourceVarKey != null
+				|| isConcreteEmptyBuiltinContainer(value);
+	}
+
+	private static boolean isConcreteEmptyBuiltinContainer(@NotNull P3ResolvedValue value) {
+		if (!"hash".equals(value.className)
+				&& !"array".equals(value.className)
+				&& !"table".equals(value.className)) {
+			return false;
+		}
+		return !hasHashKeys(value)
+				&& !hasColumns(value)
+				&& !hasHashSourceVars(value)
+				&& value.sourceVarKey == null
+				&& value.methodName == null
+				&& value.targetClassName == null
+				&& value.receiverVarKey == null;
 	}
 
 	private static @Nullable java.util.Map<String, P3HashEntry> mutationResultHashKeys(
@@ -374,12 +806,29 @@ public final class P3MethodResultResolver {
 				&& operation.lookupMode == P3LookupMode.WRITE;
 	}
 
+	private static boolean isReturnOperation(
+			@Nullable String text,
+			@NotNull P3ParserOperation operation
+	) {
+		if (text == null) return false;
+		return operation.startOffset >= 0
+				&& operation.startOffset < text.length()
+				&& text.charAt(operation.startOffset) == '^'
+				&& matchesWord(text, operation.startOffset + 1, text.length(), "return");
+	}
+
 	private static @NotNull java.util.List<P3ParserOperation> methodOperations(
 			@NotNull java.util.List<P3ParserOperation> operations,
 			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
 	) {
+		SameFileMethodResultContext context = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		if (context != null && context.analysisContext != null) {
+			return context.methodOperations(methodBoundary);
+		}
 		java.util.List<P3ParserOperation> result = new java.util.ArrayList<>();
-		for (P3ParserOperation operation : operations) {
+		for (int operationIndex = 0; operationIndex < operations.size(); operationIndex++) {
+			if ((operationIndex & 127) == 0) ProgressManager.checkCanceled();
+			P3ParserOperation operation = operations.get(operationIndex);
 			if (operation.startOffset < methodBoundary.start || operation.startOffset >= methodBoundary.end) continue;
 			if (!java.util.Objects.equals(operation.ownerClass, methodBoundary.ownerClass)) continue;
 			if (!java.util.Objects.equals(operation.ownerMethod, methodBoundary.name)) continue;
@@ -388,11 +837,13 @@ public final class P3MethodResultResolver {
 		return result;
 	}
 
-	private static @Nullable P3ResolvedValue valueFromResultRootOperation(
+	private static @Nullable P3ResolvedValue valueFromRootOperation(
 			@Nullable String text,
 			@NotNull P3ParserOperation operation,
 			@NotNull java.util.List<P3ParserOperation> methodOperations,
-			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		P3ResolvedValue sourceValue = null;
 		if (operation instanceof P3AliasOperation aliasOperation) {
@@ -401,17 +852,27 @@ public final class P3MethodResultResolver {
 					aliasOperation.sourceExpression,
 					methodOperations,
 					methodBoundary,
-					operation.startOffset);
+					operation.startOffset,
+					parsedVariablesSupplier,
+					resolvingLocalMethods);
 		} else if (operation instanceof P3CopyOperation copyOperation) {
 			sourceValue = valueFromSourceExpression(
 					text,
 					copyOperation.sourceExpression,
 					methodOperations,
 					methodBoundary,
-					operation.startOffset);
+					operation.startOffset,
+					parsedVariablesSupplier,
+					resolvingLocalMethods);
 		}
 
-		P3ResolvedValue ownValue = valueFromOperationWithLocalSources(text, operation, methodOperations, methodBoundary);
+		P3ResolvedValue ownValue = valueFromOperationWithLocalSources(
+				text,
+				operation,
+				methodOperations,
+				methodBoundary,
+				parsedVariablesSupplier,
+				resolvingLocalMethods);
 		if (sourceValue != null && ownValue != null) return mergeResolvedValues(sourceValue, ownValue);
 		return sourceValue != null ? sourceValue : ownValue;
 	}
@@ -423,6 +884,25 @@ public final class P3MethodResultResolver {
 			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
 			int beforeOffset
 	) {
+		return valueFromSourceExpression(
+				text,
+				sourceExpression,
+				methodOperations,
+				methodBoundary,
+				beforeOffset,
+				null,
+				new java.util.HashSet<>());
+	}
+
+	private static @Nullable P3ResolvedValue valueFromSourceExpression(
+			@Nullable String text,
+			@Nullable String sourceExpression,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int beforeOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
 		java.util.List<String> sourceSegments = sourceExpressionSegments(sourceExpression);
 		if (sourceSegments.isEmpty()) return null;
 
@@ -431,7 +911,19 @@ public final class P3MethodResultResolver {
 				sourceSegments.get(0),
 				methodOperations,
 				methodBoundary,
-				beforeOffset);
+				beforeOffset,
+				parsedVariablesSupplier,
+				resolvingLocalMethods);
+		if (rootValue == null) {
+			rootValue = valueFromIteratorSourceExpression(
+					sourceExpression,
+					methodOperations,
+					methodBoundary,
+					beforeOffset);
+			if (rootValue != null) {
+				return rootValue;
+			}
+		}
 		if (rootValue == null) return null;
 		if (sourceSegments.size() == 1) return rootValue;
 
@@ -452,20 +944,49 @@ public final class P3MethodResultResolver {
 			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
 			int beforeOffset
 	) {
+		return valueFromSourceRootOperation(
+				text,
+				sourceRoot,
+				methodOperations,
+				methodBoundary,
+				beforeOffset,
+				null,
+				new java.util.HashSet<>());
+	}
+
+	private static @Nullable P3ResolvedValue valueFromSourceRootOperation(
+			@Nullable String text,
+			@NotNull String sourceRoot,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int beforeOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
 		P3ResolvedValue explicitValue = null;
 		java.util.Map<String, P3HashEntry> nestedKeys = new java.util.LinkedHashMap<>();
 		java.util.List<P3ParserOperation> beforeOperations = new java.util.ArrayList<>();
 
-		for (P3ParserOperation operation : methodOperations) {
+		for (int operationIndex = 0; operationIndex < methodOperations.size(); operationIndex++) {
+			if ((operationIndex & 127) == 0) ProgressManager.checkCanceled();
+			P3ParserOperation operation = methodOperations.get(operationIndex);
 			if (operation.startOffset >= beforeOffset) break;
 			beforeOperations.add(operation);
 			if (!sourceRoot.equals(operation.root) || operation.lookupMode != P3LookupMode.WRITE) continue;
 			if (operation.segments.size() == 1) {
-				P3ResolvedValue value = valueFromDirectRootOperation(text, operation);
+				P3ResolvedValue value = valueFromRootOperation(
+						text,
+						operation,
+						methodOperations,
+						methodBoundary,
+						parsedVariablesSupplier,
+						resolvingLocalMethods);
 				RootRelativeSourceValue rootRelativeValue = resolveRootRelativeSourceValue(
 						value,
 						sourceRoot,
-						mergeValueWithNestedKeys(explicitValue, nestedKeys));
+						mergeValueWithNestedKeys(explicitValue, nestedKeys),
+						operationsBefore(beforeOperations, operation.startOffset),
+						methodBoundary);
 				if (rootRelativeValue != null) {
 					value = rootRelativeValue.value;
 				}
@@ -484,14 +1005,25 @@ public final class P3MethodResultResolver {
 						text,
 						operation,
 						methodOperations,
-						methodBoundary);
+						methodBoundary,
+						parsedVariablesSupplier,
+						resolvingLocalMethods);
 				if (mutationValue != null) {
+					mutationValue = normalizeMutationValueForReceiver(operation, mergeValueWithNestedKeys(explicitValue, nestedKeys), mutationValue);
+					mutationValue = wrapMutationValueAtReceiverPath(operation, mutationValue);
 					explicitValue = explicitValue != null
 							? mergeResolvedValues(explicitValue, mutationValue)
 							: mutationValue;
 				}
 			} else {
-				addResultHashKey(text, nestedKeys, operation, methodOperations, methodBoundary);
+				addResultHashKey(
+						text,
+						nestedKeys,
+						operation,
+						methodOperations,
+						methodBoundary,
+						parsedVariablesSupplier,
+						resolvingLocalMethods);
 			}
 		}
 
@@ -512,13 +1044,105 @@ public final class P3MethodResultResolver {
 		return value;
 	}
 
+	private static @NotNull P3ResolvedValue wrapMutationValueAtReceiverPath(
+			@NotNull P3ParserOperation operation,
+			@NotNull P3ResolvedValue mutationValue
+	) {
+		if (operation.segments.size() <= 2) return mutationValue;
+		java.util.List<String> receiverPath = operation.segments.subList(1, operation.segments.size() - 1);
+		if (receiverPath.isEmpty()) return mutationValue;
+		P3HashEntry current = hashEntryFromValue(mutationValue, operation.startOffset);
+		for (int i = receiverPath.size() - 1; i >= 0; i--) {
+			java.util.Map<String, P3HashEntry> wrapper = new java.util.LinkedHashMap<>();
+			wrapper.put(receiverPath.get(i), current);
+			current = new P3HashEntry(
+					"hash",
+					null,
+					wrapper,
+					operation.segmentOffsets.size() > i + 1 ? operation.segmentOffsets.get(i + 1) : operation.startOffset);
+		}
+		return P3ResolvedValue.of(
+				"hash",
+				null,
+				null,
+				current.nestedKeys,
+				null,
+				null,
+				null
+		);
+	}
+
+	private static @NotNull P3ResolvedValue normalizeMutationValueForReceiver(
+			@NotNull P3ParserOperation operation,
+			@Nullable P3ResolvedValue receiverValue,
+			@NotNull P3ResolvedValue mutationValue
+	) {
+		String methodName = operation.segments.get(operation.segments.size() - 1);
+		if (!"add".equals(methodName)) return mutationValue;
+		P3ResolvedValue effectiveReceiver = effectiveMutationReceiverValue(operation, receiverValue);
+		if (effectiveReceiver == null || !"hash".equals(effectiveReceiver.className)) return mutationValue;
+		return withClassName(mutationValue, "hash");
+	}
+
+	private static @NotNull P3ResolvedValue withClassName(
+			@NotNull P3ResolvedValue value,
+			@NotNull String className
+	) {
+		if (className.equals(value.className)) return value;
+		return new P3ResolvedValue(
+				className,
+				value.columns,
+				value.columnShape,
+				value.sourceVarKey,
+				value.hashKeys,
+				value.hashSourceVars,
+				value.methodName,
+				value.targetClassName,
+				value.receiverVarKey,
+				value.dynamicAccess
+		);
+	}
+
 	private static boolean isKnownNonArrayMutationReceiver(
 			@NotNull P3ParserOperation operation,
 			@Nullable P3ResolvedValue receiverValue
 	) {
-		if (receiverValue == null || "array".equals(receiverValue.className)) return false;
+		P3ResolvedValue effectiveReceiver = effectiveMutationReceiverValue(operation, receiverValue);
+		if (effectiveReceiver == null || "array".equals(effectiveReceiver.className)) return false;
+		if ("hash".equals(effectiveReceiver.className) && isCollectionLikeHashValue(effectiveReceiver)) return false;
 		String methodName = operation.segments.get(operation.segments.size() - 1);
 		return isArrayValueMutationMethod(methodName) || "join".equals(methodName);
+	}
+
+	private static @Nullable P3ResolvedValue effectiveMutationReceiverValue(
+			@NotNull P3ParserOperation operation,
+			@Nullable P3ResolvedValue rootValue
+	) {
+		if (rootValue == null || operation.segments.size() <= 2) return rootValue;
+		P3ResolvedValue current = rootValue;
+		for (int i = 1; i < operation.segments.size() - 1; i++) {
+			if (current.hashKeys == null) return current;
+			P3HashEntry entry = current.hashKeys.get(operation.segments.get(i));
+			if (entry == null) return current;
+			current = P3VariableParser.hashEntryToResolvedValue(entry);
+		}
+		return current;
+	}
+
+	private static boolean isCollectionLikeHashValue(@NotNull P3ResolvedValue value) {
+		if (value.hashKeys == null || value.hashKeys.isEmpty()) return false;
+		for (String key : value.hashKeys.keySet()) {
+			if ("*".equals(key) || isNumericHashKey(key)) return true;
+		}
+		return false;
+	}
+
+	private static boolean isNumericHashKey(@NotNull String key) {
+		if (key.isEmpty()) return false;
+		for (int i = 0; i < key.length(); i++) {
+			if (!Character.isDigit(key.charAt(i))) return false;
+		}
+		return true;
 	}
 
 	private static @NotNull java.util.Map<String, P3HashEntry> addIteratorReceiverHashKey(
@@ -565,7 +1189,9 @@ public final class P3MethodResultResolver {
 	private static @Nullable RootRelativeSourceValue resolveRootRelativeSourceValue(
 			@Nullable P3ResolvedValue value,
 			@NotNull String sourceRoot,
-			@Nullable P3ResolvedValue currentValue
+			@Nullable P3ResolvedValue currentValue,
+			@NotNull java.util.List<P3ParserOperation> beforeOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
 	) {
 		if (value == null || value.sourceVarKey == null || currentValue == null) return null;
 		P3SourceRef sourceRef = P3SourceRef.fromLegacy(value.sourceVarKey);
@@ -577,16 +1203,85 @@ public final class P3MethodResultResolver {
 		if (!sourceExpression.startsWith(prefix)) return null;
 		String fieldPath = sourceExpression.substring(prefix.length());
 		if (fieldPath.isEmpty()) return null;
+		if ("*".equals(fieldPath)) {
+			P3ResolvedValue elementValue = sourceRootElementValue(
+					currentValue,
+					sourceRoot,
+					beforeOperations,
+					methodBoundary);
+			if (elementValue != null) {
+				return new RootRelativeSourceValue(elementValue, true);
+			}
+		}
 		P3HashEntry entry = P3VariableParser.resolveHashPathEntry(currentValue, fieldPath);
 		if (entry == null) return null;
 		return new RootRelativeSourceValue(P3VariableParser.hashEntryToResolvedValue(entry), true);
 	}
 
-	private static @Nullable P3ResolvedValue valueFromDirectRootOperation(
-			@Nullable String text,
-			@NotNull P3ParserOperation operation
+	private static @Nullable P3ResolvedValue sourceRootElementValue(
+			@NotNull P3ResolvedValue currentValue,
+			@NotNull String sourceRoot,
+			@NotNull java.util.List<P3ParserOperation> beforeOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
 	) {
-		return valueFromOperation(text, operation);
+		P3HashEntry elementEntry = currentValue.hashKeys != null
+				? P3VariableParser.resolveHashPathEntry(currentValue, "*")
+				: null;
+		P3ResolvedValue elementValue = elementEntry != null
+				? P3VariableParser.hashEntryToResolvedValue(elementEntry)
+				: null;
+		java.util.Map<String, P3HashEntry> graphKeys = directIteratorElementKeys(
+				sourceRoot,
+				beforeOperations,
+				methodBoundary);
+		if (graphKeys == null || graphKeys.isEmpty()) return elementValue;
+		P3ResolvedValue graphValue = P3ResolvedValue.of(
+				"hash",
+				null,
+				null,
+				graphKeys,
+				null,
+				null,
+				null
+		);
+		return elementValue != null ? mergeResolvedValues(elementValue, graphValue) : graphValue;
+	}
+
+	private static @Nullable java.util.Map<String, P3HashEntry> directIteratorElementKeys(
+			@NotNull String sourceRoot,
+			@NotNull java.util.List<P3ParserOperation> beforeOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+	) {
+		P3ValueGraph graph = null;
+		java.util.Map<String, P3HashEntry> result = null;
+		for (int operationIndex = 0; operationIndex < beforeOperations.size(); operationIndex++) {
+			if ((operationIndex & 127) == 0) ProgressManager.checkCanceled();
+			P3ParserOperation operation = beforeOperations.get(operationIndex);
+			if (!(operation instanceof P3IteratorBindingOperation iteratorOperation)) continue;
+			java.util.List<String> receiverSegments = sourceExpressionSegments(iteratorOperation.receiverExpression);
+			if (receiverSegments.size() != 1 || !sourceRoot.equals(receiverSegments.get(0))) continue;
+			if (graph == null) graph = P3ValueGraph.fromOperations(beforeOperations);
+			P3ValueGraph.ValueShape itemShape = graph.elementShape(
+					methodBoundary.ownerClass,
+					iteratorOperation.receiverExpression);
+			java.util.Map<String, P3HashEntry> itemKeys = itemShape.toHashKeys(null);
+			result = P3VariableEffectiveShape.mergeHashEntryMaps(result, itemKeys);
+		}
+		return result;
+	}
+
+	private static @NotNull java.util.List<P3ParserOperation> operationsBefore(
+			@NotNull java.util.List<P3ParserOperation> operations,
+			int beforeOffset
+	) {
+		java.util.List<P3ParserOperation> result = new java.util.ArrayList<>();
+		for (int operationIndex = 0; operationIndex < operations.size(); operationIndex++) {
+			if ((operationIndex & 127) == 0) ProgressManager.checkCanceled();
+			P3ParserOperation operation = operations.get(operationIndex);
+			if (operation.startOffset >= beforeOffset) break;
+			result.add(operation);
+		}
+		return result;
 	}
 
 	private static @Nullable P3ResolvedValue valueFromOperation(@NotNull P3ParserOperation operation) {
@@ -612,8 +1307,36 @@ public final class P3MethodResultResolver {
 			parsedValue = normalizeOperationValueOffsets(text, operation, assignmentOperation.rightHandExpression, parsedValue);
 			value = value != null && parsedValue != null ? mergeResolvedValues(value, parsedValue)
 					: value != null ? value : parsedValue;
+		} else if (text != null && operation instanceof P3CopyOperation) {
+			int valueOpen = findOperationValueOpen(text, operation);
+			if (valueOpen >= 0) {
+				P3ResolvedValue parsedValue = P3VariableParser.parseResolvedValueContent(
+						text,
+						valueOpen,
+						text.length()
+				);
+				value = value != null
+						? mergeResolvedValues(value, parsedValue)
+						: parsedValue;
+			}
 		}
 		return value;
+	}
+
+	static @Nullable P3ResolvedValue valueFromOperationForFileAnalysis(
+			@NotNull String text,
+			@NotNull P3ParserOperation operation
+	) {
+		P3ResolvedValue value = valueFromOperation(text, operation);
+		if (value != null || !(operation instanceof P3MutationOperation) || operation.segments.size() < 2) {
+			return value;
+		}
+		String methodName = operation.segments.get(operation.segments.size() - 1);
+		if (!isArrayValueMutationMethod(methodName) && !isArrayMergeMutationMethod(methodName)) return null;
+		int valueOpen = findArrayMutationValueOpen(text, operation, methodName);
+		return valueOpen >= 0
+				? P3VariableParser.parseResolvedValueContent(text, valueOpen, text.length())
+				: null;
 	}
 
 	private static @Nullable P3ResolvedValue normalizeOperationValueOffsets(
@@ -622,7 +1345,7 @@ public final class P3MethodResultResolver {
 			@NotNull String rightHandExpression,
 			@Nullable P3ResolvedValue value
 	) {
-		if (text == null || value == null || value.hashKeys == null || value.hashKeys.isEmpty()) return value;
+		if (text == null || value == null) return value;
 		int valueOpen = findOperationValueOpen(text, operation);
 		if (valueOpen < 0) return value;
 		int contentStart = valueOpen + 1;
@@ -632,14 +1355,24 @@ public final class P3MethodResultResolver {
 		}
 		java.util.Map<String, P3HashEntry> hashKeys =
 				normalizeOperationValueOffsets(value.hashKeys, contentStart - 1, rightHandExpression.length() + 1);
-		if (hashKeys == value.hashKeys) return value;
+		String sourceVarKey = normalizeOperationSourceRefOffset(
+				value.sourceVarKey,
+				contentStart - 1,
+				rightHandExpression.length() + 1);
+		java.util.List<String> hashSourceVars = normalizeOperationSourceRefOffsets(
+				value.hashSourceVars,
+				contentStart - 1,
+				rightHandExpression.length() + 1);
+		if (hashKeys == value.hashKeys
+				&& java.util.Objects.equals(sourceVarKey, value.sourceVarKey)
+				&& hashSourceVars == value.hashSourceVars) return value;
 		return new P3ResolvedValue(
 				value.className,
 				value.columns,
 				value.columnShape,
-				value.sourceVarKey,
+				sourceVarKey,
 				hashKeys,
-				value.hashSourceVars,
+				hashSourceVars,
 				value.methodName,
 				value.targetClassName,
 				value.receiverVarKey,
@@ -676,7 +1409,13 @@ public final class P3MethodResultResolver {
 		int offset = entry.offset > 0 && entry.offset <= maxRelativeOffset
 				? valueOffsetBase + entry.offset
 				: entry.offset;
-		if (nestedKeys == entry.nestedKeys && offset == entry.offset) {
+		String sourceVarKey = normalizeOperationSourceRefOffset(
+				entry.sourceVarKey,
+				valueOffsetBase,
+				maxRelativeOffset);
+		if (nestedKeys == entry.nestedKeys
+				&& offset == entry.offset
+				&& java.util.Objects.equals(sourceVarKey, entry.sourceVarKey)) {
 			return entry;
 		}
 		return new P3HashEntry(
@@ -686,12 +1425,52 @@ public final class P3MethodResultResolver {
 				nestedKeys,
 				offset,
 				entry.file,
-				entry.sourceVarKey,
+				sourceVarKey,
 				entry.methodName,
 				entry.targetClassName,
 				entry.receiverVarKey,
 				entry.syntheticReadChain
 		);
+	}
+
+	private static @Nullable java.util.List<String> normalizeOperationSourceRefOffsets(
+			@Nullable java.util.List<String> sourceVarKeys,
+			int valueOffsetBase,
+			int maxRelativeOffset
+	) {
+		if (sourceVarKeys == null || sourceVarKeys.isEmpty()) return sourceVarKeys;
+		java.util.ArrayList<String> result = null;
+		for (int i = 0; i < sourceVarKeys.size(); i++) {
+			String oldSource = sourceVarKeys.get(i);
+			String newSource = normalizeOperationSourceRefOffset(oldSource, valueOffsetBase, maxRelativeOffset);
+			if (!java.util.Objects.equals(oldSource, newSource)) {
+				if (result == null) {
+					result = new java.util.ArrayList<>(sourceVarKeys.subList(0, i));
+				}
+			}
+			if (result != null) {
+				result.add(newSource);
+			}
+		}
+		return result != null ? result : sourceVarKeys;
+	}
+
+	private static @Nullable String normalizeOperationSourceRefOffset(
+			@Nullable String sourceVarKey,
+			int valueOffsetBase,
+			int maxRelativeOffset
+	) {
+		if (sourceVarKey == null || sourceVarKey.isEmpty() || valueOffsetBase <= 0) return sourceVarKey;
+		P3SourceRef sourceRef = P3SourceRef.fromLegacy(sourceVarKey);
+		if (!sourceRef.isSnapshot()
+				|| sourceRef.lookupOffset <= 0
+				|| sourceRef.lookupOffset > maxRelativeOffset) {
+			return sourceVarKey;
+		}
+		String normalized = P3SourceRef.snapshot(
+				sourceRef.expressionOrLegacy(),
+				valueOffsetBase + sourceRef.lookupOffset).toLegacyValue();
+		return normalized != null ? normalized : sourceVarKey;
 	}
 
 	private static int findOperationValueOpen(
@@ -717,18 +1496,67 @@ public final class P3MethodResultResolver {
 			@Nullable String text,
 			@NotNull P3ParserOperation operation,
 			@NotNull java.util.List<P3ParserOperation> methodOperations,
-			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		if (text == null || !(operation instanceof P3MutationOperation) || operation.segments.size() < 2) return null;
 		String methodName = operation.segments.get(operation.segments.size() - 1);
 		if (!isArrayValueMutationMethod(methodName) && !isArrayMergeMutationMethod(methodName)) return null;
+		boolean debugErrorChain = P3ErrorChainDebug.ENABLED
+				&& ("push".equals(methodName) || "insert".equals(methodName) || "set".equals(methodName))
+				&& containsInterestingOperationSegment(operation);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodResult arrayMutation start",
+					"method=" + methodName
+							+ " owner=" + (methodBoundary.ownerClass != null ? methodBoundary.ownerClass : "-")
+							+ " boundary=" + methodBoundary.name
+							+ " segments=" + operation.segments
+							+ " offset=" + operation.startOffset);
+		}
 
 		int valueOpen = findArrayMutationValueOpen(text, operation, methodName);
-		if (valueOpen < 0) return null;
+		if (valueOpen < 0) {
+			if (debugErrorChain) {
+				P3ErrorChainDebug.log("methodResult arrayMutation stop noValueOpen",
+						"method=" + methodName + " segments=" + operation.segments);
+			}
+			return null;
+		}
 		P3ResolvedValue value = P3VariableParser.parseResolvedValueContent(text, valueOpen, text.length());
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodResult arrayMutation value",
+					"method=" + methodName + " " + P3ErrorChainDebug.value(value));
+		}
 		if (value == null) return null;
 		if (hasLocalReferences(value)) {
 			value = resolveArrayMutationLocalRefs(value, text, methodOperations, methodBoundary, operation.startOffset);
+			if (debugErrorChain) {
+				P3ErrorChainDebug.log("methodResult arrayMutation localRefs",
+						"method=" + methodName + " " + P3ErrorChainDebug.value(value));
+			}
+		}
+		if (P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(value.className)
+				&& value.methodName != null
+				&& !value.methodName.isEmpty()) {
+			if (debugErrorChain || P3ErrorChainDebug.matchesMethod(value.methodName, value.targetClassName)) {
+				P3ErrorChainDebug.log("methodResult arrayMutation methodValue before",
+						"method=" + methodName + " value=" + P3ErrorChainDebug.value(value));
+			}
+			P3ResolvedValue resolved = resolveSameFileMethodCallValue(
+					value,
+					text,
+					getParsedVariables(text, parsedVariablesSupplier),
+					methodBoundary,
+					resolvingLocalMethods
+			);
+			if (resolved != null && !resolved.isUnknown()) {
+				value = resolved;
+			}
+			if (debugErrorChain || P3ErrorChainDebug.matchesMethod(value.methodName, value.targetClassName)) {
+				P3ErrorChainDebug.log("methodResult arrayMutation methodValue after",
+						"method=" + methodName + " value=" + P3ErrorChainDebug.value(value));
+			}
 		}
 
 		java.util.Map<String, P3HashEntry> hashKeys = "set".equals(methodName)
@@ -736,8 +1564,26 @@ public final class P3MethodResultResolver {
 				: isArrayMergeMutationMethod(methodName)
 						? arrayMergeMutationKeys(value, operation.startOffset)
 						: arrayValueMutationKeys(value, operation.startOffset);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodResult arrayMutation keys",
+					"method=" + methodName + " keys=" + P3ErrorChainDebug.keys(hashKeys));
+		}
 		if (hashKeys == null || hashKeys.isEmpty()) return null;
-		return P3ResolvedValue.of("array", null, null, hashKeys, null, null, null);
+		P3ResolvedValue result = P3ResolvedValue.of("array", null, null, hashKeys, null, null, null);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodResult arrayMutation end",
+					"method=" + methodName + " " + P3ErrorChainDebug.value(result));
+		}
+		return result;
+	}
+
+	private static boolean containsInterestingOperationSegment(@NotNull P3ParserOperation operation) {
+		for (String segment : operation.segments) {
+			if ("errors".equals(segment) || "result".equals(segment) || "add".equals(segment)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static @NotNull P3ResolvedValue resolveArrayMutationLocalRefs(
@@ -872,10 +1718,7 @@ public final class P3MethodResultResolver {
 			int offset
 	) {
 		if ("array".equals(value.className) && value.hashKeys != null && !value.hashKeys.isEmpty()) {
-			java.util.Map<String, P3HashEntry> elementKeys =
-					P3VariableEffectiveShape.collectForeachElementKeys(value.hashKeys);
-			if (elementKeys == null || elementKeys.isEmpty()) return null;
-			return new P3HashEntry("hash", null, elementKeys, offset);
+			return P3VariableEffectiveShape.mergeArrayElementInfos(value.hashKeys);
 		}
 		if (value.hashKeys != null && !value.hashKeys.isEmpty()) {
 			return new P3HashEntry("hash", null, value.hashKeys, offset);
@@ -990,6 +1833,9 @@ public final class P3MethodResultResolver {
 				null,
 				null
 		);
+		if (value != null && isMethodCallResult(value)) {
+			return mergeResolvedValues(graphValue, value);
+		}
 		return value != null ? mergeResolvedValues(value, graphValue) : graphValue;
 	}
 
@@ -1057,11 +1903,21 @@ public final class P3MethodResultResolver {
 			@NotNull java.util.Map<String, P3HashEntry> rootKeys,
 			@NotNull P3ParserOperation operation,
 			@NotNull java.util.List<P3ParserOperation> methodOperations,
-			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		if (operation.segments.size() < 2) return;
 		String key = operation.segments.get(1);
-		rootKeys.put(key, buildResultHashEntry(text, operation, 1, rootKeys.get(key), methodOperations, methodBoundary));
+		rootKeys.put(key, buildResultHashEntry(
+				text,
+				operation,
+				1,
+				rootKeys.get(key),
+				methodOperations,
+				methodBoundary,
+				parsedVariablesSupplier,
+				resolvingLocalMethods));
 	}
 
 	private static @NotNull P3HashEntry buildResultHashEntry(
@@ -1070,11 +1926,21 @@ public final class P3MethodResultResolver {
 			int segmentIndex,
 			@Nullable P3HashEntry existing,
 			@NotNull java.util.List<P3ParserOperation> methodOperations,
-			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		boolean leaf = segmentIndex == operation.segments.size() - 1;
 		if (leaf) {
-			return hashEntryFromOperation(text, operation, segmentIndex, existing, methodOperations, methodBoundary);
+			return hashEntryFromOperation(
+					text,
+					operation,
+					segmentIndex,
+					existing,
+					methodOperations,
+					methodBoundary,
+					parsedVariablesSupplier,
+					resolvingLocalMethods);
 		}
 
 		java.util.Map<String, P3HashEntry> nested = existing != null && existing.nestedKeys != null
@@ -1087,7 +1953,9 @@ public final class P3MethodResultResolver {
 				segmentIndex + 1,
 				nested.get(childKey),
 				methodOperations,
-				methodBoundary));
+				methodBoundary,
+				parsedVariablesSupplier,
+				resolvingLocalMethods));
 		return new P3HashEntry(
 				"hash",
 				existing != null ? existing.columns : null,
@@ -1102,17 +1970,28 @@ public final class P3MethodResultResolver {
 			int segmentIndex,
 			@Nullable P3HashEntry existing,
 			@NotNull java.util.List<P3ParserOperation> methodOperations,
-			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		P3ResolvedValue rawValue = valueFromOperation(text, operation);
-		P3ResolvedValue value = valueFromOperationWithLocalSources(text, operation, methodOperations, methodBoundary);
-		int offset = sourceNavigationOffset(operation, rawValue, methodOperations);
+		P3ResolvedValue value = valueFromOperationWithLocalSources(
+				text,
+				operation,
+				methodOperations,
+				methodBoundary,
+				parsedVariablesSupplier,
+				resolvingLocalMethods);
+		int sourceOffset = value != null && isStructuredNavigationSourceValue(value)
+				? sourceNavigationOffset(operation, rawValue, methodOperations)
+				: -1;
+		int offset = sourceOffset >= 0 ? sourceOffset : operation.segmentOffsets.get(segmentIndex);
 		P3HashEntry entry = new P3HashEntry(
 				value != null ? value.className : P3VariableFileIndex.UNKNOWN_TYPE,
 				value != null ? value.columns : null,
 				value != null ? value.columnShape : null,
 				value != null ? value.hashKeys : null,
-				offset >= 0 ? offset : operation.segmentOffsets.get(segmentIndex),
+				offset,
 				value != null ? value.sourceVarKey : null,
 				value != null ? value.methodName : null,
 				value != null ? value.targetClassName : null,
@@ -1154,9 +2033,31 @@ public final class P3MethodResultResolver {
 			@Nullable String text,
 			@NotNull P3ParserOperation operation,
 			@NotNull java.util.List<P3ParserOperation> methodOperations,
-			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		P3ResolvedValue value = valueFromOperation(text, operation);
+		if (value != null && text != null && value.hashKeys != null) {
+			value = resolveOperationHashEntrySourceRefs(
+					value,
+					text,
+					methodOperations,
+					methodBoundary,
+					operation.startOffset,
+					parsedVariablesSupplier,
+					resolvingLocalMethods
+			);
+		}
+		if (value != null && text != null && parsedVariablesSupplier != null && hasLocalReferences(value)) {
+			value = resolveLocalRefs(
+					value,
+					text,
+					parsedVariablesSupplier.get(),
+					methodBoundary,
+					operation.startOffset,
+					resolvingLocalMethods);
+		}
 		if (value == null || value.sourceVarKey == null) return value;
 		P3SourceRef sourceRef = P3SourceRef.fromLegacy(value.sourceVarKey);
 		if (sourceRef.isHashOperation()) return value;
@@ -1168,7 +2069,9 @@ public final class P3MethodResultResolver {
 				sourceRef.expressionOrLegacy(),
 				methodOperations,
 				methodBoundary,
-				lookupOffset);
+				lookupOffset,
+				parsedVariablesSupplier,
+				resolvingLocalMethods);
 		if (sourceValue == null) {
 			sourceValue = valueFromIteratorSourceExpression(
 					sourceRef.expressionOrLegacy(),
@@ -1178,6 +2081,267 @@ public final class P3MethodResultResolver {
 		}
 		if (sourceValue == null) return value;
 		return withoutSourceVarKey(mergeResolvedValues(sourceValue, value));
+	}
+
+	private static @NotNull P3ResolvedValue resolveOperationHashEntrySourceRefs(
+			@NotNull P3ResolvedValue value,
+			@NotNull String text,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int assignmentOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
+		if (value.hashKeys == null || value.hashKeys.isEmpty()) return value;
+		java.util.Map<String, P3HashEntry> hashKeys = resolveOperationHashEntrySourceRefs(
+				value.hashKeys,
+				text,
+				methodOperations,
+				methodBoundary,
+				assignmentOffset,
+				parsedVariablesSupplier,
+				resolvingLocalMethods,
+				OPERATION_SOURCE_REF_MAX_DEPTH
+		);
+		if (hashKeys == value.hashKeys) return value;
+		return new P3ResolvedValue(
+				value.className,
+				value.columns,
+				value.columnShape,
+				value.sourceVarKey,
+				hashKeys,
+				value.hashSourceVars,
+				value.methodName,
+				value.targetClassName,
+				value.receiverVarKey,
+				value.dynamicAccess
+		);
+	}
+
+	private static @NotNull java.util.Map<String, P3HashEntry> resolveOperationHashEntrySourceRefs(
+			@NotNull java.util.Map<String, P3HashEntry> hashKeys,
+			@NotNull String text,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int assignmentOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
+		return resolveOperationHashEntrySourceRefs(
+				hashKeys,
+				text,
+				methodOperations,
+				methodBoundary,
+				assignmentOffset,
+				parsedVariablesSupplier,
+				resolvingLocalMethods,
+				OPERATION_SOURCE_REF_MAX_DEPTH
+		);
+	}
+
+	private static @NotNull java.util.Map<String, P3HashEntry> resolveOperationHashEntrySourceRefs(
+			@NotNull java.util.Map<String, P3HashEntry> hashKeys,
+			@NotNull String text,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int assignmentOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods,
+			int maxDepth
+	) {
+		if (maxDepth <= 0) return hashKeys;
+		java.util.Map<String, P3HashEntry> result = null;
+		for (java.util.Map.Entry<String, P3HashEntry> entry : hashKeys.entrySet()) {
+			P3HashEntry oldInfo = entry.getValue();
+			P3HashEntry newInfo = resolveOperationHashEntrySourceRef(
+					oldInfo,
+					text,
+					methodOperations,
+					methodBoundary,
+					assignmentOffset,
+					parsedVariablesSupplier,
+					resolvingLocalMethods,
+					maxDepth
+			);
+			if (newInfo != oldInfo) {
+				if (result == null) result = new java.util.LinkedHashMap<>(hashKeys);
+				result.put(entry.getKey(), newInfo);
+			}
+		}
+		return result != null ? result : hashKeys;
+	}
+
+	private static @NotNull P3HashEntry resolveOperationHashEntrySourceRef(
+			@NotNull P3HashEntry info,
+			@NotNull String text,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int assignmentOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
+		return resolveOperationHashEntrySourceRef(
+				info,
+				text,
+				methodOperations,
+				methodBoundary,
+				assignmentOffset,
+				parsedVariablesSupplier,
+				resolvingLocalMethods,
+				OPERATION_SOURCE_REF_MAX_DEPTH
+		);
+	}
+
+	private static @NotNull P3HashEntry resolveOperationHashEntrySourceRef(
+			@NotNull P3HashEntry info,
+			@NotNull String text,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int assignmentOffset,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier,
+			@NotNull java.util.Set<String> resolvingLocalMethods,
+			int maxDepth
+	) {
+		if (maxDepth <= 0) return info;
+		String className = info.className;
+		java.util.List<String> columns = info.columns;
+		String sourceVarKey = info.sourceVarKey;
+		String methodName = info.methodName;
+		String targetClassName = info.targetClassName;
+		String receiverVarKey = info.receiverVarKey;
+		java.util.Map<String, P3HashEntry> nestedKeys = info.nestedKeys;
+		int offset = info.offset;
+
+		if (sourceVarKey != null && !sourceVarKey.isEmpty()) {
+			P3SourceRef sourceRef = P3SourceRef.fromLegacy(sourceVarKey);
+			if (!sourceRef.isHashOperation()) {
+				int lookupOffset = Math.min(
+						sourceRef.isSnapshot() && sourceRef.lookupOffset >= 0
+								? sourceRef.lookupOffset
+								: assignmentOffset,
+						assignmentOffset
+				);
+				P3ResolvedValue sourceValue = null;
+				String sourceStackKey = operationSourceRefStackKey(sourceRef.expressionOrLegacy(), methodBoundary, lookupOffset);
+				java.util.Set<String> sourceStack = OPERATION_SOURCE_REF_STACK.get();
+				if (sourceStack.add(sourceStackKey)) {
+					try {
+						sourceValue = valueFromSourceExpression(
+								text,
+								sourceRef.expressionOrLegacy(),
+								methodOperations,
+								methodBoundary,
+								lookupOffset,
+								parsedVariablesSupplier,
+								resolvingLocalMethods
+						);
+						if (sourceValue == null) {
+							sourceValue = valueFromIteratorSourceExpression(
+									sourceRef.expressionOrLegacy(),
+									methodOperations,
+									methodBoundary,
+									lookupOffset
+							);
+						}
+					} finally {
+						sourceStack.remove(sourceStackKey);
+						if (sourceStack.isEmpty()) {
+							OPERATION_SOURCE_REF_STACK.remove();
+						}
+					}
+				} else if (P3ErrorChainDebug.matchesEntry("", info)) {
+					P3ErrorChainDebug.log("methodResult operation source cycle",
+							"source=" + sourceRef.expressionOrLegacy()
+									+ " owner=" + (methodBoundary.ownerClass != null ? methodBoundary.ownerClass : "-")
+									+ " method=" + methodBoundary.name
+									+ " offset=" + lookupOffset);
+				}
+				if (sourceValue != null) {
+					className = chooseRicherClassName(className, sourceValue.className);
+					columns = sourceValue.columns != null ? sourceValue.columns : columns;
+					nestedKeys = P3VariableEffectiveShape.mergeHashEntryMaps(sourceValue.hashKeys, nestedKeys);
+					sourceVarKey = materializedSourceVarKey(sourceValue.sourceVarKey);
+					methodName = sourceValue.methodName != null ? sourceValue.methodName : methodName;
+					targetClassName = sourceValue.targetClassName != null ? sourceValue.targetClassName : targetClassName;
+					receiverVarKey = sourceValue.receiverVarKey != null ? sourceValue.receiverVarKey : receiverVarKey;
+					if (isNavigationSourceValue(sourceValue)
+							&& (offset < 0 || isStructuredNavigationSourceValue(sourceValue))) {
+						offset = sourceNavigationOffsetForExpression(
+								sourceRef.expressionOrLegacy(),
+								methodOperations,
+								lookupOffset,
+								offset
+						);
+					}
+				}
+			}
+		}
+
+		if (nestedKeys != null && !nestedKeys.isEmpty()) {
+			nestedKeys = resolveOperationHashEntrySourceRefs(
+					nestedKeys,
+					text,
+					methodOperations,
+					methodBoundary,
+					assignmentOffset,
+					parsedVariablesSupplier,
+					resolvingLocalMethods,
+					maxDepth - 1
+			);
+		}
+		if (java.util.Objects.equals(className, info.className)
+				&& java.util.Objects.equals(columns, info.columns)
+				&& java.util.Objects.equals(sourceVarKey, info.sourceVarKey)
+				&& java.util.Objects.equals(methodName, info.methodName)
+				&& java.util.Objects.equals(targetClassName, info.targetClassName)
+				&& java.util.Objects.equals(receiverVarKey, info.receiverVarKey)
+				&& offset == info.offset
+				&& nestedKeys == info.nestedKeys) return info;
+		return new P3HashEntry(
+				className,
+				columns,
+				nestedKeys,
+				offset,
+				info.file,
+				sourceVarKey,
+				methodName,
+				targetClassName,
+				receiverVarKey,
+				info.syntheticReadChain
+		);
+	}
+
+	private static @NotNull String operationSourceRefStackKey(
+			@NotNull String sourceExpression,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
+			int lookupOffset
+	) {
+		return (methodBoundary.ownerClass != null ? methodBoundary.ownerClass : "")
+				+ "#"
+				+ methodBoundary.name
+				+ ":"
+				+ sourceExpression
+				+ "@"
+				+ lookupOffset;
+	}
+
+	private static int sourceNavigationOffsetForExpression(
+			@NotNull String sourceExpression,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			int beforeOffset,
+			int fallbackOffset
+	) {
+		java.util.List<String> sourceSegments = sourceExpressionSegments(sourceExpression);
+		if (sourceSegments.isEmpty()) return fallbackOffset;
+		int result = fallbackOffset;
+		for (P3ParserOperation candidate : methodOperations) {
+			if (candidate.startOffset >= beforeOffset) break;
+			if (candidate.lookupMode != P3LookupMode.WRITE) continue;
+			if (candidate.segments.size() != sourceSegments.size()) continue;
+			if (!candidate.segments.equals(sourceSegments)) continue;
+			result = candidate.segmentOffsets.get(candidate.segmentOffsets.size() - 1);
+		}
+		return result;
 	}
 
 	private static @Nullable P3ResolvedValue valueFromIteratorSourceExpression(
@@ -1193,11 +2357,13 @@ public final class P3MethodResultResolver {
 			if (operation.startOffset >= beforeOffset) break;
 			beforeOperations.add(operation);
 		}
-		P3ValueGraph.ValueShape shape = P3ValueGraph.fromOperations(beforeOperations).iteratorValueShape(
+		P3ValueGraph graph = P3ValueGraph.fromOperations(beforeOperations);
+		P3ResolvedShape resolvedShape = graph.iteratorResolvedShape(
 				methodBoundary.ownerClass,
 				methodBoundary.name,
-				sourceSegments.get(0));
-		java.util.Map<String, P3HashEntry> hashKeys = shape.toHashKeys(null);
+				sourceSegments.get(0),
+				beforeOffset);
+		java.util.Map<String, P3HashEntry> hashKeys = resolvedShape.hashKeys;
 		if (hashKeys == null || hashKeys.isEmpty()) {
 			hashKeys = iteratorValueKeysFromOperations(
 					sourceSegments.get(0),
@@ -1205,16 +2371,26 @@ public final class P3MethodResultResolver {
 					methodOperations,
 					methodBoundary);
 		}
-		if (hashKeys == null || hashKeys.isEmpty()) return null;
-		P3ResolvedValue current = P3ResolvedValue.of(
-				"hash",
-				null,
-				null,
+		boolean knownType =
+				P3ImplicitBindingSemantics.isKnownClass(
+						resolvedShape.className);
+		if (!knownType
+				&& (hashKeys == null || hashKeys.isEmpty())
+				&& (resolvedShape.columns == null
+						|| resolvedShape.columns.isEmpty())) {
+			return null;
+		}
+		P3ResolvedValue current = new P3ResolvedValue(
+				knownType ? resolvedShape.className : "hash",
+				resolvedShape.columns,
+				resolvedShape.columnShape,
+				resolvedShape.sourceVarKey,
 				hashKeys,
-				null,
-				null,
-				null
-		);
+				resolvedShape.hashSourceVars,
+				resolvedShape.methodName,
+				resolvedShape.targetClassName,
+				resolvedShape.receiverVarKey,
+				resolvedShape.dynamicAccess);
 		for (int i = 1; i < sourceSegments.size(); i++) {
 			P3HashEntry entry = P3VariableParser.resolveHashPathEntry(current, sourceSegments.get(i));
 			if (entry == null) return null;
@@ -1265,6 +2441,15 @@ public final class P3MethodResultResolver {
 		);
 	}
 
+	private static int methodLength(
+			@NotNull String text,
+			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary
+	) {
+		int from = Math.max(0, Math.min(methodBoundary.start, text.length()));
+		int to = Math.max(from, Math.min(methodBoundary.end, text.length()));
+		return to - from;
+	}
+
 	public static @Nullable P3ResolvedValue inferResult(
 			@NotNull String text,
 			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
@@ -1273,11 +2458,24 @@ public final class P3MethodResultResolver {
 		P3ResolvedValue compatibilityResult = inferCompatibilityResult(text, methodBoundary, parsedVariablesSupplier);
 		java.util.List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
 		java.util.List<Parser3ClassUtils.MethodBoundary> methods = Parser3ClassUtils.findMethodBoundaries(text, classes);
+		java.util.List<P3ParserOperation> operations = P3VariableParser.parseOperations(text, classes, methods);
 		P3MethodResultEffect resultEffect = inferResultEffectFromOperations(
 				text,
-				P3VariableParser.parseOperations(text, classes, methods),
-				methodBoundary);
-		return combineResultEffectWithCompatibility(resultEffect, compatibilityResult);
+				operations,
+				methodBoundary,
+				parsedVariablesSupplier);
+		P3ResolvedValue result = combineResultEffectWithCompatibility(resultEffect, compatibilityResult);
+		java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables =
+				getParsedVariables(text, parsedVariablesSupplier);
+		return resolveSameFileNestedHashEntryMethodResults(
+				result,
+				text,
+				parsedVariables,
+				methodOperations(operations, methodBoundary),
+				methodBoundary,
+				new java.util.HashSet<>(),
+				5
+		);
 	}
 
 	public static @Nullable P3ResolvedValue inferCompatibilityResult(
@@ -1285,7 +2483,23 @@ public final class P3MethodResultResolver {
 			@NotNull Parser3ClassUtils.MethodBoundary methodBoundary,
 			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier
 	) {
-		return inferResultInternal(text, methodBoundary, parsedVariablesSupplier, new java.util.HashSet<>());
+		long start = P3CompletionPerfLog.now();
+		SameFileMethodResultContext currentContext = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		P3CompletionPerfLog.recordCounter("methodResult.calls");
+		P3CompletionPerfLog.recordCounter("methodResult.compatibility.calls");
+		P3CompletionPerfLog.recordParsedChars(
+				"methodResultCompatibility",
+				currentContext != null && currentContext.analysisContext != null
+						? methodLength(text, methodBoundary)
+						: text.length()
+		);
+		P3ResolvedValue result = withSameFileMethodResultContext(
+				text,
+				null,
+				() -> inferResultInternal(text, methodBoundary, parsedVariablesSupplier, new java.util.HashSet<>()));
+		P3CompletionPerfLog.recordStage("P3MethodResult", "stage=compatibility",
+				start > 0 ? System.currentTimeMillis() - start : 0);
+		return result;
 	}
 
 	private static @Nullable P3ResolvedValue inferResultInternal(
@@ -1302,6 +2516,7 @@ public final class P3MethodResultResolver {
 		int to = Math.min(methodBoundary.end, text.length());
 
 		for (int i = from; i < to; i++) {
+			if (((i - from) & 255) == 0) ProgressManager.checkCanceled();
 			char ch = text.charAt(i);
 
 			if (ch == '$' && matchesWord(text, i + 1, to, "result")) {
@@ -1335,7 +2550,6 @@ public final class P3MethodResultResolver {
 				}
 			}
 		}
-
 		if (parsedVariables == null) {
 			parsedVariables = getParsedVariables(text, parsedVariablesSupplier);
 		}
@@ -1502,6 +2716,12 @@ public final class P3MethodResultResolver {
 		return false;
 	}
 
+	private static boolean hasLocalHashEntryReferences(@NotNull P3HashEntry info) {
+		return info.sourceVarKey != null
+				|| info.receiverVarKey != null
+				|| hasLocalHashEntryReferences(info.nestedKeys, new java.util.HashSet<>());
+	}
+
 	private static @NotNull java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> getParsedVariables(
 			@NotNull String text,
 			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier
@@ -1528,7 +2748,7 @@ public final class P3MethodResultResolver {
 
 		int close = findMatchingBracket(text, pos, limit, bracket);
 		if (close < 0) return null;
-		if (Parser3ClassUtils.isOffsetInComment(text, pos)) return null;
+		if (isAssignmentValueInComment(text, pos)) return null;
 
 		if (isEmptyBody(text, pos + 1, close)) {
 			return null;
@@ -1539,6 +2759,14 @@ public final class P3MethodResultResolver {
 		}
 
 		return P3VariableParser.parseResolvedValueContent(text, pos, limit);
+	}
+
+	private static boolean isAssignmentValueInComment(@NotNull String text, int offset) {
+		SameFileMethodResultContext context = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		if (context != null && context.analysisContext != null && context.matches(text)) {
+			return context.analysisContext.commentOffsets().contains(offset);
+		}
+		return Parser3ClassUtils.isOffsetInComment(text, offset);
 	}
 
 	private static boolean isEmptyBody(@NotNull String text, int from, int to) {
@@ -1609,7 +2837,9 @@ public final class P3MethodResultResolver {
 		}
 
 		String sourceVarKey = P3VariableEffectiveShape.decodeHashSourceVarKey(current.sourceVarKey);
-		int sourceLookupOffset = P3VariableEffectiveShape.decodeHashSourceLookupOffset(current.sourceVarKey, assignmentOffset);
+		int sourceLookupOffset = Math.min(
+				P3VariableEffectiveShape.decodeHashSourceLookupOffset(current.sourceVarKey, assignmentOffset),
+				assignmentOffset);
 		P3ResolvedValue resolvedSource = resolveLocalVarValue(
 				sourceVarKey,
 				text,
@@ -1660,7 +2890,9 @@ public final class P3MethodResultResolver {
 			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		java.util.Map<String, P3HashEntry> result = null;
+		int entryIndex = 0;
 		for (java.util.Map.Entry<String, P3HashEntry> entry : hashKeys.entrySet()) {
+			if ((entryIndex++ & 127) == 0) ProgressManager.checkCanceled();
 			P3HashEntry oldInfo = entry.getValue();
 			P3HashEntry newInfo = resolveLocalHashEntryRef(
 					oldInfo,
@@ -1722,11 +2954,13 @@ public final class P3MethodResultResolver {
 				className = chooseRicherClassName(className, sourceValue.className);
 				columns = sourceValue.columns != null ? sourceValue.columns : columns;
 				nestedKeys = P3VariableEffectiveShape.mergeHashEntryMaps(sourceValue.hashKeys, nestedKeys);
-				sourceVarKey = sourceValue.sourceVarKey;
+				sourceVarKey = materializedSourceVarKey(sourceValue.sourceVarKey);
 				methodName = sourceValue.methodName != null ? sourceValue.methodName : methodName;
 				targetClassName = sourceValue.targetClassName != null ? sourceValue.targetClassName : targetClassName;
 				receiverVarKey = sourceValue.receiverVarKey != null ? sourceValue.receiverVarKey : receiverVarKey;
-				if (source.offset >= 0 && isNavigationSourceValue(sourceValue)) {
+				if (source.offset >= 0
+						&& isNavigationSourceValue(sourceValue)
+						&& (offset < 0 || isStructuredNavigationSourceValue(sourceValue))) {
 					offset = source.offset;
 				}
 			}
@@ -1781,26 +3015,27 @@ public final class P3MethodResultResolver {
 		);
 	}
 
+	private static @Nullable String materializedSourceVarKey(@Nullable String sourceVarKey) {
+		if (sourceVarKey == null || sourceVarKey.isEmpty()) return null;
+		P3SourceRef sourceRef = P3SourceRef.fromLegacy(sourceVarKey);
+		String expression = sourceRef.expressionOrLegacy();
+		if (expression.startsWith("MAIN:")
+				|| expression.startsWith("self.")
+				|| expression.startsWith("BASE:")
+				|| sourceRef.isOperationMarker()
+				|| sourceRef.isForeachScoped()) {
+			return sourceVarKey;
+		}
+		return null;
+	}
+
 	private static @NotNull P3ResolvedValue normalizeLocalSourceHashOffsets(
 			@NotNull P3ResolvedValue value,
 			int sourceOffset
 	) {
-		java.util.Map<String, P3HashEntry> hashKeys = normalizeLocalSourceHashOffsets(value.hashKeys, sourceOffset);
-		if (hashKeys == value.hashKeys) {
-			return value;
-		}
-		return new P3ResolvedValue(
-				value.className,
-				value.columns,
-				value.columnShape,
-				value.sourceVarKey,
-				hashKeys,
-				value.hashSourceVars,
-				value.methodName,
-				value.targetClassName,
-				value.receiverVarKey,
-				value.dynamicAccess
-		);
+		// Смещения hash-ключей уже абсолютные в пределах файла: их нельзя повторно сдвигать
+		// относительно локального присваивания, иначе навигация уедет в соседний код.
+		return value;
 	}
 
 	private static @Nullable java.util.Map<String, P3HashEntry> normalizeLocalSourceHashOffsets(
@@ -1859,6 +3094,26 @@ public final class P3MethodResultResolver {
 				|| (!value.className.isEmpty() && !P3VariableFileIndex.UNKNOWN_TYPE.equals(value.className));
 	}
 
+	private static boolean isStructuredNavigationSourceValue(@NotNull P3ResolvedValue value) {
+		if (value.hashKeys != null
+				|| value.columns != null
+				|| value.columnShape != null
+				|| value.methodName != null
+				|| value.targetClassName != null
+				|| value.receiverVarKey != null) {
+			return true;
+		}
+		if (P3VariableFileIndex.UNKNOWN_TYPE.equals(value.className)) return false;
+		return !isScalarNavigationSourceClass(value.className);
+	}
+
+	private static boolean isScalarNavigationSourceClass(@NotNull String className) {
+		return "int".equals(className)
+				|| "double".equals(className)
+				|| "bool".equals(className)
+				|| "string".equals(className);
+	}
+
 	private static @Nullable LocalHashEntrySourceValue resolveLocalHashEntrySourceRef(
 			@NotNull String rawSourceVarKey,
 			@NotNull String text,
@@ -1873,25 +3128,16 @@ public final class P3MethodResultResolver {
 				P3VariableEffectiveShape.decodeHashSourceLookupOffset(rawSourceVarKey, assignmentOffset),
 				assignmentOffset
 		);
-		P3VariableParser.PreviousLocalValue source = P3VariableParser.resolvePreviousLocalValueRef(
+		LocalHashEntrySourceValue source = resolveLocalVarSourceValue(
 				sourceVarKey,
+				text,
 				parsedVariables,
-				methodBoundary.ownerClass,
-				methodBoundary.name,
+				methodBoundary,
 				sourceLookupOffset,
 				visited,
-				value -> resolveSameFileMethodCallValue(
-						value,
-						text,
-						parsedVariables,
-						methodBoundary,
-						resolvingLocalMethods
-				)
+				resolvingLocalMethods
 		);
-		if (source != null) {
-			return new LocalHashEntrySourceValue(source.value, source.offset);
-		}
-		return null;
+		return source;
 	}
 
 	private static @Nullable LocalHashEntrySourceValue resolveLocalVarSourceValue(
@@ -1933,7 +3179,9 @@ public final class P3MethodResultResolver {
 			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
 		String decodedSourceVarKey = P3VariableEffectiveShape.decodeHashSourceVarKey(sourceVarKey);
-		int sourceLookupOffset = P3VariableEffectiveShape.decodeHashSourceLookupOffset(sourceVarKey, assignmentOffset);
+		int sourceLookupOffset = Math.min(
+				P3VariableEffectiveShape.decodeHashSourceLookupOffset(sourceVarKey, assignmentOffset),
+				assignmentOffset);
 		if (!visited.add(decodedSourceVarKey + "@" + sourceLookupOffset)) return null;
 
 		P3VariableParser.PreviousLocalValue local = P3VariableParser.resolvePreviousLocalValueRef(
@@ -1981,7 +3229,9 @@ public final class P3MethodResultResolver {
 
 		if (current.sourceVarKey != null) {
 			String nestedSourceVarKey = P3VariableEffectiveShape.decodeHashSourceVarKey(current.sourceVarKey);
-			int nestedSourceLookupOffset = P3VariableEffectiveShape.decodeHashSourceLookupOffset(current.sourceVarKey, assignmentOffset);
+			int nestedSourceLookupOffset = Math.min(
+					P3VariableEffectiveShape.decodeHashSourceLookupOffset(current.sourceVarKey, assignmentOffset),
+					assignmentOffset);
 			P3ResolvedValue nested = resolveLocalVarValue(
 					nestedSourceVarKey,
 					text,
@@ -2012,15 +3262,19 @@ public final class P3MethodResultResolver {
 		if (value.hashSourceVars == null || value.hashSourceVars.isEmpty()) return value;
 
 		java.util.Map<String, P3HashEntry> merged = null;
-		for (String rawSourceVarKey : value.hashSourceVars) {
+		for (int sourceIndex = 0; sourceIndex < value.hashSourceVars.size(); sourceIndex++) {
+			if ((sourceIndex & 127) == 0) ProgressManager.checkCanceled();
+			String rawSourceVarKey = value.hashSourceVars.get(sourceIndex);
 			P3SourceRef sourceRef = P3SourceRef.fromLegacy(rawSourceVarKey);
 			String sourceVarKey = sourceRef.expressionOrLegacy();
 			if (sourceRef.isHashOperation()) {
 				continue;
 			}
-			int sourceLookupOffset = sourceRef.isSnapshot() && sourceRef.lookupOffset >= 0
-					? sourceRef.lookupOffset
-					: assignmentOffset;
+			int sourceLookupOffset = Math.min(
+					sourceRef.isSnapshot() && sourceRef.lookupOffset >= 0
+							? sourceRef.lookupOffset
+							: assignmentOffset,
+					assignmentOffset);
 			P3ResolvedValue sourceValue = resolveLocalVarValue(
 					sourceVarKey,
 					text,
@@ -2055,6 +3309,20 @@ public final class P3MethodResultResolver {
 			@NotNull Parser3ClassUtils.MethodBoundary callerBoundary,
 			@NotNull java.util.Set<String> resolvingLocalMethods
 	) {
+		return withSameFileMethodResultContext(
+				text,
+				null,
+				() -> resolveSameFileMethodCallValueCached(value, text, parsedVariables, callerBoundary, resolvingLocalMethods));
+	}
+
+	private static @Nullable P3ResolvedValue resolveSameFileMethodCallValueCached(
+			@Nullable P3ResolvedValue value,
+			@NotNull String text,
+			@NotNull java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables,
+			@NotNull Parser3ClassUtils.MethodBoundary callerBoundary,
+			@NotNull java.util.Set<String> resolvingLocalMethods
+	) {
+		SameFileMethodResultContext context = SAME_FILE_METHOD_RESULT_CONTEXT.get();
 		P3ResolvedValue current = value;
 		int depth = 0;
 		while (current != null
@@ -2062,6 +3330,8 @@ public final class P3MethodResultResolver {
 				&& current.methodName != null
 				&& depth < 5) {
 			depth++;
+			boolean debugErrorChain = P3ErrorChainDebug.matchesMethod(current.methodName, current.targetClassName)
+					|| P3ErrorChainDebug.matchesValue(current);
 			String targetOwnerClass = current.targetClassName;
 			if ((targetOwnerClass == null || targetOwnerClass.isEmpty())
 					&& "self".equals(current.receiverVarKey)
@@ -2071,37 +3341,385 @@ public final class P3MethodResultResolver {
 			if (current.receiverVarKey != null
 					&& !"self".equals(current.receiverVarKey)
 					&& (targetOwnerClass == null || targetOwnerClass.isEmpty())) {
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile stop externalReceiver",
+							"method=" + current.methodName
+									+ " receiver=" + current.receiverVarKey
+									+ " " + P3ErrorChainDebug.value(current));
+				}
 				return current;
 			}
 
 			String visitKey = current.methodName + "|" + targetOwnerClass;
-			if (!resolvingLocalMethods.add(visitKey)) return current;
+			if (context != null && context.methodResultCache.containsKey(visitKey)) {
+				P3ResolvedValue cached = context.methodResultCache.get(visitKey);
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile cache",
+							"visitKey=" + visitKey
+									+ " cached=" + P3ErrorChainDebug.value(cached));
+				}
+				if (cached == null || cached.equals(current)) return current;
+				current = cached;
+				continue;
+			}
+			if (context != null && !context.methodResultInProgress.add(visitKey)) {
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile stop inProgress", "visitKey=" + visitKey);
+				}
+				return current;
+			}
+			if (!resolvingLocalMethods.add(visitKey)) {
+				if (context != null) {
+					context.methodResultInProgress.remove(visitKey);
+				}
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile stop resolving", "visitKey=" + visitKey);
+				}
+				return current;
+			}
 			try {
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile start",
+							"visitKey=" + visitKey
+									+ " depth=" + depth
+									+ " caller=" + callerBoundary.name
+									+ " callerOwner=" + (callerBoundary.ownerClass != null ? callerBoundary.ownerClass : "-")
+									+ " " + P3ErrorChainDebug.value(current));
+				}
+				java.util.List<Parser3ClassUtils.MethodBoundary> methods = context != null
+						? context.methods()
+						: Parser3ClassUtils.findMethodBoundaries(text, Parser3ClassUtils.findClassBoundaries(text));
 				Parser3ClassUtils.MethodBoundary targetBoundary =
-						findSameFileMethodBoundary(text, current.methodName, targetOwnerClass);
-				if (targetBoundary == null) return current;
-				P3ResolvedValue next = inferResultInternal(
-						text,
-						targetBoundary,
-						() -> parsedVariables,
-						resolvingLocalMethods
-				);
+						findSameFileMethodBoundary(methods, current.methodName, targetOwnerClass);
+				if (targetBoundary == null) {
+					if (debugErrorChain) {
+						P3ErrorChainDebug.log("methodResult sameFile stop noBoundary", "visitKey=" + visitKey);
+					}
+					return current;
+				}
+				P3ResolvedValue next;
+				if (context != null && context.analysisContext != null && !context.isolatedAnalysis) {
+					next = context.analysisContext.inferResult(targetBoundary);
+				} else {
+					P3ResolvedValue compatibilityResult = inferResultInternal(
+							text,
+							targetBoundary,
+							() -> parsedVariables,
+							resolvingLocalMethods
+					);
+					if (debugErrorChain) {
+						P3ErrorChainDebug.log("methodResult sameFile compatibility",
+								"visitKey=" + visitKey + " " + P3ErrorChainDebug.value(compatibilityResult));
+					}
+					java.util.List<P3ParserOperation> operations = context != null
+							? context.operations()
+							: P3VariableParser.parseOperations(
+									text,
+									Parser3ClassUtils.findClassBoundaries(text),
+									methods);
+					P3MethodResultEffect resultEffect = inferResultEffectFromOperations(
+							text,
+							operations,
+							targetBoundary,
+							() -> parsedVariables,
+							resolvingLocalMethods);
+					next = combineResultEffectWithCompatibility(resultEffect, compatibilityResult);
+					next = resolveSameFileNestedHashEntryMethodResults(
+							next,
+							text,
+							parsedVariables,
+							methodOperations(operations, targetBoundary),
+							targetBoundary,
+							resolvingLocalMethods,
+							5
+					);
+				}
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile effect",
+							"visitKey=" + visitKey + " " + P3ErrorChainDebug.value(next));
+				}
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult sameFile nested",
+							"visitKey=" + visitKey + " " + P3ErrorChainDebug.value(next));
+				}
+				if (context != null && next != null) context.methodResultCache.put(visitKey, next);
 				if (next == null || next.equals(current)) return current;
 				current = next;
 			} finally {
 				resolvingLocalMethods.remove(visitKey);
+				if (context != null) context.methodResultInProgress.remove(visitKey);
 			}
 		}
 		return current;
 	}
 
-	private static @Nullable Parser3ClassUtils.MethodBoundary findSameFileMethodBoundary(
+	static @Nullable P3ResolvedValue resolveSameFileNestedHashEntryMethodResults(
+			@Nullable P3ResolvedValue value,
 			@NotNull String text,
+			@NotNull Parser3ClassUtils.MethodBoundary ownerBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier
+	) {
+		java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables =
+				getParsedVariables(text, parsedVariablesSupplier);
+		java.util.List<P3ParserOperation> methodOperations = sameFileNestedMethodOperations(text, ownerBoundary);
+		return resolveSameFileNestedHashEntryMethodResults(
+				value,
+				text,
+				parsedVariables,
+				methodOperations,
+				ownerBoundary,
+				new java.util.HashSet<>(),
+				5
+		);
+	}
+
+	static @Nullable P3ResolvedValue resolveSameFileNestedHashEntryMethodResults(
+			@Nullable P3ResolvedValue value,
+			@NotNull String text,
+			@NotNull java.util.List<P3ParserOperation> operations,
+			@NotNull Parser3ClassUtils.MethodBoundary ownerBoundary,
+			@Nullable java.util.function.Supplier<java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier
+	) {
+		java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables =
+				getParsedVariables(text, parsedVariablesSupplier);
+		return resolveSameFileNestedHashEntryMethodResults(
+				value,
+				text,
+				parsedVariables,
+				methodOperations(operations, ownerBoundary),
+				ownerBoundary,
+				new java.util.HashSet<>(),
+				5
+		);
+	}
+
+	private static @NotNull java.util.List<P3ParserOperation> sameFileNestedMethodOperations(
+			@NotNull String text,
+			@NotNull Parser3ClassUtils.MethodBoundary ownerBoundary
+	) {
+		SameFileMethodResultContext context = SAME_FILE_METHOD_RESULT_CONTEXT.get();
+		if (context != null) {
+			return methodOperations(context.operations(), ownerBoundary);
+		}
+		java.util.List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
+		java.util.List<Parser3ClassUtils.MethodBoundary> methods = Parser3ClassUtils.findMethodBoundaries(text, classes);
+		return methodOperations(P3VariableParser.parseOperations(text, classes, methods), ownerBoundary);
+	}
+
+	private static @Nullable P3ResolvedValue resolveSameFileNestedHashEntryMethodResults(
+			@Nullable P3ResolvedValue value,
+			@NotNull String text,
+			@NotNull java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary ownerBoundary,
+			@NotNull java.util.Set<String> resolvingLocalMethods,
+			int maxDepth
+	) {
+		if (value == null || value.hashKeys == null || value.hashKeys.isEmpty() || maxDepth <= 0) {
+			return value;
+		}
+		java.util.Map<String, P3HashEntry> hashKeys = resolveSameFileNestedHashEntryMethodResults(
+				value.hashKeys,
+				text,
+				parsedVariables,
+				methodOperations,
+				ownerBoundary,
+				resolvingLocalMethods,
+				maxDepth
+		);
+		if (hashKeys == value.hashKeys) return value;
+		return new P3ResolvedValue(
+				value.className,
+				value.columns,
+				value.columnShape,
+				value.sourceVarKey,
+				hashKeys,
+				value.hashSourceVars,
+				value.methodName,
+				value.targetClassName,
+				value.receiverVarKey,
+				value.dynamicAccess
+		);
+	}
+
+	private static @NotNull java.util.Map<String, P3HashEntry> resolveSameFileNestedHashEntryMethodResults(
+			@NotNull java.util.Map<String, P3HashEntry> hashKeys,
+			@NotNull String text,
+			@NotNull java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary ownerBoundary,
+			@NotNull java.util.Set<String> resolvingLocalMethods,
+			int maxDepth
+	) {
+		java.util.Map<String, P3HashEntry> result = null;
+		int entryIndex = 0;
+		for (java.util.Map.Entry<String, P3HashEntry> entry : hashKeys.entrySet()) {
+			if ((entryIndex++ & 127) == 0) ProgressManager.checkCanceled();
+			P3HashEntry oldInfo = entry.getValue();
+			P3HashEntry newInfo = resolveSameFileNestedHashEntryMethodResult(
+					entry.getKey(),
+					oldInfo,
+					text,
+					parsedVariables,
+					methodOperations,
+					ownerBoundary,
+					resolvingLocalMethods,
+					maxDepth
+			);
+			if (newInfo != oldInfo) {
+				if (result == null) result = new java.util.LinkedHashMap<>(hashKeys);
+				result.put(entry.getKey(), newInfo);
+			}
+		}
+		return result != null ? result : hashKeys;
+	}
+
+	private static @NotNull P3HashEntry resolveSameFileNestedHashEntryMethodResult(
+			@NotNull String entryKey,
+			@NotNull P3HashEntry info,
+			@NotNull String text,
+			@NotNull java.util.Map<String, java.util.List<P3VariableFileIndex.VariableRecord>> parsedVariables,
+			@NotNull java.util.List<P3ParserOperation> methodOperations,
+			@NotNull Parser3ClassUtils.MethodBoundary ownerBoundary,
+			@NotNull java.util.Set<String> resolvingLocalMethods,
+			int maxDepth
+	) {
+		if (maxDepth <= 0) return info;
+		boolean debugErrorChain = P3ErrorChainDebug.matchesEntry(entryKey, info)
+				|| P3ErrorChainDebug.matchesMethod(info.methodName, info.targetClassName);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodResult nested start",
+					"entryKey=" + entryKey
+							+ " owner=" + (ownerBoundary.ownerClass != null ? ownerBoundary.ownerClass : "-")
+							+ " method=" + ownerBoundary.name
+							+ " depth=" + maxDepth
+							+ " info=" + P3ErrorChainDebug.entry(info));
+		}
+
+		P3HashEntry current = info;
+		if (hasLocalHashEntryReferences(current)) {
+			P3HashEntry operationResolved = resolveOperationHashEntrySourceRef(
+					current,
+					text,
+					methodOperations,
+					ownerBoundary,
+					current.offset >= 0 ? current.offset : ownerBoundary.end,
+					() -> parsedVariables,
+					resolvingLocalMethods
+			);
+			if (operationResolved != current) {
+				current = operationResolved;
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult nested operationResolved",
+							"entryKey=" + entryKey + " current=" + P3ErrorChainDebug.entry(current));
+				}
+			}
+		}
+		P3HashEntry localResolved = resolveLocalHashEntryRef(
+				current,
+				text,
+				parsedVariables,
+				ownerBoundary,
+				current.offset >= 0 ? current.offset : ownerBoundary.end,
+				new java.util.HashSet<>(),
+				resolvingLocalMethods
+		);
+		if (localResolved != current) {
+			current = localResolved;
+			if (debugErrorChain) {
+				P3ErrorChainDebug.log("methodResult nested localResolved",
+						"entryKey=" + entryKey + " current=" + P3ErrorChainDebug.entry(current));
+			}
+		}
+		if (P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(current.className)
+				&& current.methodName != null
+				&& !current.methodName.isEmpty()) {
+			P3ResolvedValue resolved = resolveSameFileMethodCallValue(
+					P3ResolvedValue.of(
+							current.className,
+							current.columns,
+							current.columnShape,
+							current.sourceVarKey,
+							current.nestedKeys,
+							null,
+							current.methodName,
+							current.targetClassName,
+							current.receiverVarKey
+					),
+					text,
+					parsedVariables,
+					ownerBoundary,
+					resolvingLocalMethods
+			);
+			if (resolved != null && !resolved.isUnknown()) {
+				resolved = arrayElementValueForWildcardMethodEntry(entryKey, resolved);
+				current = new P3HashEntry(
+						resolved.className,
+						resolved.columns != null ? resolved.columns : current.columns,
+						resolved.columnShape != null ? resolved.columnShape : current.columnShape,
+						P3VariableEffectiveShape.mergeHashEntryMaps(resolved.hashKeys, current.nestedKeys),
+						current.offset,
+						current.file,
+						resolved.sourceVarKey != null ? resolved.sourceVarKey : current.sourceVarKey,
+						resolved.methodName != null ? resolved.methodName : current.methodName,
+						resolved.targetClassName != null ? resolved.targetClassName : current.targetClassName,
+						resolved.receiverVarKey != null ? resolved.receiverVarKey : current.receiverVarKey,
+						current.syntheticReadChain
+				);
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodResult nested methodResolved",
+							"entryKey=" + entryKey
+									+ " resolved=" + P3ErrorChainDebug.value(resolved)
+									+ " current=" + P3ErrorChainDebug.entry(current));
+				}
+			}
+		}
+
+		if (current.nestedKeys == null || current.nestedKeys.isEmpty()) return current;
+		java.util.Map<String, P3HashEntry> nestedKeys = resolveSameFileNestedHashEntryMethodResults(
+				current.nestedKeys,
+				text,
+				parsedVariables,
+				methodOperations,
+				ownerBoundary,
+				resolvingLocalMethods,
+				maxDepth - 1
+		);
+		if (nestedKeys == current.nestedKeys) return current;
+		P3HashEntry result = new P3HashEntry(
+				current.className,
+				current.columns,
+				current.columnShape,
+				nestedKeys,
+				current.offset,
+				current.file,
+				current.sourceVarKey,
+				current.methodName,
+				current.targetClassName,
+				current.receiverVarKey,
+				current.syntheticReadChain
+		);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodResult nested keys end",
+					"entryKey=" + entryKey + " result=" + P3ErrorChainDebug.entry(result));
+		}
+		return result;
+	}
+
+	private static @NotNull P3ResolvedValue arrayElementValueForWildcardMethodEntry(
+			@NotNull String entryKey,
+			@NotNull P3ResolvedValue resolved
+	) {
+		if (!"*".equals(entryKey) || !"array".equals(resolved.className)) return resolved;
+		P3HashEntry elementInfo = P3VariableEffectiveShape.mergeArrayElementInfos(resolved.hashKeys);
+		return elementInfo != null ? P3VariableParser.hashEntryToResolvedValue(elementInfo) : resolved;
+	}
+
+	private static @Nullable Parser3ClassUtils.MethodBoundary findSameFileMethodBoundary(
+			@NotNull java.util.List<Parser3ClassUtils.MethodBoundary> methods,
 			@NotNull String methodName,
 			@Nullable String ownerClass
 	) {
-		java.util.List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
-		java.util.List<Parser3ClassUtils.MethodBoundary> methods = Parser3ClassUtils.findMethodBoundaries(text, classes);
 		for (Parser3ClassUtils.MethodBoundary method : methods) {
 			if (!methodName.equals(method.name)) continue;
 			if (!java.util.Objects.equals(ownerClass, method.ownerClass)) continue;

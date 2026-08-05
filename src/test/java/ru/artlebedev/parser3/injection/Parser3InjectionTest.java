@@ -57,6 +57,124 @@ public class Parser3InjectionTest extends Parser3TestCase {
 		}
 	}
 
+	public void testMultiHostInjectorsUseOnlyFirstHostAsInjectionOwner() throws Exception {
+		String[] injectorFiles = {
+				"Parser3HtmlInjector.java",
+				"Parser3CssInjector.java",
+				"Parser3JsInjector.java"
+		};
+
+		for (String injectorFile : injectorFiles) {
+			Path source = Paths.get(
+					System.getProperty("user.dir"),
+					"src",
+					"main",
+					"java",
+					"ru",
+					"artlebedev",
+					"parser3",
+					"injector",
+					injectorFile
+			);
+			String text = Files.readString(source, StandardCharsets.UTF_8);
+			assertTrue(injectorFile + " должен регистрировать multi-host injection только на первом host-е группы",
+					text.contains("InjectorUtils.isFirstInjectionHost(parts, host)"));
+		}
+	}
+
+	public void testSqlInjectorKeepsCurrentHostRegistrationForCompletion() throws Exception {
+		Path source = Paths.get(
+				System.getProperty("user.dir"),
+				"src",
+				"main",
+				"java",
+				"ru",
+				"artlebedev",
+				"parser3",
+				"injector",
+				"Parser3SqlInjector.java"
+		);
+		String text = Files.readString(source, StandardCharsets.UTF_8);
+
+		assertFalse("SQL injection не должен отсекать текущий host через общий first-host guard",
+				text.contains("InjectorUtils.isFirstInjectionHost(parts, host)"));
+		assertTrue("SQL injection должен продолжать проверять, что текущий host входит в группу",
+				text.contains("if (part.host == host)"));
+	}
+
+	public void testCssInjectorDoesNotBuildDebugVirtualDocumentWhenLoggingDisabled() throws Exception {
+		Path source = Paths.get(
+				System.getProperty("user.dir"),
+				"src",
+				"main",
+				"java",
+				"ru",
+				"artlebedev",
+				"parser3",
+				"injector",
+				"Parser3CssInjector.java"
+		);
+		String text = Files.readString(source, StandardCharsets.UTF_8);
+
+		assertTrue("CSS injector не должен собирать debug virtual document при отключённых логах",
+				text.contains("Parser3DebugLog.ENABLED &&"));
+	}
+
+	public void testInjectionOwnerCanBeCheckedBeforeCollectingAllParts() {
+		String content = "@main[]\n" +
+				"<div>one</div>\n" +
+				"<div>two</div>\n" +
+				"<style>\n" +
+				".one {}\n" +
+				".two {}\n" +
+				"</style>\n" +
+				"<script>\n" +
+				"var one = 1;\n" +
+				"var two = 2;\n" +
+				"</script>\n";
+
+		PsiFile psiFile = createParser3File("inline_injection_owner_precheck.p", content);
+
+		List<Parser3HtmlBlock> htmlBlocks = collectChildren(psiFile, Parser3HtmlBlock.class);
+		assertTrue("В тесте должно быть минимум два HTML host-а", htmlBlocks.size() >= 2);
+		assertTrue("Первый HTML host должен проходить pre-check",
+				InjectorUtils.isFirstHostInRange(Parser3HtmlBlock.class, psiFile, null, 0, psiFile.getTextLength(), htmlBlocks.get(0)));
+		assertFalse("Второй HTML host должен отсеиваться до collectPartsForHtml",
+				InjectorUtils.isFirstHostInRange(Parser3HtmlBlock.class, psiFile, null, 0, psiFile.getTextLength(), htmlBlocks.get(1)));
+
+		List<Parser3CssBlock> cssBlocks = collectChildren(psiFile, Parser3CssBlock.class);
+		assertTrue("В тесте должно быть минимум два CSS host-а", cssBlocks.size() >= 2);
+		assertTrue("Первый CSS host должен проходить pre-check",
+				InjectorUtils.isFirstHostInHtmlTag(Parser3CssBlock.class, cssBlocks.get(0), "<style", "</style"));
+		assertFalse("Второй CSS host должен отсеиваться до collectPartsForHtmlTag",
+				InjectorUtils.isFirstHostInHtmlTag(Parser3CssBlock.class, cssBlocks.get(1), "<style", "</style"));
+
+		List<Parser3JsBlock> jsBlocks = collectChildren(psiFile, Parser3JsBlock.class);
+		assertTrue("В тесте должно быть минимум два JS host-а", jsBlocks.size() >= 2);
+		assertTrue("Первый JS host должен проходить pre-check",
+				InjectorUtils.isFirstHostInHtmlTag(Parser3JsBlock.class, jsBlocks.get(0), "<script", "</script"));
+		assertFalse("Второй JS host должен отсеиваться до collectPartsForHtmlTag",
+				InjectorUtils.isFirstHostInHtmlTag(Parser3JsBlock.class, jsBlocks.get(1), "<script", "</script"));
+	}
+
+	public void testUseContextUtilsDoesNotWriteInfoLogOnEveryContextCheck() throws Exception {
+		Path source = Paths.get(
+				System.getProperty("user.dir"),
+				"src",
+				"main",
+				"java",
+				"ru",
+				"artlebedev",
+				"parser3",
+				"utils",
+				"P3UseContextUtils.java"
+		);
+		String text = Files.readString(source, StandardCharsets.UTF_8);
+
+		assertFalse("P3UseContextUtils не должен писать LOG.info на каждый вызов completion/navigation",
+				text.contains("LOG.info"));
+	}
+
 	public void testHtmlInjectionContinuesAfterEmptyStyleTag() {
 		// реальный минимальный regression-кейс Parser3; при расширении сверять с тестами Parser3.
 		String content = "@test[]\n" +
@@ -153,6 +271,16 @@ public class Parser3InjectionTest extends Parser3TestCase {
 		assertFalse("До @template в виртуальный HTML не должен попадать код из @auto[]", html.contains("$STORAGE["));
 		assertFalse("До @template в виртуальный HTML не должен попадать код из @auto[]", html.contains("$USER[^getLoggedUser[]]"));
 		assertTrue("HTML injection должен содержать template-метод", html.contains("<!DOCTYPE html>"));
+	}
+
+	private <T> List<T> collectChildren(PsiFile psiFile, Class<T> childClass) {
+		List<T> result = new ArrayList<>();
+		for (PsiElement child = psiFile.getFirstChild(); child != null; child = child.getNextSibling()) {
+			if (childClass.isInstance(child)) {
+				result.add(childClass.cast(child));
+			}
+		}
+		return result;
 	}
 
 	private Object findHtmlMethodBoundary(Parser3HtmlBlock host) throws Exception {

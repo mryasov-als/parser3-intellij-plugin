@@ -31,6 +31,32 @@ public class Parser3CssInjector implements MultiHostInjector {
 
 		Parser3CssBlock host = (Parser3CssBlock) context;
 
+		Language css = Language.findLanguageByID("CSS");
+		if (css == null) {
+			Parser3DebugLog.log("CSS", "CSS language not found!");
+			return;
+		}
+
+		boolean firstHost = InjectorUtils.isFirstHostInHtmlTag(
+				Parser3CssBlock.class,
+				host,
+				"<style",
+				"</style"
+		);
+		if (!firstHost) {
+			InjectorUtils.InjectionPart<Parser3CssBlock> focusedPart =
+					InjectorUtils.createFocusedCssPart(host);
+			registrar.startInjecting(css);
+			registrar.addPlace(
+					focusedPart.prefix,
+					focusedPart.suffix,
+					focusedPart.host,
+					new TextRange(0, focusedPart.host.getTextLength())
+			);
+			registrar.doneInjecting();
+			return;
+		}
+
 		// Собираем все CSS_DATA блоки между <style> и </style>
 		List<InjectorUtils.InjectionPart<Parser3CssBlock>> parts =
 				InjectorUtils.collectPartsForHtmlTag(Parser3CssBlock.class, host, "<style", "</style");
@@ -39,27 +65,12 @@ public class Parser3CssInjector implements MultiHostInjector {
 			return;
 		}
 
-		// Проверяем что текущий host входит в список
-		boolean hostInside = false;
-		for (InjectorUtils.InjectionPart<Parser3CssBlock> part : parts) {
-			if (part.host == host) {
-				hostInside = true;
-				break;
-			}
-		}
-		if (!hostInside) {
-			return;
-		}
-
-		// Ищем CSS язык
-		Language css = Language.findLanguageByID("CSS");
-		if (css == null) {
-			Parser3DebugLog.log("CSS", "CSS language not found!");
+		if (!InjectorUtils.isFirstInjectionHost(parts, host)) {
 			return;
 		}
 
 		// Логируем только для первого хоста
-		if (parts.get(0).host == host) {
+		if (Parser3DebugLog.ENABLED && parts.get(0).host == host) {
 			String fileName = host.getContainingFile() != null ? host.getContainingFile().getName() : "unknown";
 			Parser3DebugLog.logSection("CSS INJECTION: " + fileName);
 			Parser3DebugLog.log("CSS", "Файл: " + fileName);

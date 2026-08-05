@@ -27,6 +27,10 @@ public class Parser3JsInjector implements MultiHostInjector {
 
 		Parser3JsBlock host = (Parser3JsBlock) context;
 
+		if (!InjectorUtils.isFirstHostInHtmlTag(Parser3JsBlock.class, host, "<script", "</script")) {
+			return;
+		}
+
 		// Собираем все JS_DATA блоки между <script> и </script>
 		List<InjectorUtils.InjectionPart<Parser3JsBlock>> parts =
 				InjectorUtils.collectPartsForHtmlTag(Parser3JsBlock.class, host, "<script", "</script");
@@ -35,15 +39,7 @@ public class Parser3JsInjector implements MultiHostInjector {
 			return;
 		}
 
-		// Проверяем что текущий host входит в список
-		boolean hostInside = false;
-		for (InjectorUtils.InjectionPart<Parser3JsBlock> part : parts) {
-			if (part.host == host) {
-				hostInside = true;
-				break;
-			}
-		}
-		if (!hostInside) {
+		if (!InjectorUtils.isFirstInjectionHost(parts, host)) {
 			return;
 		}
 

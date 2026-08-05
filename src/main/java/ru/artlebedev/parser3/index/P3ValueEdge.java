@@ -11,6 +11,7 @@ public final class P3ValueEdge {
 		WHOLE_VALUE,
 		ALIAS,
 		COPY,
+		ITERATOR_KEY,
 		ITERATOR_VALUE,
 		MUTATION
 	}

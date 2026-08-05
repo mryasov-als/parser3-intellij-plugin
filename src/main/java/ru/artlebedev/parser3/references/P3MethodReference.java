@@ -8,13 +8,13 @@ import com.intellij.psi.impl.FakePsiElement;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.icons.Parser3Icons;
-import ru.artlebedev.parser3.index.P3MethodIndex;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
+import ru.artlebedev.parser3.psi.P3PsiExtractor;
+import ru.artlebedev.parser3.utils.P3MethodCallResolver;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import javax.swing.*;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 /**
@@ -40,11 +40,19 @@ public final class P3MethodReference extends PsiReferenceBase<PsiElement> implem
 		}
 
 		P3ScopeContext scopeContext = new P3ScopeContext(element.getProject(), file.getVirtualFile(), element.getTextOffset());
-		List<VirtualFile> visibleFiles = scopeContext.getMethodSearchFiles();
+		List<VirtualFile> methodSearchFiles = scopeContext.getMethodSearchFiles();
+		List<VirtualFile> classSearchFiles = scopeContext.getClassSearchFiles();
 
-		// Находим объявления в видимых файлах
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(element.getProject());
-		List<P3MethodDeclaration> allDeclarations = methodIndex.findInFiles(methodName, visibleFiles);
+		// Находим объявления через общий resolver вызовов, чтобы BASE/self/MAIN не расходились с семантикой Parser3.
+		P3PsiExtractor.MethodCallInfo callInfo = P3PsiExtractor.parseMethodCall(element);
+		List<P3MethodDeclaration> allDeclarations = P3MethodCallResolver.resolveDeclarations(
+				callInfo,
+				element.getProject(),
+				file.getVirtualFile(),
+				element.getTextOffset(),
+				methodSearchFiles,
+				classSearchFiles
+		);
 
 		if (allDeclarations.isEmpty()) {
 			return ResolveResult.EMPTY_ARRAY;
@@ -59,9 +67,6 @@ public final class P3MethodReference extends PsiReferenceBase<PsiElement> implem
 			}
 			return ResolveResult.EMPTY_ARRAY;
 		}
-
-		// Несколько объявлений - создаём popup
-		Collections.reverse(allDeclarations);
 
 		List<ResolveResult> results = new ArrayList<>();
 

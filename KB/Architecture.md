@@ -596,18 +596,70 @@ www/
     - **ВАЖНО**: `P3MethodCallElement.getReferences()` возвращает `EMPTY_ARRAY` для `objectMethodCall`,
       чтобы `P3MethodReference` не перехватывал навигацию (он не учитывает тип переменной)
 
-#### Чтение текста файлов: readFileTextSmart
+#### Канонические offsets, CRLF и чтение текста
 
-`P3VariableIndex.readFileTextSmart(file)` — чтение текста с приоритетом Document:
-1. Проверяет `FileDocumentManager.getCachedDocument(file)` → берёт из Document (несохранённые изменения)
-2. Если Document нет → читает с диска через `readFileText(file)`
+Все offsets, которые используются совместно с editor, PSI, `TextRange`,
+`UsageInfo`, navigation targets, индексами и resolver-ом, обязаны находиться
+в единой системе координат IntelliJ `Document/PSI`. В этой системе переводы
+строк нормализованы в `\n`, даже если сохранённый файл физически содержит
+CRLF (`\r\n`).
 
-**ВАЖНО**: Все методы, которые парсят текст **текущего файла** в P3VariableIndex, должны использовать `readFileTextSmart()`:
-- `getVisibleVariables()` — парсинг переменных и параметров метода (шаг 3)
-- `findParameterType()` — тип параметра из документации (вызывается из шага 3)
-- `findParamOffsetInMethod()` — offset параметра в сигнатуре метода (вызывается из шага 3)
+Сырой текст VFS с CRLF длиннее текста `Document` на один символ для каждой
+предыдущей строки. Если offset вычислить по `VirtualFile.contentsToByteArray()`,
+`VfsUtilCore.loadText()` или `Files.readString()`, а затем передать в PSI или
+editor, после первого CRLF переход начнёт смещаться. Баг может временно исчезнуть
+после редактирования файла, потому что следующий расчёт возьмёт уже
+LF-нормализованный `Document`. Именно поэтому ошибки навигации по сохранённым
+CRLF-файлам могли выглядеть непостоянными.
 
-`readFileText(file)` (чтение с диска) используется только для **других** файлов, когда Document не закеширован.
+Единственная общая точка чтения текста для editor offsets:
+`ru.artlebedev.parser3.utils.Parser3FileTextUtils`.
+
+- `readTextForEditorOffsets(file)` возвращает несохранённый `Document`, если он
+  есть, иначе читает актуальный сохранённый текст VFS и нормализует переводы
+  строк в LF.
+- `readStoredTextForEditorOffsets(file)` используется, когда намеренно нужен
+  только сохранённый текст, но возвращаемые offsets всё равно должны совпадать
+  с `Document/PSI`.
+- `normalizeLineSeparators(text)` используется для уже прочитанного текста,
+  который затем сопоставляется с editor/PSI offsets.
+
+**Жёсткие правила:**
+
+1. Запрещено вычислять navigation, completion, visibility, Find Usages,
+   declaration/source или hash-key offsets по сырому тексту VFS и затем
+   использовать их в `Document/PSI`.
+2. Запрещено смешивать raw CRLF offsets и LF offsets внутри одной модели,
+   cache key, index value или resolver result.
+3. Offset, сохранённый в `FileBasedIndex` и предназначенный для PSI/navigation,
+   должен быть вычислен в той же LF-системе координат. Нельзя повторно искать
+   его source по сырому сохранённому тексту.
+4. Если действительно нужен byte/raw offset, он должен быть явно назван как
+   byte/raw и не может передаваться в editor, PSI, `TextRange`, `UsageInfo` или
+   navigation API.
+5. Для закрытого сохранённого файла нельзя создавать `Document` только ради
+   нормализации. `Parser3FileTextUtils` читает VFS напрямую и нормализует строку,
+   не загружая editor model.
+6. CRLF является поддерживаемым форматом. Пользователь не обязан переводить
+   Parser3-файлы в LF.
+
+По производительности у `normalizeLineSeparators()` есть fast path: если `\r`
+нет, возвращается исходная строка без копирования. Для CRLF выполняется один
+линейный проход при чтении; результат должен переиспользоваться существующим
+request/snapshot cache, а не пересчитываться для каждого completion или
+navigation candidate.
+
+Любая новая функция, сохраняющая или возвращающая offsets, обязана иметь parity
+для LF и реально сохранённого CRLF-файла. CRLF fixture нужно записывать байтами,
+проверять наличие `\r\n` на диске и отсутствие `\r` в `Document`, затем
+сравнивать точный target/range после нескольких строк. Недостаточно передать
+строку с `\r\n` в fixture API: IntelliJ может нормализовать её до начала теста.
+
+Существующие regression-тесты:
+
+- `x35_CrlfOffsetParityTest` — Goto Declaration и resolver;
+- `x36_CrlfVariableFindUsagesParityTest` — Alt+F7, hash keys и параметры;
+- `x37_IteratorBindingFindUsagesParityTest` — identity iterator-binding.
 
 ## Видимость файлов
 
@@ -1539,6 +1591,52 @@ public static CompletionResultSet makeCaseInsensitive(CompletionResultSet result
     - `Parser3CompletionContributor`
 
 **Пример:** `$env:remote` → показывает `REMOTE_ADDR`, `REMOTE_PORT`
+
+### Горячий путь completion
+
+Completion не должен строить модель проекта на каждый введённый символ. Производительный
+путь разделён на несколько уровней:
+
+1. `P3ProjectFileIndex` хранит marker и нормализованные prefix-ключи методов, классов,
+   getter-ов и корневых переменных. Холодный запрос с непустым prefix получает только
+   candidate files через `FileBasedIndex.getContainingFiles()`, без `processAllKeys()` и
+   без обхода всех Parser3-файлов. Результат проверки root-prefix хранится в bounded LRU
+   по нормализованному prefix и modification stamp индекса; unsaved overlay проверяется
+   до LRU, поэтому отрицательный persistent result не скрывает новую переменную документа.
+2. `P3CompletionSymbolCache` публикует immutable catalog state и bounded scope/prefix
+   результаты. Snapshot отдельно хранит признак полного охвата проекта: размер snapshot
+   не используется как эвристика полноты. Инкрементальная замена файла сохраняет этот
+   признак, batch dirty refresh применяет per-file replacements без полного merge, а
+   root/settings/VFS changes инвалидируют соответствующие generations. Identity стабильного
+   списка scope входит в cache key, а текущий файл передаётся отдельным priority-параметром:
+   выбор declaration не требует пересоздавать список и не уничтожает hit между popup-запросами.
+3. `P3ScopeSnapshotCache` отделяет стабильные факты файла от cursor view. Ключ
+   cross-request scope использует structural segment и semantic generation, а не полный
+   текст файла и не typed prefix.
+4. `P3VariableIndex.resolveChainResult()` остаётся единственным semantic resolver-ом для
+   shape/source/provenance. Его exact success/negative results кешируются по receiver,
+   mode, scope и semantic revision; typed suffix не входит в semantic identity receiver-а.
+5. Непустой method prefix в `ALL_METHODS` может миновать построение variable scope только
+   после общей проверки root-variable prefix. При коллизии method/variable используется
+   прежний общий resolver; отдельного completion-only fallback нет.
+
+Фоновый prewarm является cancellable/coalesced и никогда не ожидается completion-потоком.
+Если полный catalog ещё не готов, непустой prefix обслуживается точным индексным запросом,
+а результат ограниченно кешируется. Пустой prefix сохраняет полный прежний набор элементов
+и не подменяется неполным cold-result.
+
+`P3IndexMaintenance` делит результаты marker-query на project и external файлы один раз,
+сортирует обе группы отдельно и объединяет их в project-first порядке с дедупликацией.
+Повторная проверка project roots во время той же сборки списка запрещена. File-open prewarm
+имеет postponable debounce; urgent dirty/invalidation refresh не может быть им отложен.
+
+Startup-операции, которые могут читать FileBasedIndex или обходить VFS, запускаются через
+`ReadAction.nonBlocking().inSmartMode(project)`. EDT получает только готовый результат и
+применяет настройки/уведомление; синхронный index/VFS scan из startup UI callback запрещён.
+
+Долгоживущие completion caches не должны хранить `PsiElement`, `PsiFile`, `Document`,
+`Editor`, `LookupElement` или полный текст Parser3-файлов. Они хранят immutable facts,
+stamps/generations и bounded результаты и очищаются при dispose проекта.
 
 ### Навигация в документации (findNameUrlConflicts)
 

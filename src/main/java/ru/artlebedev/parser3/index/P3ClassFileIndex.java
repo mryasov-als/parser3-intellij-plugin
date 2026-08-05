@@ -8,12 +8,14 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
+import ru.artlebedev.parser3.utils.Parser3OptionsUtils;
 
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -41,12 +43,6 @@ public final class P3ClassFileIndex extends FileBasedIndexExtension<String, List
 	private static final Pattern BASE_PATTERN = Pattern.compile(
 			"@BASE\\s*[\\r\\n]+\\s*(" + Parser3IdentifierUtils.NAME_REGEX + ")",
 			Pattern.MULTILINE
-	);
-
-	// @OPTIONS с опциями
-	private static final Pattern OPTIONS_PATTERN = Pattern.compile(
-			"@OPTIONS\\s*[\\r\\n]+([^@]*?)(?=@|$)",
-			Pattern.MULTILINE | Pattern.DOTALL
 	);
 
 	/**
@@ -93,66 +89,61 @@ public final class P3ClassFileIndex extends FileBasedIndexExtension<String, List
 	@Override
 	public @NotNull DataIndexer<String, List<ClassInfo>, FileContent> getIndexer() {
 		return inputData -> {
-			Map<String, List<ClassInfo>> result = new HashMap<>();
-
 			try {
-				String text = inputData.getContentAsText().toString();
-
-				// Бинарный файл — не индексируем
-				if (P3VariableFileIndex.isBinaryContent(text)) return result;
-
-				// Находим все @CLASS
-				List<ClassRaw> rawClasses = new ArrayList<>();
-				Matcher classMatcher = CLASS_PATTERN.matcher(text);
-				while (classMatcher.find()) {
-					String className = classMatcher.group(1);
-					int start = classMatcher.start();
-					rawClasses.add(new ClassRaw(className, start));
-				}
-
-				// Если нет классов — добавляем неявный MAIN для всего файла
-				if (rawClasses.isEmpty()) {
-					ClassInfo mainInfo = new ClassInfo(0, text.length(), null, new ArrayList<>());
-					result.computeIfAbsent("MAIN", k -> new ArrayList<>()).add(mainInfo);
-					return result;
-				}
-
-				// Если первый @CLASS начинается не с начала файла — создаём MAIN для кода до него
-				// Это важно для случая когда методы объявлены ДО первого @CLASS
-				int firstClassStart = rawClasses.get(0).start;
-				if (firstClassStart > 0) {
-					// Проверяем что до @CLASS есть что-то кроме пробелов и комментариев
-					String beforeClass = text.substring(0, firstClassStart);
-					// Ищем объявления методов (@methodName) или @USE директивы
-					if (beforeClass.contains("@") && !beforeClass.trim().isEmpty()) {
-						ClassInfo mainInfo = new ClassInfo(0, firstClassStart, null, new ArrayList<>());
-						result.computeIfAbsent("MAIN", k -> new ArrayList<>()).add(mainInfo);
-					}
-				}
-
-				// Устанавливаем границы и парсим директивы для каждого класса
-				for (int i = 0; i < rawClasses.size(); i++) {
-					ClassRaw raw = rawClasses.get(i);
-					int endOffset = (i + 1 < rawClasses.size())
-							? rawClasses.get(i + 1).start
-							: text.length();
-
-					// Ищем @BASE в пределах класса
-					String baseClassName = findBaseClass(text, raw.start, endOffset);
-
-					// Ищем @OPTIONS в пределах класса
-					List<String> options = findOptions(text, raw.start, endOffset);
-
-					ClassInfo info = new ClassInfo(raw.start, endOffset, baseClassName, options);
-					result.computeIfAbsent(raw.name, k -> new ArrayList<>()).add(info);
-				}
+				return indexText(inputData.getContentAsText().toString());
 			} catch (Exception e) {
 				P3IndexExceptionUtil.rethrowIfControlFlow(e);
 				LOG.error("[Parser3Index] Error indexing classes in file: " + inputData.getFileName(), e);
+				return new HashMap<>();
 			}
-
-			return result;
 		};
+	}
+
+	static @NotNull Map<String, List<ClassInfo>> indexText(@NotNull String text) {
+		Map<String, List<ClassInfo>> result = new HashMap<>();
+		if (P3VariableFileIndex.isBinaryContent(text)) return result;
+
+		List<ClassRaw> rawClasses = new ArrayList<>();
+		Matcher classMatcher = CLASS_PATTERN.matcher(text);
+		while (classMatcher.find()) {
+			rawClasses.add(new ClassRaw(classMatcher.group(1), classMatcher.start()));
+		}
+		if (rawClasses.isEmpty()) {
+			result.computeIfAbsent("MAIN", ignored -> new ArrayList<>())
+					.add(new ClassInfo(0, text.length(), null, new ArrayList<>()));
+			return result;
+		}
+
+		int firstClassStart = rawClasses.get(0).start;
+		if (firstClassStart > 0) {
+			String beforeClass = text.substring(0, firstClassStart);
+			if (beforeClass.contains("@") && !beforeClass.trim().isEmpty()) {
+				result.computeIfAbsent("MAIN", ignored -> new ArrayList<>())
+						.add(new ClassInfo(0, firstClassStart, null, new ArrayList<>()));
+			}
+		}
+
+		for (int i = 0; i < rawClasses.size(); i++) {
+			ClassRaw raw = rawClasses.get(i);
+			int endOffset = i + 1 < rawClasses.size()
+					? rawClasses.get(i + 1).start
+					: text.length();
+			ClassInfo info = new ClassInfo(
+					raw.start,
+					endOffset,
+					findBaseClass(text, raw.start, endOffset),
+					findOptions(text, raw.start, endOffset));
+			result.computeIfAbsent(raw.name, ignored -> new ArrayList<>()).add(info);
+		}
+		return result;
+	}
+
+	static @NotNull List<String> collectCompletionNames(@NotNull String text) {
+		if (P3VariableFileIndex.isBinaryContent(text)) return List.of();
+		LinkedHashSet<String> result = new LinkedHashSet<>();
+		Matcher matcher = CLASS_PATTERN.matcher(text);
+		while (matcher.find()) result.add(matcher.group(1));
+		return result.isEmpty() ? List.of() : List.copyOf(result);
 	}
 
 	/**
@@ -171,23 +162,8 @@ public final class P3ClassFileIndex extends FileBasedIndexExtension<String, List
 	 * Ищет @OPTIONS в пределах класса
 	 */
 	private static @NotNull List<String> findOptions(String text, int start, int end) {
-		List<String> options = new ArrayList<>();
 		String classText = text.substring(start, end);
-
-		Matcher matcher = OPTIONS_PATTERN.matcher(classText);
-		if (matcher.find()) {
-			String optionsText = matcher.group(1).trim();
-			// Разбиваем по пробелам и переносам строк
-			String[] parts = optionsText.split("[\\s\\r\\n]+");
-			for (String part : parts) {
-				String trimmed = part.trim();
-				if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
-					options.add(trimmed);
-				}
-			}
-		}
-
-		return options;
+		return Parser3OptionsUtils.findOptions(classText);
 	}
 
 	private static class ClassRaw {
@@ -248,7 +224,7 @@ public final class P3ClassFileIndex extends FileBasedIndexExtension<String, List
 
 	@Override
 	public int getVersion() {
-		return 10; // v10: принудительный bootstrap перестройки после установки плагина
+		return 11; // v11: корректный разбор многострочного @OPTIONS
 	}
 
 	@Override

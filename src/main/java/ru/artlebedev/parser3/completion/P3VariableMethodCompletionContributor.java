@@ -20,8 +20,8 @@ import ru.artlebedev.parser3.index.P3Provenance;
 import ru.artlebedev.parser3.index.P3ResolvedMethodResult;
 import ru.artlebedev.parser3.index.P3ResolveResult;
 import ru.artlebedev.parser3.index.P3ResolvedElement;
-import ru.artlebedev.parser3.index.P3ResolvedSegment;
 import ru.artlebedev.parser3.index.P3ResolvedShape;
+import ru.artlebedev.parser3.index.P3ResolvedSegment;
 import ru.artlebedev.parser3.index.P3ValueId;
 import ru.artlebedev.parser3.index.P3VariableAccessExpression;
 import ru.artlebedev.parser3.index.P3VariableIndex;
@@ -30,7 +30,6 @@ import ru.artlebedev.parser3.lang.P3UserMethodLookupObject;
 import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
-import ru.artlebedev.parser3.utils.Parser3BuiltinStaticPropertyUsageUtils;
 import ru.artlebedev.parser3.utils.Parser3ChainUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
@@ -185,6 +184,7 @@ public final class P3VariableMethodCompletionContributor {
 			@Nullable String currentFileText,
 			int resolveOffset
 	) {
+		long slowStart = P3CompletionPerfLog.now();
 		long t0 = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		String normalizedVarKey = Parser3ChainUtils.normalizeChainKeyForResolve(varKey);
 		String typedPrefix = result.getPrefixMatcher().getPrefix();
@@ -195,6 +195,7 @@ public final class P3VariableMethodCompletionContributor {
 			typedPrefix = delayedTypedPrefix;
 			result = result.withPrefixMatcher(delayedTypedPrefix);
 		}
+		varIndex.registerChainCompletionPrefix(currentFile, resolveOffset, cursorOffset);
 
 		String className = null;
 		java.util.List<String> cols = null;
@@ -209,6 +210,7 @@ public final class P3VariableMethodCompletionContributor {
 		ru.artlebedev.parser3.index.P3ResolverContext.LookupMode lookupMode = caretDot
 				? ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.CALL
 				: ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.READ;
+		long fastPathStart = P3CompletionPerfLog.now();
 		P3ResolveResult initialResolveResult = resolveBuiltinVariableDotFastPath(
 				project,
 				varIndex,
@@ -217,13 +219,25 @@ public final class P3VariableMethodCompletionContributor {
 				resolveOffset,
 				lookupMode
 		);
+		P3CompletionPerfLog.logSlow("P3VariableDotStage", fastPathStart,
+				"stage=fastPath varKey=" + varKey
+						+ " hit=" + (initialResolveResult != null)
+						+ " class=" + (initialResolveResult != null ? initialResolveResult.currentShape.className : "null")
+						+ " items=" + (initialResolveResult != null ? initialResolveResult.completionItems.size() : 0)
+						+ " file=" + currentFile.getName()
+						+ " offset=" + resolveOffset);
 		if (initialResolveResult != null) {
 			visibleFiles = java.util.Collections.singletonList(currentFile);
 		} else {
 			long visibleFilesStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-			scopeContext = new P3ScopeContext(project, currentFile, resolveOffset);
-			varIndex.cacheScopeContextForRequest(scopeContext);
+			long slowVisibleFilesStart = P3CompletionPerfLog.now();
+			scopeContext = varIndex.getScopeContextForCompletion(currentFile, resolveOffset);
 			visibleFiles = scopeContext.getVariableSearchFiles();
+			P3CompletionPerfLog.logSlow("P3VariableDotStage", slowVisibleFilesStart,
+					"stage=visibleFiles varKey=" + varKey
+							+ " count=" + visibleFiles.size()
+							+ " file=" + currentFile.getName()
+							+ " offset=" + resolveOffset);
 			if (DEBUG_PERF) {
 				System.out.println("[VarMethodCompl.PERF] completeVariableDot visibleFiles: "
 						+ (System.currentTimeMillis() - visibleFilesStart) + "ms"
@@ -232,6 +246,7 @@ public final class P3VariableMethodCompletionContributor {
 						+ " file=" + currentFile.getName()
 						+ " offset=" + resolveOffset);
 			}
+			long resolveStart = P3CompletionPerfLog.now();
 			initialResolveResult =
 					varIndex.resolveChainResult(
 							normalizedVarKey,
@@ -242,8 +257,19 @@ public final class P3VariableMethodCompletionContributor {
 									visibleFiles,
 									ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
 									lookupMode
-							).withRootCompletionShapeFastPath(true)
+							)
+									.withCompletionPrefix(typedPrefix)
+									.withRootCompletionShapeFastPath(true),
+							scopeContext.getClassSearchFiles(),
+							scopeContext.hasAutouse()
 					);
+			P3CompletionPerfLog.logSlow("P3VariableDotStage", resolveStart,
+					"stage=resolveChain varKey=" + varKey
+							+ " class=" + (initialResolveResult != null ? initialResolveResult.currentShape.className : "null")
+							+ " items=" + (initialResolveResult != null ? initialResolveResult.completionItems.size() : 0)
+							+ " visibleFiles=" + visibleFiles.size()
+							+ " file=" + currentFile.getName()
+							+ " offset=" + resolveOffset);
 		}
 		if (initialResolveResult != null) {
 			className = initialResolveResult.currentShape.className;
@@ -254,15 +280,6 @@ public final class P3VariableMethodCompletionContributor {
 		if (DEBUG_PERF) System.out.println("[VarMethodCompl.PERF] completeVariableDot resolveChainResult: "
 				+ (System.currentTimeMillis() - t1) + "ms, varKey=" + varKey + " → " + className);
 
-		if (isBuiltinStaticPropertyKey(normalizedVarKey)) {
-			// builtinClass:field — это обращение к статическому свойству, а не обычная переменная класса.
-			// Если тип свойства неизвестен, ниже используются элементы общего resolver result.
-			className = resolveBuiltinStaticPropertyType(normalizedVarKey, currentFileText, resolveOffset);
-			if (className != null && DEBUG) {
-				System.out.println("[completeVariableDot] builtinProp resolved: " + normalizedVarKey + " → " + className);
-			}
-		}
-
 		if (DEBUG) System.out.println("[completeVariableDot] varKey=" + varKey + " caretDot=" + caretDot
 				+ " className=" + className + " file=" + currentFile.getName() + " offset=" + cursorOffset
 				+ " resolveOffset=" + resolveOffset);
@@ -270,24 +287,38 @@ public final class P3VariableMethodCompletionContributor {
 		if (!isUnknownReceiverClassName(className)) {
 			boolean userClassName = isUserClassName(className);
 			if (userClassName && scopeContext == null) {
-				long visibleFilesStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-				scopeContext = new P3ScopeContext(project, currentFile, resolveOffset);
-				varIndex.cacheScopeContextForRequest(scopeContext);
+				long userClassVisibleFilesStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+				long slowUserClassVisibleFilesStart = P3CompletionPerfLog.now();
+				scopeContext = varIndex.getScopeContextForCompletion(currentFile, resolveOffset);
 				visibleFiles = scopeContext.getVariableSearchFiles();
+				P3CompletionPerfLog.logSlow("P3VariableDotStage", slowUserClassVisibleFilesStart,
+						"stage=userClassVisibleFiles varKey=" + varKey
+								+ " class=" + className
+								+ " count=" + visibleFiles.size()
+								+ " file=" + currentFile.getName()
+								+ " offset=" + resolveOffset);
 				if (DEBUG_PERF) {
 					System.out.println("[VarMethodCompl.PERF] completeVariableDot visibleFilesForUserClass: "
-							+ (System.currentTimeMillis() - visibleFilesStart) + "ms"
+							+ (System.currentTimeMillis() - userClassVisibleFilesStart) + "ms"
 							+ " count=" + visibleFiles.size()
 							+ " varKey=" + varKey
 							+ " file=" + currentFile.getName()
 							+ " offset=" + resolveOffset);
 				}
 			}
+			long memberSearchStart = P3CompletionPerfLog.now();
 			java.util.List<VirtualFile> memberSearchFiles = userClassName
 					? buildMemberSearchFiles(project, className, scopeContext, null)
 					: java.util.Collections.emptyList();
+			P3CompletionPerfLog.logSlow("P3VariableDotStage", memberSearchStart,
+					"stage=memberSearchFiles varKey=" + varKey
+							+ " class=" + className
+							+ " count=" + memberSearchFiles.size()
+							+ " file=" + currentFile.getName()
+							+ " offset=" + resolveOffset);
 			// Дополнительные ключи собираем до свойств класса, чтобы одинаковое поле не показывалось дважды:
 			// $obj.user из класса и $obj.user.x[...] как additive-цепочка должны дать один вариант user.
+			long splitElementsStart = P3CompletionPerfLog.now();
 			java.util.List<P3ResolvedElement> resolvedElements =
 					initialResolveResult != null
 							? initialResolveResult.completionItems
@@ -319,7 +350,17 @@ public final class P3VariableMethodCompletionContributor {
 					if (!"*".equals(keyName)) additivePropertyNames.add(keyName);
 				}
 			}
+			P3CompletionPerfLog.logSlow("P3VariableDotStage", splitElementsStart,
+					"stage=splitResolvedElements varKey=" + varKey
+							+ " class=" + className
+							+ " resolved=" + resolvedElements.size()
+							+ " hash=" + hashElements.size()
+							+ " columns=" + tableColumnElements.size()
+							+ " classMembers=" + classMemberElements.size()
+							+ " file=" + currentFile.getName()
+							+ " offset=" + resolveOffset);
 
+			long classMembersStart = P3CompletionPerfLog.now();
 			if (caretDot) {
 				// ^var. — методы + переменные класса из общего resolver result.
 				addResolvedClassMemberElements(project, className, memberSearchFiles,
@@ -329,18 +370,39 @@ public final class P3VariableMethodCompletionContributor {
 				addResolvedClassMemberElements(project, className, memberSearchFiles,
 						classMemberElements, result, false, additivePropertyNames);
 			}
+			P3CompletionPerfLog.logSlow("P3VariableDotStage", classMembersStart,
+					"stage=addClassMembers varKey=" + varKey
+							+ " class=" + className
+							+ " caretDot=" + caretDot
+							+ " members=" + classMemberElements.size()
+							+ " memberSearchFiles=" + memberSearchFiles.size()
+							+ " file=" + currentFile.getName()
+							+ " offset=" + resolveOffset);
 
 			if ("table".equals(className)) {
 				if (DEBUG) System.out.println("[completeVariableDot] table columns for varKey=" + varKey + ": " + cols);
 				if (!tableColumnElements.isEmpty()) {
+					long tableColumnsStart = P3CompletionPerfLog.now();
 					addResolvedTableColumns(tableColumnElements, columnShape, result, caretDot, closingSuffix);
+					P3CompletionPerfLog.logSlow("P3VariableDotStage", tableColumnsStart,
+							"stage=addTableColumns varKey=" + varKey
+									+ " columns=" + tableColumnElements.size()
+									+ " file=" + currentFile.getName()
+									+ " offset=" + resolveOffset);
 				}
 			}
 
 			if (!hashElements.isEmpty()) {
 				if (DEBUG) System.out.println("[completeVariableDot] hash/additive keys for varKey=" + varKey + ": " + hashElementNames);
+				long hashElementsStart = P3CompletionPerfLog.now();
 				addResolvedElements(hashElements, result, caretDot, className, closingSuffix,
 						normalizedVarKey, currentFileText, cursorOffset, currentFile);
+				P3CompletionPerfLog.logSlow("P3VariableDotStage", hashElementsStart,
+						"stage=addHashElements varKey=" + varKey
+								+ " class=" + className
+								+ " hash=" + hashElements.size()
+								+ " file=" + currentFile.getName()
+								+ " offset=" + resolveOffset);
 			}
 		}
 
@@ -354,8 +416,14 @@ public final class P3VariableMethodCompletionContributor {
 			if (!hashElements.isEmpty()) {
 				if (DEBUG) System.out.println("[completeVariableDot] resolved hash keys for unknown type varKey=" + varKey + ": "
 						+ collectResolvedElementNames(hashElements));
+				long unknownHashStart = P3CompletionPerfLog.now();
 				addResolvedElements(hashElements, result, caretDot, "hash", closingSuffix,
 						normalizedVarKey, currentFileText, cursorOffset, currentFile);
+				P3CompletionPerfLog.logSlow("P3VariableDotStage", unknownHashStart,
+						"stage=addUnknownHashElements varKey=" + varKey
+								+ " hash=" + hashElements.size()
+								+ " file=" + currentFile.getName()
+								+ " offset=" + resolveOffset);
 			}
 		}
 		if (isUnknownReceiverClassName(className)) {
@@ -364,11 +432,22 @@ public final class P3VariableMethodCompletionContributor {
 							? filterResolvedClassMemberElements(initialResolveResult.completionItems, caretDot)
 							: java.util.Collections.emptyList();
 			if (!classMemberElements.isEmpty()) {
+				long unknownMembersStart = P3CompletionPerfLog.now();
 				addResolvedClassMemberElements(project, "", java.util.Collections.emptyList(),
 						classMemberElements, result, caretDot, java.util.Collections.emptySet());
+				P3CompletionPerfLog.logSlow("P3VariableDotStage", unknownMembersStart,
+						"stage=addUnknownClassMembers varKey=" + varKey
+								+ " members=" + classMemberElements.size()
+								+ " file=" + currentFile.getName()
+								+ " offset=" + resolveOffset);
 			}
 			if (caretDot) {
-				addAllBuiltinObjectMethodsForUnknownReceiver(result);
+				long builtinObjectStart = P3CompletionPerfLog.now();
+				addAllBuiltinCallablesForUnknownReceiver(result);
+				P3CompletionPerfLog.logSlow("P3VariableDotStage", builtinObjectStart,
+						"stage=addUnknownReceiverBuiltinMethods varKey=" + varKey
+								+ " file=" + currentFile.getName()
+								+ " offset=" + resolveOffset);
 			}
 		}
 		// $var. неизвестного типа — ничего не добавляем
@@ -377,11 +456,34 @@ public final class P3VariableMethodCompletionContributor {
 		// Когда после $var. уже набран ключ, не сбрасываем префикс: на медленных popup
 		// шаблоны иначе успевают пролезть выше/вместо реальных ключей хеша.
 		if (caretDot || typedPrefix.isEmpty()) {
+			long userTemplatesStart = P3CompletionPerfLog.now();
 			CompletionResultSet userTemplateResult = caretDot ? result : result.withPrefixMatcher("");
 			ru.artlebedev.parser3.lang.Parser3CompletionContributor.fillUserTemplates(userTemplateResult, ".");
+			P3CompletionPerfLog.logSlow("P3VariableDotStage", userTemplatesStart,
+					"stage=userTemplates varKey=" + varKey
+							+ " caretDot=" + caretDot
+							+ " prefix='" + typedPrefix + "'"
+							+ " file=" + currentFile.getName()
+							+ " offset=" + resolveOffset);
 		}
 		if (DEBUG_PERF) System.out.println("[VarMethodCompl.PERF] completeVariableDot TOTAL: " + (System.currentTimeMillis() - t0) + "ms"
 				+ " visibleFiles=" + (visibleFiles != null ? visibleFiles.size() : 0));
+		P3CompletionPerfLog.logSlow("P3VariableDotCompletion", slowStart,
+				"varKey=" + varKey
+						+ " class=" + className
+						+ " caretDot=" + caretDot
+						+ " prefix='" + typedPrefix + "'"
+						+ " visibleFiles=" + (visibleFiles != null ? visibleFiles.size() : 0)
+						+ " file=" + currentFile.getName()
+						+ " offset=" + cursorOffset
+						+ " resolveOffset=" + resolveOffset);
+	}
+
+	private static boolean isUnknownReceiverClassName(@Nullable String className) {
+		return className == null
+				|| className.isEmpty()
+				|| P3VariableFileIndex.UNKNOWN_TYPE.equals(className)
+				|| P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(className);
 	}
 
 	private static @Nullable P3ResolveResult resolveBuiltinVariableDotFastPath(
@@ -393,16 +495,29 @@ public final class P3VariableMethodCompletionContributor {
 			@NotNull ru.artlebedev.parser3.index.P3ResolverContext.LookupMode lookupMode
 	) {
 		long fastStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		P3ResolveResult result = varIndex.resolveChainResult(
-				normalizedVarKey,
+		ru.artlebedev.parser3.index.P3ResolverContext fastContext =
 				new ru.artlebedev.parser3.index.P3ResolverContext(
 						project,
 						currentFile,
 						resolveOffset,
 						java.util.Collections.singletonList(currentFile),
 						ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
-						lookupMode
-				).withRootCompletionShapeFastPath(true).withCompletionItemsRequired(true)
+						lookupMode,
+						false
+				).withRootCompletionShapeFastPath(true);
+		P3ResolveResult shapeResult = varIndex.resolveChainResult(normalizedVarKey, fastContext);
+		if (!canTryBuiltinVariableDotFastPath(shapeResult)) {
+			if (DEBUG_PERF) {
+				System.out.println("[VarMethodCompl.PERF] completeVariableDot builtinFastPath skip: "
+						+ (System.currentTimeMillis() - fastStart) + "ms"
+						+ " varKey=" + normalizedVarKey
+						+ " class=" + (shapeResult != null ? shapeResult.currentShape.className : "null"));
+			}
+			return null;
+		}
+		P3ResolveResult result = varIndex.resolveChainResult(
+				normalizedVarKey,
+				fastContext.withCompletionItemsRequired(true)
 		);
 		if (!canUseBuiltinVariableDotFastPath(result)) {
 			if (DEBUG_PERF) {
@@ -423,6 +538,19 @@ public final class P3VariableMethodCompletionContributor {
 		return result;
 	}
 
+	private static boolean canTryBuiltinVariableDotFastPath(@Nullable P3ResolveResult result) {
+		if (result == null) return false;
+		if (canTryResolvedTerminalHashPathFastPath(result)) return true;
+		String className = result.currentShape.className;
+		if (className == null || !Parser3BuiltinMethods.isBuiltinClass(className)) return false;
+		if (result.currentOccurrence != null && result.currentOccurrence.isAdditiveShape()) return false;
+		if (!"hash".equals(className) && !"array".equals(className) && !"table".equals(className)
+				&& !"string".equals(className) && !"date".equals(className)) {
+			return false;
+		}
+		return !hasSyntheticReadChainCompletionSource(result);
+	}
+
 	private static boolean canUseBuiltinVariableDotFastPath(@Nullable P3ResolveResult result) {
 		if (result == null) return false;
 		if (canUseResolvedTerminalHashPathFastPath(result)) return true;
@@ -439,11 +567,14 @@ public final class P3VariableMethodCompletionContributor {
 				|| result.currentShape.columns != null && !result.currentShape.columns.isEmpty();
 	}
 
-	private static boolean isUnknownReceiverClassName(@Nullable String className) {
-		return className == null
-				|| className.isEmpty()
-				|| P3VariableFileIndex.UNKNOWN_TYPE.equals(className)
-				|| P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(className);
+	private static boolean canTryResolvedTerminalHashPathFastPath(@NotNull P3ResolveResult result) {
+		String className = result.currentShape.className;
+		if (className != null && !className.isEmpty()) return false;
+		if (result.resolvedSegments.isEmpty()) return false;
+		P3ResolvedSegment finalSegment = result.resolvedSegments.get(result.resolvedSegments.size() - 1);
+		return finalSegment.kind == P3ResolvedElement.Kind.HASH_KEY
+				&& finalSegment.hashEntry != null
+				&& !"__deleted__".equals(finalSegment.hashEntry.className);
 	}
 
 	private static boolean canUseResolvedTerminalHashPathFastPath(@NotNull P3ResolveResult result) {
@@ -454,10 +585,7 @@ public final class P3VariableMethodCompletionContributor {
 		return finalSegment.kind == P3ResolvedElement.Kind.HASH_KEY
 				&& finalSegment.hashEntry != null
 				&& !"__deleted__".equals(finalSegment.hashEntry.className)
-				&& finalSegment.hashEntry.sourceVarKey == null
-				&& finalSegment.hashEntry.methodName == null
-				&& finalSegment.hashEntry.targetClassName == null
-				&& finalSegment.hashEntry.receiverVarKey == null;
+				&& !result.completionItems.isEmpty();
 	}
 
 	private static boolean hasSyntheticReadChainCompletionSource(@NotNull P3ResolveResult result) {
@@ -493,43 +621,6 @@ public final class P3VariableMethodCompletionContributor {
 			return "";
 		}
 		return currentFileText.substring(prefixStart, safeOffset);
-	}
-
-	private static @Nullable String resolveBuiltinStaticPropertyType(
-			@NotNull String normalizedVarKey,
-			@Nullable String currentFileText,
-			int cursorOffset
-	) {
-		int colonPos = normalizedVarKey.indexOf(':');
-		if (colonPos <= 0 || colonPos >= normalizedVarKey.length() - 1) {
-			return null;
-		}
-
-		String clsName = normalizedVarKey.substring(0, colonPos);
-		String fieldName = normalizedVarKey.substring(colonPos + 1);
-		for (Parser3BuiltinMethods.BuiltinCallable prop : Parser3BuiltinMethods.getStaticPropertiesForClass(clsName)) {
-			if (prop.name.equals(fieldName) && prop.returnType != null) {
-				return prop.returnType;
-			}
-		}
-
-		if (currentFileText != null
-				&& Parser3BuiltinStaticPropertyUsageUtils.collectPropertyNames(currentFileText, clsName, cursorOffset).contains(fieldName)) {
-			String localTypeText = Parser3BuiltinStaticPropertyUsageUtils.getLocalPropertyTypeText(clsName);
-			if (Parser3BuiltinMethods.isBuiltinClass(localTypeText)) {
-				return localTypeText;
-			}
-		}
-		return null;
-	}
-
-	private static boolean isBuiltinStaticPropertyKey(@NotNull String normalizedVarKey) {
-		int colonPos = normalizedVarKey.indexOf(':');
-		if (colonPos <= 0 || colonPos >= normalizedVarKey.length() - 1) {
-			return false;
-		}
-		String clsName = normalizedVarKey.substring(0, colonPos);
-		return Parser3BuiltinMethods.supportsStaticPropertyAccess(clsName);
 	}
 
 	private static @NotNull String extractRootVarKey(@NotNull String fullChain) {
@@ -1059,6 +1150,20 @@ public final class P3VariableMethodCompletionContributor {
 			boolean appendDotForStructured,
 			@NotNull java.util.Set<String> shadowedNames
 	) {
+		addGetterPropertiesFromMethods(project, className, methods, visibleFiles, result,
+				appendDotForStructured, shadowedNames, null);
+	}
+
+	public static void addGetterPropertiesFromMethods(
+			@NotNull Project project,
+			@NotNull String className,
+			@NotNull List<P3MethodDeclaration> methods,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull CompletionResultSet result,
+			boolean appendDotForStructured,
+			@NotNull java.util.Set<String> shadowedNames,
+			@Nullable Function<Boolean, InsertHandler<LookupElement>> insertHandlerFactory
+	) {
 		for (P3MethodDeclaration method : methods) {
 			String propName = method.getName();
 			if (shadowedNames.contains(propName)) {
@@ -1085,7 +1190,8 @@ public final class P3VariableMethodCompletionContributor {
 					method.getOffset(),
 					"@GET_" + propName
 			);
-			addGetterPropertyLookup(propName, typeText, className, tailText, resolvedElement, result, appendDotForStructured);
+			addGetterPropertyLookup(propName, typeText, className, tailText, resolvedElement, result,
+					appendDotForStructured, insertHandlerFactory);
 		}
 	}
 
@@ -1142,19 +1248,25 @@ public final class P3VariableMethodCompletionContributor {
 			boolean appendDotForStructured,
 			@Nullable Function<Boolean, InsertHandler<LookupElement>> insertHandlerFactory
 	) {
-		boolean needsDot = appendDotForStructured && shouldAppendDotForPropertyType(typeText);
+		boolean opensDotChain = appendDotForStructured
+				? shouldAppendDotForPropertyType(typeText)
+				: shouldOpenRootGetterChain(typeText);
+		boolean needsDot = appendDotForStructured && opensDotChain;
 		String insertText = needsDot ? propName + "." : propName;
 		InsertHandler<LookupElement> handler = insertHandlerFactory != null
-				? insertHandlerFactory.apply(needsDot)
-				: needsDot ? createDotInsertHandler() : P3VariableInsertHandler.INSTANCE;
+				? insertHandlerFactory.apply(opensDotChain)
+				: opensDotChain ? createDotInsertHandler(needsDot) : P3VariableInsertHandler.INSTANCE;
 
 		LookupElementBuilder element = LookupElementBuilder
 				.create(insertText)
 				.withIcon(Parser3Icons.FileVariable)
 				.withTypeText(typeText != null ? typeText : fallbackClassName, true)
 				.withTailText(tailText.isEmpty() ? null : tailText, true)
-				.withPresentableText(insertText)
+				.withPresentableText(opensDotChain ? propName + "." : propName)
 				.withInsertHandler(handler);
+		if (opensDotChain && !needsDot) {
+			element = element.withLookupString(propName + ".");
+		}
 		element.putUserData(RESOLVED_ELEMENT_KEY, resolvedElement);
 
 		result.addElement(PrioritizedLookupElement.withPriority(element, 95));
@@ -1203,19 +1315,8 @@ public final class P3VariableMethodCompletionContributor {
 			return java.util.Collections.emptyList();
 		}
 
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-
-		List<P3MethodDeclaration> methods = new ArrayList<>();
-		collectClassMethods(className, methodIndex, classIndex, visibleFiles, methods, new ArrayList<>());
-
-		List<P3MethodDeclaration> result = new ArrayList<>();
-		for (P3MethodDeclaration method : methods) {
-			if (method.isGetter()) {
-				result.add(method);
-			}
-		}
-		return result;
+		return P3MethodIndex.getInstance(project)
+				.getCachedClassGetterMethods(className, visibleFiles);
 	}
 
 	private static @NotNull java.util.Set<String> collectBuiltinPropertyNames(@NotNull String className) {
@@ -1316,7 +1417,7 @@ public final class P3VariableMethodCompletionContributor {
 		addBuiltinClassProperties(className, result);
 	}
 
-	private static void addAllBuiltinObjectMethodsForUnknownReceiver(@NotNull CompletionResultSet result) {
+	private static void addAllBuiltinCallablesForUnknownReceiver(@NotNull CompletionResultSet result) {
 		java.util.LinkedHashMap<String, Parser3BuiltinMethods.CaretConstructor> uniqueMethods = new java.util.LinkedHashMap<>();
 		for (Parser3BuiltinMethods.CaretConstructor method : Parser3BuiltinMethods.getAllMethodsMeta()) {
 			uniqueMethods.putIfAbsent(method.callable.name, method);
@@ -1412,7 +1513,7 @@ public final class P3VariableMethodCompletionContributor {
 					.withIcon(Parser3Icons.FileMethod)
 					.withTypeText(className, true)
 					.withTailText(tailText.isEmpty() ? null : " " + tailText, true)
-					.withInsertHandler(P3MethodInsertHandler.INSTANCE);
+					.withInsertHandler(P3MethodCallBracketStyle.insertHandlerFor(method));
 			P3ResolvedElement resolvedElement = P3ResolvedElement.sourceBacked(
 					methodName,
 					method.isGetter() ? P3ResolvedElement.Kind.GETTER : P3ResolvedElement.Kind.METHOD,
@@ -1477,7 +1578,7 @@ public final class P3VariableMethodCompletionContributor {
 
 		// Добавляем переменные в результат. Source/provenance приходит из P3VariableIndex,
 		// чтобы completion и navigation работали от одного resolved element.
-		for (P3ResolvedElement resolvedElement : varTypeIndex.getClassVariableResolvedElements(className, visibleFiles)) {
+		for (P3ResolvedElement resolvedElement : varTypeIndex.getClassVariableCompletionElements(className, visibleFiles, !appendDot)) {
 			String varName = resolvedElement.lookupName;
 			String typeName = resolvedElement.shape.className;
 
@@ -1513,7 +1614,21 @@ public final class P3VariableMethodCompletionContributor {
 		return Parser3BuiltinMethods.isBuiltinClass(typeName);
 	}
 
+	private static boolean shouldOpenRootGetterChain(@Nullable String typeName) {
+		if ("string".equals(typeName) || "int".equals(typeName) || "double".equals(typeName)
+				|| "bool".equals(typeName) || "void".equals(typeName)) {
+			return false;
+		}
+		return shouldAppendDotForPropertyType(typeName);
+	}
+
 	private static com.intellij.codeInsight.completion.InsertHandler<com.intellij.codeInsight.lookup.LookupElement> createDotInsertHandler() {
+		return createDotInsertHandler(true);
+	}
+
+	private static com.intellij.codeInsight.completion.InsertHandler<com.intellij.codeInsight.lookup.LookupElement> createDotInsertHandler(
+			boolean lookupContainsDot
+	) {
 		return (context, item) -> {
 			// Удаляем остаток старого имени после вставки (только символы идентификатора).
 			Document doc = context.getDocument();
@@ -1523,12 +1638,21 @@ public final class P3VariableMethodCompletionContributor {
 			if (endOff > tailOff) {
 				doc.deleteString(tailOff, endOff);
 			}
-			// Удаляем дублирующую точку: lookup string "var." + существующая ".".
 			int newTail = context.getTailOffset();
 			CharSequence newTxt = doc.getCharsSequence();
-			if (newTail > 0 && newTail < newTxt.length()
-					&& newTxt.charAt(newTail - 1) == '.' && newTxt.charAt(newTail) == '.') {
-				doc.deleteString(newTail, newTail + 1);
+			if (lookupContainsDot) {
+				// Удаляем дублирующую точку: lookup string "var." + существующая ".".
+				if (newTail > 0 && newTail < newTxt.length()
+						&& newTxt.charAt(newTail - 1) == '.' && newTxt.charAt(newTail) == '.') {
+					doc.deleteString(newTail, newTail + 1);
+				}
+			} else {
+				// Корневой getter сохраняет стабильный lookup-id без точки, но вставляет доступ к структуре.
+				if (newTail >= newTxt.length() || newTxt.charAt(newTail) != '.') {
+					doc.insertString(newTail, ".");
+				}
+				context.setTailOffset(newTail + 1);
+				context.getEditor().getCaretModel().moveToOffset(newTail + 1);
 			}
 			// После вставки автоматически открываем popup с полями следующего уровня.
 			com.intellij.codeInsight.AutoPopupController.getInstance(context.getProject())
@@ -1722,23 +1846,35 @@ public final class P3VariableMethodCompletionContributor {
 			@NotNull java.util.Set<String> hiddenPropertyNames,
 			@Nullable Function<Boolean, InsertHandler<LookupElement>> insertHandlerFactory
 	) {
+		long allocationStart = P3CompletionPerfLog.now();
+		int allocatedCount = 0;
 		for (P3ResolvedElement element : elements) {
+			if (!result.getPrefixMatcher().prefixMatches(element.lookupName)) {
+				continue;
+			}
 			if (element.kind == P3ResolvedElement.Kind.CLASS_PROPERTY) {
 				if (hiddenPropertyNames.contains(element.lookupName)) continue;
 				addResolvedClassPropertyElement(element, result, caretDot, insertHandlerFactory);
+				allocatedCount++;
 			} else if (element.kind == P3ResolvedElement.Kind.GETTER) {
 				addResolvedGetterElement(project, className, visibleFiles, element, result, insertHandlerFactory);
+				allocatedCount++;
 			} else if (element.kind == P3ResolvedElement.Kind.METHOD && caretDot) {
 				addResolvedUserMethodElement(project, className, visibleFiles, element, result);
+				allocatedCount++;
 			} else if (element.kind == P3ResolvedElement.Kind.BUILTIN_PROPERTY) {
 				String ownerClassName = element.builtinOwnerClass != null
 						? element.builtinOwnerClass
 						: element.shape.className;
 				addResolvedBuiltinPropertyElement(ownerClassName, element, result);
+				allocatedCount++;
 			} else if (element.kind == P3ResolvedElement.Kind.BUILTIN_METHOD && caretDot) {
 				addResolvedBuiltinMethodElement(element.shape.className, element, result);
+				allocatedCount++;
 			}
 		}
+		P3CompletionPerfLog.recordLookupAllocation("resolvedClassMembers", allocatedCount,
+				allocationStart > 0 ? System.currentTimeMillis() - allocationStart : 0);
 	}
 
 	private static void addResolvedClassPropertyElement(
@@ -1815,13 +1951,13 @@ public final class P3VariableMethodCompletionContributor {
 				.withIcon(Parser3Icons.FileMethod)
 				.withTypeText(className, true)
 				.withTailText(tailText.isEmpty() ? null : " " + tailText, true)
-				.withInsertHandler(P3MethodInsertHandler.INSTANCE);
+				.withInsertHandler(P3MethodCallBracketStyle.insertHandlerFor(method, resolvedElement));
 		element.putUserData(RESOLVED_ELEMENT_KEY, resolvedElement);
 
 		result.addElement(PrioritizedLookupElement.withPriority(element, 100));
 	}
 
-	private static @Nullable P3MethodDeclaration findResolvedMethodDeclaration(
+	static @Nullable P3MethodDeclaration findResolvedMethodDeclaration(
 			@NotNull Project project,
 			@NotNull List<VirtualFile> visibleFiles,
 			@NotNull P3ResolvedElement resolvedElement
@@ -1831,15 +1967,29 @@ public final class P3VariableMethodCompletionContributor {
 			return null;
 		}
 		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		for (P3MethodDeclaration declaration : methodIndex.findInFile(resolvedElement.navigationFile)) {
+		List<P3MethodDeclaration> navigationFileMethods =
+				methodIndex.findInFile(resolvedElement.navigationFile);
+		P3MethodDeclaration nearestSameName = null;
+		int nearestDistance = Integer.MAX_VALUE;
+		for (P3MethodDeclaration declaration : navigationFileMethods) {
 			if (resolvedElement.lookupName.equals(declaration.getName())
 					&& declaration.getOffset() == resolvedElement.navigationOffset) {
 				return declaration;
 			}
+			if (resolvedElement.lookupName.equals(declaration.getName())) {
+				int distance = Math.abs(declaration.getOffset() - resolvedElement.navigationOffset);
+				if (distance < nearestDistance) {
+					nearestSameName = declaration;
+					nearestDistance = distance;
+				}
+			}
+		}
+		if (nearestSameName != null) {
+			return nearestSameName;
 		}
 		for (VirtualFile file : visibleFiles) {
 			if (!file.equals(resolvedElement.navigationFile)) continue;
-			for (P3MethodDeclaration declaration : methodIndex.findInFile(file)) {
+			for (P3MethodDeclaration declaration : navigationFileMethods) {
 				if (resolvedElement.lookupName.equals(declaration.getName())
 						&& declaration.getOffset() == resolvedElement.navigationOffset) {
 					return declaration;
@@ -1940,27 +2090,33 @@ public final class P3VariableMethodCompletionContributor {
 			int cursorOffset,
 			@Nullable VirtualFile currentFile
 	) {
+		long allocationStart = P3CompletionPerfLog.now();
 		String tailLabel = "array".equals(parentClassName) ? " array element" : " hash key";
 		java.util.List<P3ResolvedElement> completionElements = new java.util.ArrayList<>(elements);
 		java.util.Set<String> completionNames = new java.util.LinkedHashSet<>();
 		for (P3ResolvedElement element : elements) {
 			completionNames.add(element.lookupName);
 		}
+		int allocatedCount = 0;
 		for (P3ResolvedElement resolvedElement : completionElements) {
 			String keyName = resolvedElement.lookupName;
 			// Пропускаем wildcard ключ "*" — он служебный (для hash::sql, array::sql)
 			if ("*".equals(keyName)) continue;
+			boolean needsBrackets = !isSimpleDotKey(keyName);
+			if (!result.getPrefixMatcher().prefixMatches(keyName)
+					&& (!needsBrackets
+					|| !result.getPrefixMatcher().prefixMatches("[" + keyName + "]"))) {
+				continue;
+			}
 			ru.artlebedev.parser3.index.P3HashEntry info = resolvedElement.hashEntry;
 			if (info == null) continue;
 			if (isHiddenHashMutationEntry(info)) continue;
 
 			// Определяем, нужна ли точка после ключа.
 			// В контексте ^var. (appendDot=true) — всегда точка (у значения всегда есть методы).
-			// В контексте $var. (appendDot=false) — только если есть вложенные ключи или известный тип.
+			// В контексте $var. (appendDot=false) — только если есть доказанная вложенная структура или известный тип.
 			boolean scalarMethodResult = isScalarMethodResultHashEntry(info);
-			boolean needsDot = appendDot || (!scalarMethodResult && (info.hasNestedKeys()
-					|| info.nestedKeys != null  // пустой nestedKeys = есть ключи (например через foreach_field)
-					|| ("hash".equals(info.className) && info.nestedKeys != null)
+			boolean needsDot = appendDot || (!scalarMethodResult && (hasNestedCompletionKeysForDot(info)
 					|| "table".equals(info.className)
 					|| (!"hash".equals(info.className)
 					&& !ru.artlebedev.parser3.index.P3VariableFileIndex.UNKNOWN_TYPE.equals(info.className)
@@ -1975,9 +2131,6 @@ public final class P3VariableMethodCompletionContributor {
 			String displayTailText = exceptionMeta != null
 					? " " + exceptionMeta.description
 					: info.description != null ? " " + info.description : tailLabel;
-
-			// Ключи с пробелами/спецсимволами — оборачиваем в скобки: [key name]
-			boolean needsBrackets = !isSimpleDotKey(keyName);
 
 			String insertText;
 			String displayText;
@@ -2058,7 +2211,10 @@ public final class P3VariableMethodCompletionContributor {
 
 			// Хеш-ключи — выше методов (110 > 100), т.к. это конкретные данные объекта
 			result.addElement(PrioritizedLookupElement.withPriority(element, 110));
+			allocatedCount++;
 		}
+		P3CompletionPerfLog.recordLookupAllocation("resolvedHashElements", allocatedCount,
+				allocationStart > 0 ? System.currentTimeMillis() - allocationStart : 0);
 	}
 
 	/**
@@ -2112,6 +2268,42 @@ public final class P3VariableMethodCompletionContributor {
 				|| "double".equals(info.className)
 				|| "bool".equals(info.className)
 				|| "string".equals(info.className);
+	}
+
+	private static boolean hasNestedCompletionKeysForDot(@NotNull ru.artlebedev.parser3.index.P3HashEntry info) {
+		return hasNestedCompletionKeysForDot(info.nestedKeys, info.syntheticReadChain);
+	}
+
+	private static boolean hasNestedCompletionKeysForDot(
+			@Nullable java.util.Map<String, ru.artlebedev.parser3.index.P3HashEntry> nestedKeys,
+			boolean parentSyntheticReadChain
+	) {
+		if (nestedKeys == null || nestedKeys.isEmpty()) return false;
+		for (java.util.Map.Entry<String, ru.artlebedev.parser3.index.P3HashEntry> entry : nestedKeys.entrySet()) {
+			if (entry.getValue() == null || isHiddenHashMutationEntry(entry.getValue())) {
+				continue;
+			}
+			if (!"*".equals(entry.getKey())) {
+				return true;
+			}
+			if (parentSyntheticReadChain && nestedKeys.size() == 1 && entry.getValue().syntheticReadChain) {
+				return true;
+			}
+			if (isStructuredWildcardEntryForDot(entry.getValue())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isStructuredWildcardEntryForDot(@NotNull ru.artlebedev.parser3.index.P3HashEntry entry) {
+		if (entry.columns != null && !entry.columns.isEmpty()) return true;
+		if (entry.columnShape != null && !entry.columnShape.isEmpty()) return true;
+		if (hasNestedCompletionKeysForDot(entry.nestedKeys, entry.syntheticReadChain)) return true;
+		if ("table".equals(entry.className)) return true;
+		return !"hash".equals(entry.className)
+				&& !ru.artlebedev.parser3.index.P3VariableFileIndex.UNKNOWN_TYPE.equals(entry.className)
+				&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.isBuiltinClass(entry.className);
 	}
 
 	/**

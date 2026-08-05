@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.utils;
 
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
@@ -88,6 +89,35 @@ public final class Parser3ClassUtils {
 		collectMethodsRecursiveFast(className, project, methodMap, visitedClasses);
 
 		return new ArrayList<>(methodMap.values());
+	}
+
+	/**
+	 * Возвращает эффективный @BASE для набора определений одного класса.
+	 * Partial-части объединяются, поэтому @BASE может находиться не в последней части.
+	 * Для обычного повторного определения сохраняется правило последнего объявления.
+	 */
+	public static @Nullable String findEffectiveBaseClassName(
+			@NotNull List<P3ClassDeclaration> declarations
+	) {
+		if (declarations.isEmpty()) {
+			return null;
+		}
+		boolean partial = false;
+		for (P3ClassDeclaration declaration : declarations) {
+			if (declaration.isPartial()) {
+				partial = true;
+				break;
+			}
+		}
+		if (!partial) {
+			return declarations.get(declarations.size() - 1).getBaseClassName();
+		}
+		for (P3ClassDeclaration declaration : declarations) {
+			if (declaration.getBaseClassName() != null) {
+				return declaration.getBaseClassName();
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -271,12 +301,6 @@ public final class Parser3ClassUtils {
 			java.util.regex.Pattern.MULTILINE
 	);
 
-	// Паттерн @OPTIONS
-	private static final java.util.regex.Pattern OPTIONS_PATTERN = java.util.regex.Pattern.compile(
-			"@OPTIONS\\s*[\\r\\n]+([^@]*?)(?=@|$)",
-			java.util.regex.Pattern.MULTILINE | java.util.regex.Pattern.DOTALL
-	);
-
 	// Зарезервированные директивы — не методы (auto, conf, unhandled_exception — это методы, не директивы)
 	private static final Set<String> RESERVED_DIRECTIVES = Set.of(
 			"CLASS", "BASE", "OPTIONS", "USE", "static", "dynamic", "locals", "partial"
@@ -402,13 +426,16 @@ public final class Parser3ClassUtils {
 		List<ClassBoundary> rawList = new ArrayList<>();
 
 		java.util.regex.Matcher matcher = CLASS_PATTERN.matcher(text);
+		int classIndex = 0;
 		while (matcher.find()) {
+			if ((classIndex++ & 127) == 0) ProgressManager.checkCanceled();
 			rawList.add(new ClassBoundary(matcher.group(1), matcher.start(), 0));
 		}
 
 		// Устанавливаем end для каждого класса
 		List<ClassBoundary> result = new ArrayList<>(rawList.size());
 		for (int i = 0; i < rawList.size(); i++) {
+			if ((i & 127) == 0) ProgressManager.checkCanceled();
 			ClassBoundary cur = rawList.get(i);
 			// +1 чтобы курсор в позиции text.length() (конец файла без \n) попадал в последний класс
 			int end = (i + 1 < rawList.size()) ? rawList.get(i + 1).start : text.length() + 1;
@@ -423,12 +450,31 @@ public final class Parser3ClassUtils {
 	 * Возвращает null если в MAIN (вне @CLASS).
 	 */
 	public static @Nullable String findOwnerClass(int offset, @NotNull List<ClassBoundary> classBoundaries) {
-		for (ClassBoundary cls : classBoundaries) {
-			if (offset >= cls.start && offset < cls.end) {
-				return cls.name;
+		ClassBoundary boundary = findOwnerClassBoundary(offset, classBoundaries);
+		return boundary != null ? boundary.name : null;
+	}
+
+	/**
+	 * Находит содержащую offset секцию класса бинарным поиском.
+	 */
+	public static @Nullable ClassBoundary findOwnerClassBoundary(
+			int offset,
+			@NotNull List<ClassBoundary> classBoundaries
+	) {
+		int low = 0;
+		int high = classBoundaries.size() - 1;
+		while (low <= high) {
+			int middle = (low + high) >>> 1;
+			ClassBoundary boundary = classBoundaries.get(middle);
+			if (offset < boundary.start) {
+				high = middle - 1;
+			} else if (offset >= boundary.end) {
+				low = middle + 1;
+			} else {
+				return boundary;
 			}
 		}
-		return null; // MAIN
+		return null;
 	}
 
 	/**
@@ -441,7 +487,9 @@ public final class Parser3ClassUtils {
 		// Сначала собираем информацию о [locals]/[x;y] для каждого метода
 		Map<String, Map<Integer, Object[]>> methodLocalsInfo = new HashMap<>(); // ownerClass -> {offset -> [hasLocals, localVarNames]}
 		java.util.regex.Matcher localsMatcher = METHOD_LOCALS_PATTERN.matcher(text);
+		int localsMethodIndex = 0;
 		while (localsMatcher.find()) {
+			if ((localsMethodIndex++ & 127) == 0) ProgressManager.checkCanceled();
 			String mName = localsMatcher.group(2);
 			if (RESERVED_DIRECTIVES.contains(mName)) continue;
 
@@ -472,7 +520,9 @@ public final class Parser3ClassUtils {
 		}
 
 		java.util.regex.Matcher matcher = METHOD_DECL_PATTERN.matcher(text);
+		int methodIndex = 0;
 		while (matcher.find()) {
+			if ((methodIndex++ & 127) == 0) ProgressManager.checkCanceled();
 			String name = matcher.group(2);
 			if (RESERVED_DIRECTIVES.contains(name)) continue;
 
@@ -498,42 +548,33 @@ public final class Parser3ClassUtils {
 			allMethods.add(new MethodBoundary(name, offset, 0, ownerClass, hasLocals, localVarNames, parameterNames));
 		}
 
-		// Устанавливаем end: до следующего метода в том же классе, или до конца класса/файла
-		for (int i = 0; i < allMethods.size(); i++) {
+		// Устанавливаем end: до следующего метода в той же секции класса, или до конца секции/файла.
+		Map<String, Integer> nextMethodStartByOwner = new HashMap<>();
+		for (int i = allMethods.size() - 1; i >= 0; i--) {
+			if ((i & 127) == 0) ProgressManager.checkCanceled();
 			MethodBoundary cur = allMethods.get(i);
 			// +1 чтобы курсор в позиции text.length() (конец файла без \n) попадал в метод
 			int classEnd = text.length() + 1;
 
-			// Находим конец текущего класса
 			if (cur.ownerClass != null) {
-				for (ClassBoundary cls : classBoundaries) {
-					if (cls.name.equals(cur.ownerClass) && cur.start >= cls.start && cur.start < cls.end) {
-						classEnd = cls.end;
-						break;
-					}
+				ClassBoundary boundary = findOwnerClassBoundary(cur.start, classBoundaries);
+				if (boundary != null && boundary.name.equals(cur.ownerClass)) {
+					classEnd = boundary.end;
 				}
 			} else {
-				// MAIN — до первого @CLASS или конца файла
 				if (!classBoundaries.isEmpty()) {
 					classEnd = classBoundaries.get(0).start;
 				}
 			}
 
-			// Ищем следующий метод в том же классе
-			int end = classEnd;
-			for (int j = i + 1; j < allMethods.size(); j++) {
-				MethodBoundary next = allMethods.get(j);
-				if (java.util.Objects.equals(next.ownerClass, cur.ownerClass)) {
-					// Для MAIN: оба null — проверяем что next тоже до classEnd
-					if (next.start < classEnd) {
-						end = next.start;
-						break;
-					}
-				}
-			}
+			Integer nextMethodStart = nextMethodStartByOwner.get(cur.ownerClass);
+			int end = nextMethodStart != null && nextMethodStart < classEnd
+					? nextMethodStart
+					: classEnd;
 
 			allMethods.set(i, new MethodBoundary(cur.name, cur.start, end, cur.ownerClass,
 					cur.hasLocals, cur.localVarNames, cur.parameterNames));
+			nextMethodStartByOwner.put(cur.ownerClass, cur.start);
 		}
 
 		return allMethods;
@@ -544,9 +585,17 @@ public final class Parser3ClassUtils {
 	 * Возвращает null если не в методе (например в MAIN до первого метода).
 	 */
 	public static @Nullable MethodBoundary findOwnerMethod(int offset, @NotNull List<MethodBoundary> methodBoundaries) {
-		for (MethodBoundary m : methodBoundaries) {
-			if (offset >= m.start && offset < m.end) {
-				return m;
+		int low = 0;
+		int high = methodBoundaries.size() - 1;
+		while (low <= high) {
+			int middle = (low + high) >>> 1;
+			MethodBoundary boundary = methodBoundaries.get(middle);
+			if (offset < boundary.start) {
+				high = middle - 1;
+			} else if (offset >= boundary.end) {
+				low = middle + 1;
+			} else {
+				return boundary;
 			}
 		}
 		return null;
@@ -572,17 +621,7 @@ public final class Parser3ClassUtils {
 		int mainEnd = classBoundaries.isEmpty() ? text.length() : classBoundaries.get(0).start;
 		int end = Math.max(0, Math.min(offset, mainEnd));
 		String mainText = text.substring(0, end);
-
-		java.util.regex.Matcher matcher = OPTIONS_PATTERN.matcher(mainText);
-		while (matcher.find()) {
-			String optionsText = matcher.group(1).trim();
-			for (String line : optionsText.split("[\\s\\r\\n]+")) {
-				if ("locals".equals(line.trim())) {
-					return true;
-				}
-			}
-		}
-		return false;
+		return Parser3OptionsUtils.hasOption(mainText, "locals");
 	}
 
 	/**
@@ -603,17 +642,7 @@ public final class Parser3ClassUtils {
 		int end = Math.min(classBoundary.end, text.length());
 		end = Math.max(classBoundary.start, Math.min(offset, end));
 		String classText = text.substring(classBoundary.start, end);
-
-		java.util.regex.Matcher matcher = OPTIONS_PATTERN.matcher(classText);
-		while (matcher.find()) {
-			String optionsText = matcher.group(1).trim();
-			for (String line : optionsText.split("[\\s\\r\\n]+")) {
-				if ("locals".equals(line.trim())) {
-					return true;
-				}
-			}
-		}
-		return false;
+		return Parser3OptionsUtils.hasOption(classText, "locals");
 	}
 
 	/**
@@ -711,12 +740,107 @@ public final class Parser3ClassUtils {
 	}
 
 	/**
+	 * Неизменяемый индекс диапазонов комментариев одного текста Parser3.
+	 * Семантика границ совпадает с {@link #isOffsetInComment(String, int)}.
+	 */
+	public static final class CommentOffsetIndex {
+		private static final CommentOffsetIndex EMPTY = new CommentOffsetIndex(new int[0], new int[0]);
+
+		private final int @NotNull [] starts;
+		private final int @NotNull [] ends;
+
+		private CommentOffsetIndex(int @NotNull [] starts, int @NotNull [] ends) {
+			this.starts = starts;
+			this.ends = ends;
+		}
+
+		public boolean contains(int offset) {
+			int low = 0;
+			int high = starts.length - 1;
+			while (low <= high) {
+				int middle = (low + high) >>> 1;
+				if (starts[middle] <= offset) {
+					low = middle + 1;
+				} else {
+					high = middle - 1;
+				}
+			}
+			return high >= 0 && offset <= ends[high];
+		}
+	}
+
+	/**
+	 * Один раз собирает комментарии файла для повторных проверок во время индексирования.
+	 */
+	public static @NotNull CommentOffsetIndex buildCommentOffsetIndex(@NotNull String text) {
+		int length = text.length();
+		if (length == 0) return CommentOffsetIndex.EMPTY;
+
+		List<int[]> ranges = new ArrayList<>();
+		int lineStart = 0;
+		while (lineStart < length) {
+			ProgressManager.checkCanceled();
+			int lineEnd = text.indexOf('\n', lineStart);
+			if (text.charAt(lineStart) == '#') {
+				ranges.add(new int[]{lineStart, lineEnd >= 0 ? lineEnd : length});
+			}
+			if (lineEnd < 0) break;
+			lineStart = lineEnd + 1;
+		}
+
+		int searchStart = 0;
+		while (true) {
+			ProgressManager.checkCanceled();
+			int remPos = text.indexOf("^rem", searchStart);
+			if (remPos < 0) break;
+			int bracketPos = remPos + 4;
+			if (bracketPos < length) {
+				char bracket = text.charAt(bracketPos);
+				if (bracket == '{' || bracket == '[' || bracket == '(') {
+					char closeBracket = bracket == '{' ? '}' : (bracket == '[' ? ']' : ')');
+					int closePos = findMatchingBracketSimple(text, bracketPos, bracket, closeBracket);
+					if (remPos + 1 < closePos) {
+						ranges.add(new int[]{remPos + 1, Math.min(closePos - 1, length - 1)});
+					}
+				}
+			}
+			searchStart = remPos + 1;
+		}
+
+		if (ranges.isEmpty()) return CommentOffsetIndex.EMPTY;
+		ranges.sort(Comparator.comparingInt(range -> range[0]));
+		List<int[]> merged = new ArrayList<>(ranges.size());
+		for (int[] range : ranges) {
+			ProgressManager.checkCanceled();
+			if (merged.isEmpty()) {
+				merged.add(range);
+				continue;
+			}
+			int[] previous = merged.get(merged.size() - 1);
+			if (range[0] <= previous[1] + 1) {
+				previous[1] = Math.max(previous[1], range[1]);
+			} else {
+				merged.add(range);
+			}
+		}
+
+		int[] starts = new int[merged.size()];
+		int[] ends = new int[merged.size()];
+		for (int i = 0; i < merged.size(); i++) {
+			starts[i] = merged.get(i)[0];
+			ends[i] = merged.get(i)[1];
+		}
+		return new CommentOffsetIndex(starts, ends);
+	}
+
+	/**
 	 * Простой поиск парной скобки с учётом вложенности (без учёта строк и экранирования).
 	 * Для использования в индексах — скорость важнее точности.
 	 */
 	private static int findMatchingBracketSimple(String text, int openPos, char open, char close) {
 		int depth = 1;
 		for (int i = openPos + 1; i < text.length(); i++) {
+			if (((i - openPos) & 255) == 0) ProgressManager.checkCanceled();
 			char c = text.charAt(i);
 			if (c == open) {
 				depth++;

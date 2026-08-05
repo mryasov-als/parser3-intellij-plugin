@@ -271,6 +271,10 @@ public final class Parser3BuiltinMethods {
 		);
 
 
+		registerConstructors("hashfile",
+				ctor("open", "Открытие хранилища на диске", "https://www.parser.ru/docs/lang/hashfileopen.htm", "[]", "")
+		);
+
 		registerMethods("hashfile",
 				ctor("cleanup", "Удаление устаревших записей", "https://www.parser.ru/docs/lang/hashfilecleanup.htm", "[]", ""),
 				ctor("clear", "Удаление всего содержимого", "https://www.parser.ru/docs/lang/hashfileclear.htm", "[]", ""),
@@ -681,7 +685,7 @@ public final class Parser3BuiltinMethods {
 				prop("files", "Получение множества файлов", "https://www.parser.ru/docs/lang/formfiles.htm", "hash"),
 				prop("imap", "Получение координат нажатия в ISMAP", "https://www.parser.ru/docs/lang/formimap.htm", "hash"),
 				prop("qtail", "Получение остатка строки запроса", "https://www.parser.ru/docs/lang/formqtail.htm", "string"),
-				prop("tables", "Получение множества значений поля", "https://www.parser.ru/docs/lang/formtables.htm", "table")
+				prop("tables", "Получение множества значений поля", "https://www.parser.ru/docs/lang/formtables.htm", "hash")
 		);
 
 

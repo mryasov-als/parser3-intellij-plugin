@@ -1,6 +1,5 @@
 package ru.artlebedev.parser3.utils;
 
-import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.tree.IElementType;
@@ -15,8 +14,6 @@ import ru.artlebedev.parser3.Parser3TokenTypes;
  * Все остальные классы должны использовать эти методы вместо дублирования логики.
  */
 public final class P3UseContextUtils {
-
-	private static final Logger LOG = Logger.getInstance(P3UseContextUtils.class);
 
 	private P3UseContextUtils() {
 	}
@@ -73,29 +70,21 @@ public final class P3UseContextUtils {
 	 * @return тип директивы (USE_METHOD для ^use[], USE_DIRECTIVE для @USE), или null если не в контексте
 	 */
 	public static @Nullable P3UsePathUtils.UseDirectiveType getUseContextType(@NotNull PsiElement element, @NotNull String fullText) {
-		LOG.info("[P3Context] getUseContextType: element='" + element.getText() + "', type=" +
-				(element.getNode() != null ? element.getNode().getElementType() : "null"));
-
 		// Сначала проверяем ^use[] — ищем KW_USE токен слева (PSI-based)
 		boolean afterKwUse = isAfterKwUse(element);
-		LOG.info("[P3Context] isAfterKwUse = " + afterKwUse);
 
 		if (afterKwUse) {
-			LOG.info("[P3Context] Returning USE_METHOD");
 			return P3UsePathUtils.UseDirectiveType.USE_METHOD;
 		}
 
 		// Потом проверяем @USE директиву через текст (более надёжно)
 		int offset = element.getTextOffset();
 		boolean afterAtUse = isAfterAtUseDirectiveText(fullText, offset);
-		LOG.info("[P3Context] isAfterAtUseDirectiveText (offset=" + offset + ") = " + afterAtUse);
 
 		if (afterAtUse) {
-			LOG.info("[P3Context] Returning USE_DIRECTIVE");
 			return P3UsePathUtils.UseDirectiveType.USE_DIRECTIVE;
 		}
 
-		LOG.info("[P3Context] Returning null (not in use context)");
 		return null;
 	}
 
@@ -104,19 +93,14 @@ public final class P3UseContextUtils {
 	 * Обходит siblings влево пока не найдёт KW_USE или не достигнет границы.
 	 */
 	private static boolean isAfterKwUse(@NotNull PsiElement element) {
-		LOG.info("[P3Context] isAfterKwUse: checking element='" + element.getText() + "'");
 		PsiElement prev = element.getPrevSibling();
 
-		int siblingCount = 0;
 		while (prev != null) {
-			siblingCount++;
 			if (prev.getNode() != null) {
 				IElementType type = prev.getNode().getElementType();
-				LOG.info("[P3Context]   sibling #" + siblingCount + ": type=" + type + ", text='" + prev.getText() + "'");
 
 				// Нашли ^use
 				if (type == Parser3TokenTypes.KW_USE) {
-					LOG.info("[P3Context]   Found KW_USE!");
 					return true;
 				}
 
@@ -125,7 +109,6 @@ public final class P3UseContextUtils {
 						type == Parser3TokenTypes.METHOD ||
 						type == Parser3TokenTypes.DEFINE_METHOD ||
 						type == Parser3TokenTypes.SPECIAL_METHOD) {
-					LOG.info("[P3Context]   Hit boundary: " + type);
 					break;
 				}
 			}
@@ -135,11 +118,9 @@ public final class P3UseContextUtils {
 		// Если исчерпали siblings, пробуем siblings родителя
 		PsiElement parent = element.getParent();
 		if (parent != null && !(parent instanceof PsiFile)) {
-			LOG.info("[P3Context]   No KW_USE in siblings, checking parent: " + parent.getClass().getSimpleName());
 			return isAfterKwUse(parent);
 		}
 
-		LOG.info("[P3Context]   No KW_USE found, returning false");
 		return false;
 	}
 

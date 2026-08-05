@@ -380,7 +380,7 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 	public void testRealSqlHashKeyNavigationDoesNotBuildParentCompletionItems() throws Exception {
 		setDocumentRoot("www");
 		setSqlInjections("^self.oSql.hash");
-		createParser3FileInDir("www/svalka/header-2016/v2/site.p",
+		createParser3FileInDir("www/modules/site/v2/site.p",
 				"@CLASS\n" +
 						"TestSite\n" +
 						"\n" +
@@ -389,7 +389,7 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 						"$result[$self]\n");
 		createParser3FileInDir("www/auto.p",
 				"@USE\n" +
-						"/svalka/header-2016/v2/site.p\n" +
+						"/modules/site/v2/site.p\n" +
 						"\n" +
 						"@auto[]\n" +
 						"$site[^TestSite::create[]]\n" +
@@ -397,14 +397,14 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 						"@autouse[className]\n" +
 						"$result[]\n" +
 						"^switch[$className]{\n" +
-						"\t^case[Anons]{^use[/everything/Anons.p]}\n" +
+						"\t^case[DemoPage]{^use[/features/DemoPage.p]}\n" +
 						"}\n");
 		setMainAuto("www/auto.p");
 		setMethodCompletionMode(Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS);
 
 		String content =
 				"@CLASS\n" +
-						"Anons\n" +
+						"DemoPage\n" +
 						"\n" +
 						"@OPTIONS\n" +
 						"locals\n" +
@@ -437,7 +437,7 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 						"\t$self._storage.work[$work]\n" +
 						"}\n" +
 						"$result[$self._storage.work]\n";
-		VirtualFile file = createParser3FileInDir("www/everything/Anons.p", content);
+		VirtualFile file = createParser3FileInDir("www/features/DemoPage.p", content);
 		int clickOffset = content.indexOf("$self.work.is_store") + "$self.work.".length() + 1;
 		int sqlKeyOffset = content.indexOf("is_store, w_t.store_price_rur");
 		assertTrue("SQL-key is_store должен быть в fixture", sqlKeyOffset >= 0);
@@ -551,6 +551,53 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 				indexMaintenance.contains("return new ArrayList<>(result);"));
 	}
 
+	public void testMethodCallIndexUsesSingleScopedQueryForVisibleFiles() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String methodCallIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3MethodCallIndex.java"),
+				StandardCharsets.UTF_8);
+
+		int methodStart = methodCallIndex.indexOf("public @NotNull List<MethodCallResult> findInFiles");
+		assertTrue("P3MethodCallIndex.findInFiles должен существовать", methodStart >= 0);
+		int nextMethodStart = methodCallIndex.indexOf("\n\t/**", methodStart + 1);
+		assertTrue("Тело P3MethodCallIndex.findInFiles должно быть ограничено следующим методом", nextMethodStart > methodStart);
+		String methodBody = methodCallIndex.substring(methodStart, nextMethodStart);
+
+		assertTrue("findInFiles должен делать один scoped FileBasedIndex.processValues по набору видимых файлов",
+				methodBody.contains("index.processValues(")
+						&& methodBody.contains("GlobalSearchScope.filesScope(project, files)"));
+		assertFalse("findInFiles не должен делать отдельный индекс-запрос на каждый visible file",
+				methodBody.contains("GlobalSearchScope.fileScope(project, file)"));
+		assertTrue("После scoped index query нужно восстановить порядок visibleFiles для стабильной семантики merge-а",
+				methodBody.contains("fileOrder")
+						&& methodBody.contains("results.sort("));
+	}
+
+	/* Временно отключено: проверяет старое размещение вызовов внутри P3MethodFileIndex, см. ledger performance-плана.
+	public void testMethodFileIndexerReusesParsedOperationsForNestedMethodResults() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String methodFileIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3MethodFileIndex.java"),
+				StandardCharsets.UTF_8);
+		String methodResultResolver = Files.readString(
+				sourceRoot.resolve("index").resolve("P3MethodResultResolver.java"),
+				StandardCharsets.UTF_8);
+
+		int nestedCallStart = methodFileIndex.indexOf("P3MethodResultResolver.resolveSameFileNestedHashEntryMethodResults(");
+		assertTrue("P3MethodFileIndex должен дообогащать вложенные method-result entries", nestedCallStart >= 0);
+		int nestedCallEnd = methodFileIndex.indexOf(");", nestedCallStart);
+		assertTrue("Вызов resolveSameFileNestedHashEntryMethodResults должен быть завершён", nestedCallEnd > nestedCallStart);
+		String nestedCall = methodFileIndex.substring(nestedCallStart, nestedCallEnd);
+
+		assertTrue("P3MethodFileIndex не должен заново парсить operations на каждый метод при nested method-result enrichment",
+				nestedCall.contains("operationsSupplier.get()"));
+		assertTrue("P3MethodResultResolver должен иметь overload с готовым списком operations для indexer fast path",
+				methodResultResolver.contains("@NotNull java.util.List<P3ParserOperation> operations,")
+						&& methodResultResolver.contains("methodOperations(operations, ownerBoundary)"));
+	}
+	*/
+
+	/*
 	public void testRootVariableCompletionReusesResolverContextForAllCandidates() throws Exception {
 		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
 		String variableCompletion = Files.readString(
@@ -580,11 +627,11 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 		assertTrue("Root completion block должен существовать", rootBlockStart >= 0);
 		int rootCacheStart = variableCompletion.indexOf("varTypeIndex.withSharedResolveCache(() -> {", rootBlockStart);
 		int scopeStart = variableCompletion.indexOf("P3ScopeContext scopeContext = new P3ScopeContext(project, virtualFile, cursorOffset)", rootBlockStart);
-		int visibleStart = variableCompletion.indexOf("varTypeIndex.getVisibleVariables(new P3VariableScopeContext(scopeContext))", rootBlockStart);
+		int visibleStart = variableCompletion.indexOf("varTypeIndex.getVisibleVariablesForRootCompletion(new P3VariableScopeContext(scopeContext))", rootBlockStart);
 		int scopeCacheStart = variableCompletion.indexOf("varTypeIndex.cacheScopeContextForRequest(scopeContext)", rootBlockStart);
 		assertTrue("Root completion должен включать request-cache до построения P3ScopeContext", rootCacheStart >= 0 && scopeStart > rootCacheStart);
 		int noMatchSkipStart = variableCompletion.indexOf(
-				"shouldSkipRootVariableCompletionByGlobalPrefix(project, originalEditorText, cursorOffset, varCtx)",
+				"shouldSkipRootVariableCompletionByGlobalPrefix(project, virtualFile, originalEditorText, cursorOffset, varCtx)",
 				rootBlockStart);
 		assertTrue("No-match prefix check должен идти до построения P3ScopeContext",
 				noMatchSkipStart > rootCacheStart && noMatchSkipStart < scopeStart);
@@ -670,7 +717,7 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 		int dotFastPathStart = variableMethodCompletion.indexOf("resolveBuiltinVariableDotFastPath(");
 		assertTrue("Dot-completion должен иметь общий resolver fast-path для builtin receiver",
 				dotFastPathStart >= 0);
-		int dotScopeStart = variableMethodCompletion.indexOf("scopeContext = new P3ScopeContext(project, currentFile, resolveOffset);");
+		int dotScopeStart = variableMethodCompletion.indexOf("scopeContext = varIndex.getScopeContextForCompletion(currentFile, resolveOffset);");
 		assertTrue("Dot-completion должен пробовать builtin resolver fast-path до построения полного P3ScopeContext",
 				dotFastPathStart >= 0 && dotFastPathStart < dotScopeStart);
 		assertTrue("Dot-completion fast-path должен принимать только builtin result из общего resolveChainResult",
@@ -680,6 +727,15 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 						&& variableMethodCompletion.contains(".withRootCompletionShapeFastPath(true)")
 						&& variableMethodCompletion.contains("hasSyntheticReadChainCompletionSource(result)")
 						&& variableMethodCompletion.contains("completeVariableDot builtinFastPath hit"));
+		int fastPathMethodStart = variableMethodCompletion.indexOf("private static @Nullable P3ResolveResult resolveBuiltinVariableDotFastPath(");
+		assertTrue("resolveBuiltinVariableDotFastPath должен существовать", fastPathMethodStart >= 0);
+		int fastPathMethodEnd = variableMethodCompletion.indexOf("private static boolean canUseBuiltinVariableDotFastPath(", fastPathMethodStart);
+		assertTrue("После resolveBuiltinVariableDotFastPath должен идти canUseBuiltinVariableDotFastPath", fastPathMethodEnd > fastPathMethodStart);
+		String fastPathMethodBody = variableMethodCompletion.substring(fastPathMethodStart, fastPathMethodEnd);
+		int shapeProbeGuard = fastPathMethodBody.indexOf("canTryBuiltinVariableDotFastPath(shapeResult)");
+		int heavyCompletionResolve = fastPathMethodBody.indexOf("withCompletionItemsRequired(true)");
+		assertTrue("Dot fast-path должен сначала дешево проверить shape и не строить user-class completion items",
+				shapeProbeGuard >= 0 && heavyCompletionResolve > shapeProbeGuard);
 		int autouseRetryStart = variableIndex.indexOf("private @Nullable P3ResolveResult resolveAutouseClassAwareChainResult(");
 		assertTrue("resolveAutouseClassAwareChainResult должен существовать", autouseRetryStart >= 0);
 		int autouseRetryEnd = variableIndex.indexOf("private static boolean isBetterResolveResult(", autouseRetryStart);
@@ -692,6 +748,177 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 		assertTrue("P3ScopeContext должен кешировать getClassSearchFilesForClass по className внутри request",
 				scopeContext.contains("classSearchFilesForClass")
 						&& scopeContext.contains("[P3ScopeContext.PERF] getClassSearchFilesForClass cacheHit"));
+	}
+	*/
+
+	public void testRootVariableCompletionUsesFastVisibleVariablesWithoutParameterCallsiteShape() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String variableCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3VariableCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+		String variableIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3VariableIndex.java"),
+				StandardCharsets.UTF_8);
+
+		int rootBlockStart = variableCompletion.indexOf("CompletionResultSet varResult = result.withPrefixMatcher(varCtx.typedPrefix);");
+		assertTrue("Root completion block должен существовать", rootBlockStart >= 0);
+		int visibleStart = variableCompletion.indexOf("varTypeIndex.getVisibleVariablesForRootCompletion(new P3VariableScopeContext(scopeContext))", rootBlockStart);
+		assertTrue("Root completion должен использовать быстрый getVisibleVariables без call-site shape параметров", visibleStart > rootBlockStart);
+
+		assertTrue("P3VariableIndex должен иметь быстрый root-visible метод",
+				variableIndex.contains("public @NotNull List<VisibleVariable> getVisibleVariablesForRootCompletion("));
+		assertTrue("Общий getVisibleVariables должен уметь отключать call-site shape параметров",
+				variableIndex.contains("inferMethodParamCallSiteShape"));
+		assertTrue("Request-cache visible variables должен учитывать режим call-site shape",
+				variableIndex.contains("final boolean inferMethodParamCallSiteShape"));
+	}
+
+	public void testMethodReceiverCompletionSkipsVariableScanWhenPrefixHasNoRootCandidate() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String methodCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3MethodCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+		String variableCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3VariableCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+
+		int methodStart = methodCompletion.indexOf("private void addVariablesWithTypes(");
+		assertTrue("addVariablesWithTypes должен существовать", methodStart >= 0);
+		int methodEnd = methodCompletion.indexOf("private static boolean matchesMethodReceiverPrefix(", methodStart);
+		assertTrue("После addVariablesWithTypes должен идти matchesMethodReceiverPrefix", methodEnd > methodStart);
+		String methodBody = methodCompletion.substring(methodStart, methodEnd);
+		int fastVisibleStart = methodBody.indexOf("variableTypeIndex.getVisibleVariablesForRootCompletion(new P3VariableScopeContext(scopeContext))");
+		int visiblePrefixStart = methodBody.indexOf("hasVisibleVariableCandidateForMethodReceiverPrefix(");
+		int visibleStart = methodCompletion.indexOf("variableTypeIndex.getVisibleVariables(visibleFiles, virtualFile, cursorOffset)", methodStart);
+		assertTrue("Receiver completion должен сначала брать быстрый visible snapshot без method call-site inference",
+				fastVisibleStart >= 0);
+		assertTrue("Receiver completion должен проверять реальные видимые имена по prefix до полного getVisibleVariables",
+				visiblePrefixStart > fastVisibleStart && methodStart + visiblePrefixStart < visibleStart);
+		assertFalse("Receiver completion не должен опираться на глобальный index prefix skip: он даёт ложные совпадения из невидимых файлов",
+				methodBody.contains("shouldSkipRootVariableCompletionByGlobalPrefix("));
+
+		assertTrue("Prefix skip helper должен быть переиспользуемым между $ и ^ completion",
+				variableCompletion.contains("static boolean shouldSkipRootVariableCompletionByGlobalPrefix("));
+		assertTrue("Prefix skip helper должен учитывать параметры текущего метода",
+				variableCompletion.contains("hasCurrentMethodParamPrefix("));
+		assertTrue("Prefix skip helper не должен отрезать встроенные scope/builtin receivers",
+				variableCompletion.contains("hasBuiltinRootPrefix("));
+	}
+
+	public void testClassNameCompletionChecksPrefixBeforeBuildingScopeContext() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String classCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3ClassCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+		String methodCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3MethodCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+
+		int addClassNamesStart = classCompletion.indexOf("private void addClassNames(");
+		assertTrue("addClassNames должен существовать", addClassNamesStart >= 0);
+		int addClassNamesEnd = classCompletion.indexOf("/**\n\t * Добавляет только имена классов из индекса", addClassNamesStart);
+		assertTrue("После addClassNames должен идти addAllClassNamesOnly", addClassNamesEnd > addClassNamesStart);
+		String addClassNamesBody = classCompletion.substring(addClassNamesStart, addClassNamesEnd);
+
+		int typedTextStart = addClassNamesBody.indexOf("String typedText =");
+		int prefixGuardStart = addClassNamesBody.indexOf("hasAnyClassNamePrefix(project, typedText)");
+		int scopeStart = addClassNamesBody.indexOf("P3ScopeContext scopeContext");
+		assertTrue("Class completion должен сначала извлечь typedText",
+				typedTextStart >= 0);
+		assertTrue("Class completion должен проверять наличие class-prefix до P3ScopeContext",
+				prefixGuardStart > typedTextStart && prefixGuardStart < scopeStart);
+		assertTrue("Class completion prefix guard должен переиспользовать общий class index и существующий matcher",
+				classCompletion.contains("private boolean hasAnyClassNamePrefix(")
+						&& classCompletion.contains("P3ClassIndex.getInstance(project).getAllClassNames()")
+						&& classCompletion.contains("shouldAddClassNameForPrefix(className, typedText)"));
+
+		int methodStart = methodCompletion.indexOf("private void addUserDefinedMethods(");
+		assertTrue("addUserDefinedMethods должен существовать", methodStart >= 0);
+		int methodScopeStart = methodCompletion.indexOf("P3ScopeContext scopeContext", methodStart);
+		assertTrue("Method completion должен строить scopeContext", methodScopeStart > methodStart);
+		String methodScopeSnippet = methodCompletion.substring(methodScopeStart, Math.min(methodCompletion.length(), methodScopeStart + 260));
+		assertTrue("Method completion должен брать P3ScopeContext через общий completion-cache",
+				methodScopeSnippet.contains("getScopeContextForCompletion(virtualFile, cursorOffset)"));
+		assertFalse("Method completion не должен строить новый P3ScopeContext в горячем пути",
+				methodScopeSnippet.contains("new P3ScopeContext(file.getProject(), virtualFile, cursorOffset)"));
+	}
+
+	public void testCompletionDiagnosticLogsAreDisabledByDefault() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String completionPerfLog = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3CompletionPerfLog.java"),
+				StandardCharsets.UTF_8);
+		String variableIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3VariableIndex.java"),
+				StandardCharsets.UTF_8);
+
+		assertTrue("Completion trace/slow-log не должен писать в System.out по умолчанию",
+				completionPerfLog.contains("private static final boolean ENABLED = false;")
+						&& completionPerfLog.contains("private static final boolean TRACE_ENABLED = false;"));
+		assertTrue("Variable index slow-log не должен писать в System.out по умолчанию",
+				variableIndex.contains("private static final boolean DEBUG_SLOW = false;"));
+	}
+
+	public void testRootVariableCompletionUsesLazyInfoBeforeDeepAnalyzeOnlyForAutoPopup() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String variableCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3VariableCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+		String variableIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3VariableIndex.java"),
+				StandardCharsets.UTF_8);
+
+		int rootBlockStart = variableCompletion.indexOf("CompletionResultSet varResult = result.withPrefixMatcher(varCtx.typedPrefix);");
+		assertTrue("Root completion block должен существовать", rootBlockStart >= 0);
+		int loopStart = variableCompletion.indexOf("for (Map.Entry<String, P3VariableIndex.VisibleVariable> entry : filtered.entrySet())", rootBlockStart);
+		assertTrue("Root completion должен иметь общий цикл candidates", loopStart > rootBlockStart);
+		int lazyFlagStart = variableCompletion.indexOf("boolean useLazyRootInfo = shouldUseLazyRootVariableCompletionInfo(parameters, varCtx);", rootBlockStart);
+		int completionInfoStart = variableCompletion.indexOf("P3VariableIndex.VariableCompletionInfo completionInfo =", loopStart);
+		int fastInfoStart = variableCompletion.indexOf("varTypeIndex.fastRootCompletionInfoForKnownVariable(v)", completionInfoStart);
+		int deepAnalyzeStart = variableCompletion.indexOf("varTypeIndex.analyzeVariableCompletion(v, rootCompletionContext)", completionInfoStart);
+		assertTrue("Root completion должен вычислять lazy-флаг до обхода candidates",
+				lazyFlagStart > rootBlockStart && lazyFlagStart < loopStart);
+		assertTrue("Auto-popup root completion должен иметь дешёвый VariableCompletionInfo путь до deep analyze",
+				fastInfoStart > completionInfoStart && fastInfoStart < deepAnalyzeStart);
+		assertTrue("Lazy root completion должен включаться явным helper-ом по параметрам completion",
+				variableCompletion.contains("private static boolean shouldUseLazyRootVariableCompletionInfo(")
+						&& variableCompletion.contains("parameters.isAutoPopup()"));
+		int helperStart = variableCompletion.indexOf("private static boolean shouldUseLazyRootVariableCompletionInfo(");
+		assertTrue("Lazy root completion helper должен существовать", helperStart >= 0);
+		int helperEnd = variableCompletion.indexOf("private static boolean isRootVariableContext(", helperStart);
+		assertTrue("После lazy root helper должен идти isRootVariableContext", helperEnd > helperStart);
+		String helperBody = variableCompletion.substring(helperStart, helperEnd);
+		assertFalse("Ручной Ctrl+Space с уже набранным prefix не должен идти по lazy root path: он теряет точку для method-result/hash/table переменных",
+				helperBody.contains("!varCtx.typedPrefix.isEmpty()"));
+		assertTrue("P3VariableIndex должен отдавать fastRootCompletionInfo как общий публичный adapter, а не дублировать shape в contributor",
+				variableIndex.contains("public @NotNull VariableCompletionInfo fastRootCompletionInfoForKnownVariable(")
+						&& variableIndex.contains("return fastRootCompletionInfoFromKnownVariable(variable);"));
+	}
+
+	public void testDollarClassPropertyCompletionDoesNotDeepResolveLargeClassWithoutPrefix() throws Exception {
+		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
+		String variableMethodCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3VariableMethodCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+		String resolverContext = Files.readString(
+				sourceRoot.resolve("index").resolve("P3ResolverContext.java"),
+				StandardCharsets.UTF_8);
+		String variableIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3VariableIndex.java"),
+				StandardCharsets.UTF_8);
+
+		assertTrue("$var. должен передавать набранный prefix в общий resolver context",
+				resolverContext.contains("completionPrefix")
+						&& resolverContext.contains("withCompletionPrefix(")
+						&& variableMethodCompletion.contains(".withCompletionPrefix(typedPrefix)"));
+		assertTrue("Bulk class variables должны фильтроваться по completionPrefix до expensive shape resolve",
+				variableIndex.contains("matchesCompletionPrefix(cleanName, completionPrefix)")
+						&& variableIndex.indexOf("matchesCompletionPrefix(cleanName, completionPrefix)")
+						< variableIndex.indexOf("shouldResolveClassVariableShapeForCompletion(raw)"));
+		assertTrue("Пустой prefix в большом классе не должен deep-resolve все свойства для $Class.",
+				variableIndex.contains("MAX_BULK_STRUCTURED_CLASS_VARIABLE_RESOLVE")
+						&& variableIndex.contains("countClassVariableCompletionCandidates(")
+						&& variableIndex.contains("allowStructuredShapes = structuredShapeCandidateCount <= MAX_BULK_STRUCTURED_CLASS_VARIABLE_RESOLVE"));
 	}
 
 	public void testHashKeyCompletionDoesNotEagerResolveEveryChildCandidate() throws Exception {

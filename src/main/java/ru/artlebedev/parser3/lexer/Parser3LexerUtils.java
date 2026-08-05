@@ -71,11 +71,31 @@ public final class Parser3LexerUtils {
 			char openCh,
 			char closeCh
 	) {
+		return findMatchingBracket(text, openPos, limit, openCh, closeCh, false);
+	}
+
+	static int findMatchingCodeBrace(@NotNull CharSequence text, int openPos, int limit) {
+		return findMatchingBracket(text, openPos, limit, '{', '}', true);
+	}
+
+	static int findMatchingCodeSquareBracket(@NotNull CharSequence text, int openPos, int limit) {
+		return findMatchingBracket(text, openPos, limit, '[', ']', true);
+	}
+
+	private static int findMatchingBracket(
+			@NotNull CharSequence text,
+			int openPos,
+			int limit,
+			char openCh,
+			char closeCh,
+			boolean quotesOnlyInsideExpressions
+	) {
 		int length = text.length();
 		if (openPos < 0 || openPos >= length) {
 			return -1;
 		}
 		int depth = 0;
+		int expressionDepth = 0;
 		boolean inSingleQuote = false;
 		boolean inDoubleQuote = false;
 
@@ -87,19 +107,33 @@ public final class Parser3LexerUtils {
 				continue;
 			}
 
-			// Отслеживаем кавычки
-			if (c == '\'' && !inDoubleQuote) {
-				inSingleQuote = !inSingleQuote;
-				continue;
-			}
-			if (c == '"' && !inSingleQuote) {
-				inDoubleQuote = !inDoubleQuote;
-				continue;
+			boolean quoteContext = !quotesOnlyInsideExpressions || expressionDepth > 0;
+			if (quoteContext) {
+				if (c == '\'' && !inDoubleQuote) {
+					inSingleQuote = !inSingleQuote;
+					continue;
+				}
+				if (c == '"' && !inSingleQuote) {
+					inDoubleQuote = !inDoubleQuote;
+					continue;
+				}
 			}
 
 			// Внутри строки скобки не считаем
 			if (inSingleQuote || inDoubleQuote) {
 				continue;
+			}
+
+			if (quotesOnlyInsideExpressions) {
+				if (c == '(') {
+					expressionDepth++;
+				} else if (c == ')' && expressionDepth > 0) {
+					expressionDepth--;
+					if (expressionDepth == 0) {
+						inSingleQuote = false;
+						inDoubleQuote = false;
+					}
+				}
 			}
 
 			if (openCh == '(' && closeCh == ')' && c == '#' && depth > 0) {

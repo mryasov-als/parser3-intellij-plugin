@@ -43,20 +43,26 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 		public final int offset;       // offset в файле
 		public final boolean inComment; // true если use находится в комментарии
 		public final boolean replace;  // true для ^use[path; $.replace(true)]
+		public final boolean main;     // true для ^use[path; $.main(true)]
 
 		public UseInfo(String fullPath, int offset) {
-			this(fullPath, offset, false, false);
+			this(fullPath, offset, false, false, false);
 		}
 
 		public UseInfo(String fullPath, int offset, boolean inComment) {
-			this(fullPath, offset, inComment, false);
+			this(fullPath, offset, inComment, false, false);
 		}
 
 		public UseInfo(String fullPath, int offset, boolean inComment, boolean replace) {
+			this(fullPath, offset, inComment, replace, false);
+		}
+
+		public UseInfo(String fullPath, int offset, boolean inComment, boolean replace, boolean main) {
 			this.fullPath = fullPath;
 			this.offset = offset;
 			this.inComment = inComment;
 			this.replace = replace;
+			this.main = main;
 		}
 
 		@Override
@@ -67,12 +73,13 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 			return offset == useInfo.offset &&
 					inComment == useInfo.inComment &&
 					replace == useInfo.replace &&
+					main == useInfo.main &&
 					java.util.Objects.equals(fullPath, useInfo.fullPath);
 		}
 
 		@Override
 		public int hashCode() {
-			return java.util.Objects.hash(fullPath, offset, inComment, replace);
+			return java.util.Objects.hash(fullPath, offset, inComment, replace, main);
 		}
 	}
 
@@ -84,6 +91,11 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 
 	private static final Pattern USE_REPLACE_OPTION_PATTERN = Pattern.compile(
 			"\\$\\.replace\\s*\\(\\s*true\\s*\\)",
+			Pattern.CASE_INSENSITIVE
+	);
+
+	private static final Pattern USE_MAIN_OPTION_PATTERN = Pattern.compile(
+			"\\$\\.main\\s*\\(\\s*(true|\\d+)\\s*\\)",
 			Pattern.CASE_INSENSITIVE
 	);
 
@@ -126,87 +138,125 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 	@Override
 	public @NotNull DataIndexer<String, List<UseInfo>, FileContent> getIndexer() {
 		return inputData -> {
-			Map<String, List<UseInfo>> result = new HashMap<>();
-
 			try {
 				String text = inputData.getContentAsText().toString();
-
-				// Бинарный файл — не индексируем
-				if (P3VariableFileIndex.isBinaryContent(text)) return result;
-
-				// Ищем ^use[path] — в том числе в комментариях (для переименования файлов)
-				Matcher useMethodMatcher = USE_METHOD_PATTERN.matcher(text);
-				while (useMethodMatcher.find()) {
-					String path = useMethodMatcher.group(1).trim();
-					path = normalizePath(path);
-					if (!path.isEmpty()) {
-						String fileName = extractFileName(path);
-						int offset = useMethodMatcher.start(1);
-						boolean inComment = ru.artlebedev.parser3.utils.Parser3ClassUtils
-								.isOffsetInComment(text, useMethodMatcher.start());
-						boolean replace = useMethodMatcher.group(2) != null
-								&& USE_REPLACE_OPTION_PATTERN.matcher(useMethodMatcher.group(2)).find();
-
-						result.computeIfAbsent(fileName, k -> new ArrayList<>())
-								.add(new UseInfo(path, offset, inComment, replace));
-					}
-				}
-
-				// Ищем @USE path (однострочный формат: @USE path)
-				Matcher singleLineMatcher = USE_DIRECTIVE_SINGLE_LINE.matcher(text);
-				while (singleLineMatcher.find()) {
-					String path = singleLineMatcher.group(1).trim();
-					path = normalizePath(path);
-					if (!path.isEmpty() && looksLikeFilePath(path)) {
-						String fileName = extractFileName(path);
-						int offset = singleLineMatcher.start(1);
-
-						result.computeIfAbsent(fileName, k -> new ArrayList<>())
-								.add(new UseInfo(path, offset));
-					}
-				}
-
-				// Ищем @USE с путями на следующих строках (многострочный формат)
-				Matcher blockMatcher = USE_DIRECTIVE_BLOCK.matcher(text);
-				while (blockMatcher.find()) {
-					String pathsBlock = blockMatcher.group(1);
-					int blockStart = blockMatcher.start(1);
-
-					// Извлекаем каждый путь из блока
-					Matcher pathMatcher = PATH_LINE_PATTERN.matcher(pathsBlock);
-					while (pathMatcher.find()) {
-						boolean isCommented = "#".equals(pathMatcher.group(1));
-						String rawLine = pathMatcher.group(2).trim();
-
-						// Проверяем ^rem{path} — извлекаем путь изнутри
-						Matcher remMatcher = REM_PATH_PATTERN.matcher(rawLine);
-						if (remMatcher.find()) {
-							// Это ^rem{path} — содержимое может быть путём или другим комментарием
-							String remContent = remMatcher.group(1).trim();
-							// Внутри ^rem может быть ещё ^rem, #, ^use[] — разбираем рекурсивно
-							indexRemContent(remContent, blockStart + pathMatcher.start(2) + remMatcher.start(1), result);
-							continue;
-						}
-
-						String path = normalizePath(rawLine);
-						if (!path.isEmpty() && looksLikeFilePath(path)) {
-							String fileName = extractFileName(path);
-							int offset = blockStart + pathMatcher.start(2);
-
-							result.computeIfAbsent(fileName, k -> new ArrayList<>())
-									.add(new UseInfo(path, offset, isCommented));
-						}
-					}
-				}
-
-
+				return indexText(text);
 			} catch (Exception e) {
 				P3IndexExceptionUtil.rethrowIfControlFlow(e);
 				LOG.error("[Parser3Index] Error indexing uses in file: " + inputData.getFileName(), e);
+				return new HashMap<>();
 			}
-
-			return result;
 		};
+	}
+
+	private static @NotNull Map<String, List<UseInfo>> indexText(@NotNull String text) {
+		Map<String, List<UseInfo>> result = new HashMap<>();
+
+		// Бинарный файл — не индексируем
+		if (P3VariableFileIndex.isBinaryContent(text)) return result;
+
+		// Ищем ^use[path] — в том числе в комментариях (для переименования файлов)
+		Matcher useMethodMatcher = USE_METHOD_PATTERN.matcher(text);
+		while (useMethodMatcher.find()) {
+			String path = normalizePath(useMethodMatcher.group(1).trim());
+			if (!path.isEmpty()) {
+				String fileName = extractFileName(path);
+				int offset = useMethodMatcher.start(1);
+				boolean inComment = ru.artlebedev.parser3.utils.Parser3ClassUtils
+						.isOffsetInComment(text, useMethodMatcher.start());
+				boolean replace = useMethodMatcher.group(2) != null
+						&& USE_REPLACE_OPTION_PATTERN.matcher(useMethodMatcher.group(2)).find();
+				boolean main = useMethodMatcher.group(2) != null
+						&& hasTrueMainOption(useMethodMatcher.group(2));
+
+				result.computeIfAbsent(fileName, key -> new ArrayList<>())
+						.add(new UseInfo(path, offset, inComment, replace, main));
+			}
+		}
+
+		// Ищем @USE path (однострочный формат: @USE path)
+		Matcher singleLineMatcher = USE_DIRECTIVE_SINGLE_LINE.matcher(text);
+		while (singleLineMatcher.find()) {
+			String path = normalizePath(singleLineMatcher.group(1).trim());
+			if (!path.isEmpty() && looksLikeFilePath(path)) {
+				String fileName = extractFileName(path);
+				int offset = singleLineMatcher.start(1);
+				result.computeIfAbsent(fileName, key -> new ArrayList<>())
+						.add(new UseInfo(path, offset));
+			}
+		}
+
+		// Ищем @USE с путями на следующих строках (многострочный формат)
+		Matcher blockMatcher = USE_DIRECTIVE_BLOCK.matcher(text);
+		while (blockMatcher.find()) {
+			String pathsBlock = blockMatcher.group(1);
+			int blockStart = blockMatcher.start(1);
+			Matcher pathMatcher = PATH_LINE_PATTERN.matcher(pathsBlock);
+			while (pathMatcher.find()) {
+				boolean isCommented = "#".equals(pathMatcher.group(1));
+				String rawLine = pathMatcher.group(2).trim();
+				Matcher remMatcher = REM_PATH_PATTERN.matcher(rawLine);
+				if (remMatcher.find()) {
+					String remContent = remMatcher.group(1).trim();
+					indexRemContent(remContent,
+							blockStart + pathMatcher.start(2) + remMatcher.start(1), result);
+					continue;
+				}
+
+				String path = normalizePath(rawLine);
+				if (!path.isEmpty() && looksLikeFilePath(path)) {
+					String fileName = extractFileName(path);
+					int offset = blockStart + pathMatcher.start(2);
+					result.computeIfAbsent(fileName, key -> new ArrayList<>())
+							.add(new UseInfo(path, offset, isCommented));
+				}
+			}
+		}
+
+		return result;
+	}
+
+	/**
+	 * Разбирает USE из актуального текста без ожидания обновления FileBasedIndex.
+	 */
+	public static @NotNull List<UseInfo> parseUseInfosFromText(
+			@NotNull String text,
+			boolean excludeComments
+	) {
+		List<UseInfo> result = new ArrayList<>();
+		for (List<UseInfo> infos : indexText(text).values()) {
+			for (UseInfo info : infos) {
+				if (!excludeComments || !info.inComment) {
+					result.add(info);
+				}
+			}
+		}
+		result.sort(java.util.Comparator.comparingInt(info -> info.offset));
+		return result;
+	}
+
+	/**
+	 * Возвращает USE из несохранённого документа или из готового индекса.
+	 */
+	public static @NotNull List<UseInfo> getUseInfosSmart(
+			@NotNull com.intellij.openapi.vfs.VirtualFile file,
+			@NotNull com.intellij.openapi.project.Project project,
+			boolean excludeComments
+	) {
+		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
+				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
+		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
+			return parseUseInfosFromText(document.getText(), excludeComments);
+		}
+		if (excludeComments) return getUseInfosExcludingComments(file, project);
+
+		List<UseInfo> result = new ArrayList<>();
+		Map<String, List<UseInfo>> fileData = FileBasedIndex.getInstance()
+				.getFileData(NAME, file, project);
+		for (List<UseInfo> infos : fileData.values()) result.addAll(infos);
+		result.sort(java.util.Comparator.comparingInt(info -> info.offset));
+		return result;
 	}
 
 	/**
@@ -273,6 +323,22 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 		return path.contains(".") || path.contains("/") || path.startsWith(".");
 	}
 
+	private static boolean hasTrueMainOption(@NotNull String options) {
+		Matcher matcher = USE_MAIN_OPTION_PATTERN.matcher(options);
+		while (matcher.find()) {
+			String value = matcher.group(1);
+			if ("true".equalsIgnoreCase(value)) {
+				return true;
+			}
+			for (int i = 0; i < value.length(); i++) {
+				if (value.charAt(i) != '0') {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * Извлекает имя файла из пути (последний компонент)
 	 */
@@ -319,6 +385,7 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 					out.writeInt(info.offset);
 					out.writeBoolean(info.inComment);
 					out.writeBoolean(info.replace);
+					out.writeBoolean(info.main);
 				}
 			}
 
@@ -331,7 +398,8 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 					int offset = in.readInt();
 					boolean inComment = in.readBoolean();
 					boolean replace = in.readBoolean();
-					result.add(new UseInfo(path, offset, inComment, replace));
+					boolean main = in.readBoolean();
+					result.add(new UseInfo(path, offset, inComment, replace, main));
 				}
 				return result;
 			}
@@ -340,7 +408,7 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 
 	@Override
 	public int getVersion() {
-		return 12; // v12: принудительный bootstrap перестройки после установки плагина
+		return 13; // v13: индексирует опцию $.main(true) у ^use[]
 	}
 
 	@Override

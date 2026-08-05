@@ -14,6 +14,7 @@ import ru.artlebedev.parser3.Parser3Language;
 import ru.artlebedev.parser3.Parser3TokenTypes;
 import ru.artlebedev.parser3.icons.Parser3Icons;
 import ru.artlebedev.parser3.index.P3ClassIndex;
+import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
@@ -73,7 +74,8 @@ public class P3BaseCompletionContributor extends CompletionContributor {
 			}
 
 			Set<String> addedNames = new HashSet<>();
-			P3ScopeContext scopeContext = new P3ScopeContext(project, currentVFile, parameters.getOffset());
+			P3ScopeContext scopeContext = P3VariableIndex.getInstance(project)
+					.getScopeContextForCompletion(currentVFile, parameters.getOffset());
 			if (!scopeContext.isAllMethodsMode() && !scopeContext.hasAutouse()) {
 				// Только классы из видимых файлов (подключённых через use)
 				List<VirtualFile> visibleFiles = scopeContext.getClassSearchFiles();

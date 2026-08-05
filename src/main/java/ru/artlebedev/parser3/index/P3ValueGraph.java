@@ -13,20 +13,25 @@ import java.util.Objects;
  * Граф runtime-значений Parser3, построенный из operation model.
  */
 public final class P3ValueGraph {
+	private final int resolutionOffset;
 	private final @NotNull Map<String, String> iteratorValueReceivers = new LinkedHashMap<>();
 	private final @NotNull Map<String, P3ValueId> iteratorValueIds = new LinkedHashMap<>();
 	private final @NotNull Map<String, List<IteratorBinding>> iteratorBindingsByContext = new LinkedHashMap<>();
-	private final @NotNull List<AliasBinding> aliasBindings = new java.util.ArrayList<>();
+	private final @NotNull Map<AliasBindingKey, AliasBinding> aliasBindings =
+			new LinkedHashMap<>();
 	private final @NotNull Map<String, List<OwnerContext>> rootWriteContextsByExpression = new LinkedHashMap<>();
 	private final @NotNull Map<String, CopySource> copySourceByTarget = new LinkedHashMap<>();
 	private final @NotNull Map<String, P3ValueId> valueIdsByExpression = new LinkedHashMap<>();
 	private final @NotNull Map<P3ValueId, ValueShape> shapesByValueId = new LinkedHashMap<>();
+	private final @NotNull Map<P3ValueId, P3ResolvedShape> resolvedShapesByValueId =
+			new LinkedHashMap<>();
 
-	private P3ValueGraph() {
+	private P3ValueGraph(int resolutionOffset) {
+		this.resolutionOffset = resolutionOffset;
 	}
 
 	public static @NotNull P3ValueGraph fromOperations(@NotNull List<P3ParserOperation> operations) {
-		P3ValueGraph graph = new P3ValueGraph();
+		P3ValueGraph graph = new P3ValueGraph(Integer.MAX_VALUE);
 		for (P3ParserOperation operation : operations) {
 			graph.apply(operation);
 		}
@@ -37,7 +42,18 @@ public final class P3ValueGraph {
 			@NotNull List<P3ParserOperation> operations,
 			@NotNull List<P3VariableOccurrence> occurrences
 	) {
-		P3ValueGraph graph = fromOperations(operations);
+		return fromOperations(operations, occurrences, Integer.MAX_VALUE);
+	}
+
+	public static @NotNull P3ValueGraph fromOperations(
+			@NotNull List<P3ParserOperation> operations,
+			@NotNull List<P3VariableOccurrence> occurrences,
+			int resolutionOffset
+	) {
+		P3ValueGraph graph = new P3ValueGraph(resolutionOffset);
+		for (P3ParserOperation operation : operations) {
+			graph.apply(operation);
+		}
 		for (P3VariableOccurrence occurrence : occurrences) {
 			graph.applyOccurrenceShape(occurrence);
 		}
@@ -52,6 +68,10 @@ public final class P3ValueGraph {
 
 	public @NotNull ValueShape valueShape(@NotNull String expression) {
 		return shapesByValueId.getOrDefault(valueId(expression), ValueShape.empty());
+	}
+
+	public @NotNull P3ResolvedShape valueResolvedShape(@NotNull String expression) {
+		return resolvedShape(valueId(expression));
 	}
 
 	public @NotNull ValueShape elementShape(
@@ -71,6 +91,32 @@ public final class P3ValueGraph {
 		P3ValueId valueId = selectedIteratorValueId(iteratorContextKey(ownerClass, ownerMethod, valueName));
 		if (valueId == null) return ValueShape.empty();
 		return shapesByValueId.getOrDefault(valueId, ValueShape.empty());
+	}
+
+	public @NotNull P3ResolvedShape iteratorResolvedShape(
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			@NotNull String valueName
+	) {
+		P3ValueId valueId = selectedIteratorValueId(
+				iteratorContextKey(ownerClass, ownerMethod, valueName));
+		return valueId != null
+				? resolvedShape(valueId)
+				: unknownResolvedShape();
+	}
+
+	public @NotNull P3ResolvedShape iteratorResolvedShape(
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			@NotNull String valueName,
+			int bindingOffset
+	) {
+		P3ValueId valueId = selectedIteratorValueId(
+				iteratorContextKey(ownerClass, ownerMethod, valueName),
+				bindingOffset);
+		return valueId != null
+				? resolvedShape(valueId)
+				: unknownResolvedShape();
 	}
 
 	public @NotNull ValueShape iteratorValueShape(
@@ -152,8 +198,16 @@ public final class P3ValueGraph {
 			@Nullable String ownerMethod,
 			boolean ownerMethodHasLocals
 	) {
+		String receiver = canonicalReceiverExpression(
+				expression,
+				ownerClass,
+				ownerMethodHasLocals);
+		P3ValueId aliasValueId = exactAliasValueId(receiver, ownerClass, ownerMethod);
+		if (aliasValueId != null) return aliasValueId;
+		P3ValueId directValueId = valueIdsByExpression.get(receiver);
+		if (directValueId != null) return directValueId;
 		String canonical = canonicalAliasExpression(
-				canonicalReceiverExpression(expression, ownerClass, ownerMethodHasLocals),
+				receiver,
 				ownerClass,
 				ownerMethod);
 		return valueIdsByExpression.computeIfAbsent(canonical, P3ValueGraph::newExpressionValueId);
@@ -197,7 +251,7 @@ public final class P3ValueGraph {
 		String rootSegment = occurrence.segments.get(0);
 		P3ValueId iteratorValueId = selectedIteratorValueId(
 				iteratorContextKey(occurrence.ownerClass, occurrence.ownerMethod, rootSegment),
-				occurrence.offset);
+				occurrence.bindingOffset);
 		if (iteratorValueId != null) {
 			shapesByValueId.computeIfAbsent(iteratorValueId, ignored -> new ValueShape())
 					.addResolvedPath(
@@ -224,16 +278,21 @@ public final class P3ValueGraph {
 	}
 
 	private void applyRootOccurrenceShape(@NotNull P3VariableOccurrence occurrence) {
-		if (occurrence.shape.hashKeys == null || occurrence.shape.hashKeys.isEmpty()) {
-			return;
-		}
 		String rootSegment = occurrence.segments.get(0);
 		P3ValueId iteratorValueId = selectedIteratorValueId(
 				iteratorContextKey(occurrence.ownerClass, occurrence.ownerMethod, rootSegment),
-				occurrence.offset);
+				occurrence.bindingOffset);
 		if (iteratorValueId != null) {
+			mergeResolvedShape(iteratorValueId, occurrence.shape);
+			if (occurrence.shape.hashKeys == null
+					|| occurrence.shape.hashKeys.isEmpty()) {
+				return;
+			}
 			shapesByValueId.computeIfAbsent(iteratorValueId, ignored -> new ValueShape())
 					.mergeHashKeys(occurrence.shape.hashKeys);
+			return;
+		}
+		if (occurrence.shape.hashKeys == null || occurrence.shape.hashKeys.isEmpty()) {
 			return;
 		}
 
@@ -286,10 +345,32 @@ public final class P3ValueGraph {
 				canonicalReceiverExpression(operation.sourceExpression, operation.ownerClass, false),
 				operation.ownerClass,
 				operation.ownerMethod);
-		P3ValueId sourceId = valueIdsByExpression.computeIfAbsent(source, P3ValueGraph::newExpressionValueId);
-		aliasBindings.add(new AliasBinding(operation.ownerClass, operation.ownerMethod, target, source));
+		P3ValueId sourceId = sourceValueId(
+				operation.sourceExpression,
+				source,
+				operation.ownerClass,
+				operation.ownerMethod,
+				operation.startOffset);
+		Map<String, P3ValueId> sourceDescendants =
+				snapshotDescendantValueIds(source);
+		prepareTargetRebinding(
+				operation.ownerClass,
+				operation.ownerMethod,
+				target);
+		AliasBinding binding = new AliasBinding(
+				operation.ownerClass,
+				operation.ownerMethod,
+				target,
+				source,
+				sourceId);
+		aliasBindings.put(AliasBindingKey.from(binding), binding);
 		valueIdsByExpression.put(target, sourceId);
-		aliasNestedExpressions(target, source, sourceId);
+		aliasNestedExpressions(
+				target,
+				source,
+				sourceId,
+				sourceDescendants);
+		rebindActiveBinding(operation, sourceId);
 	}
 
 	private void registerCopy(@NotNull P3CopyOperation operation) {
@@ -300,18 +381,30 @@ public final class P3ValueGraph {
 						operation.ownerClass,
 						operation.ownerMethod)
 				: "";
+		P3ValueId sourceId = source.isEmpty()
+				? null
+				: sourceValueId(
+						operation.sourceExpression,
+						source,
+						operation.ownerClass,
+						operation.ownerMethod,
+						operation.startOffset);
+		Map<String, P3ValueId> sourceDescendants =
+				snapshotDescendantValueIds(source);
+		prepareTargetRebinding(
+				operation.ownerClass,
+				operation.ownerMethod,
+				target);
 		P3ValueId targetId = newCopyValueId(target, operation.startOffset);
 		valueIdsByExpression.put(target, targetId);
-		if (source.isEmpty()) return;
+		rebindActiveBinding(operation, targetId);
+		if (sourceId == null) return;
 
 		copySourceByTarget.put(target, new CopySource(source, operation.startOffset));
-		P3ValueId sourceId = valueIdsByExpression.computeIfAbsent(source, P3ValueGraph::newExpressionValueId);
 		copyShape(sourceId, targetId);
 		copyElementShape(sourceId, targetId);
-		Map<String, P3ValueId> snapshot = new LinkedHashMap<>(valueIdsByExpression);
-		for (Map.Entry<String, P3ValueId> entry : snapshot.entrySet()) {
+		for (Map.Entry<String, P3ValueId> entry : sourceDescendants.entrySet()) {
 			String expression = entry.getKey();
-			if (!expression.startsWith(source + ".")) continue;
 			String targetExpression = target + expression.substring(source.length());
 			P3ValueId targetExpressionId = newCopyValueId(targetExpression, operation.startOffset);
 			valueIdsByExpression.put(targetExpression, targetExpressionId);
@@ -320,43 +413,250 @@ public final class P3ValueGraph {
 		}
 	}
 
+	private @NotNull P3ValueId sourceValueId(
+			@NotNull String sourceExpression,
+			@NotNull String canonicalSource,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			int sourceOffset
+	) {
+		String receiver = canonicalReceiverExpression(sourceExpression, ownerClass, false);
+		String bindingRoot = plainBindingRoot(sourceExpression);
+		if (bindingRoot != null) {
+			P3ValueId bindingValueId = selectedIteratorValueId(
+					iteratorContextKey(ownerClass, ownerMethod, bindingRoot),
+					sourceOffset);
+			if (bindingValueId != null) return bindingValueId;
+		}
+		P3ValueId aliasValueId = exactAliasValueId(receiver, ownerClass, ownerMethod);
+		if (aliasValueId != null) return aliasValueId;
+		return valueIdsByExpression.computeIfAbsent(
+				canonicalSource,
+				P3ValueGraph::newExpressionValueId);
+	}
+
+	private static @Nullable String plainBindingRoot(@NotNull String sourceExpression) {
+		String source = sourceExpression.trim();
+		if (!source.startsWith("$") || source.length() <= 1) return null;
+		P3VariableAccessExpression expression =
+				P3VariableAccessExpression.parse(source.substring(1));
+		if (expression.segments.size() != 1) return null;
+		String root = expression.root;
+		if (root.isEmpty()
+				|| root.indexOf(':') >= 0
+				|| root.startsWith("self.")) {
+			return null;
+		}
+		return root;
+	}
+
 	private void registerIteratorBinding(@NotNull P3IteratorBindingOperation operation) {
-		if (operation.valueParameterName == null || operation.valueParameterName.isEmpty()) return;
-		String receiverExpression = canonicalReceiverExpression(
-				operation.receiverExpression,
-				operation.ownerClass,
-				operation.ownerMethodHasLocals);
-		P3ValueId receiverValueId = valueId(
+		String receiverExpression = "";
+		P3ValueId receiverValueId = null;
+		if (operation.bindingKind == P3BindingKind.COLLECTION_ITERATOR
+				&& !operation.receiverSegments.isEmpty()) {
+			receiverExpression = canonicalReceiverExpression(
+					operation.receiverExpression,
+					operation.ownerClass,
+					operation.ownerMethodHasLocals);
+			receiverValueId = valueId(
+					receiverExpression,
+					operation.ownerClass,
+					operation.ownerMethod,
+					operation.ownerMethodHasLocals);
+		}
+
+		registerBindingParameter(
+				operation,
+				operation.keyParameterName,
 				receiverExpression,
+				bindingParameterValueId(operation, operation.keyParameterName, true));
+		registerBindingParameter(
+				operation,
+				operation.valueParameterName,
+				receiverExpression,
+				receiverValueId != null
+						? elementValueId(receiverValueId)
+						: bindingParameterValueId(
+								operation,
+								operation.valueParameterName,
+								false));
+	}
+
+	private void registerBindingParameter(
+			@NotNull P3IteratorBindingOperation operation,
+			@Nullable String parameterName,
+			@NotNull String receiverExpression,
+			@NotNull P3ValueId valueId
+	) {
+		if (parameterName == null || parameterName.isEmpty()) return;
+		String contextKey = iteratorContextKey(
 				operation.ownerClass,
 				operation.ownerMethod,
-				operation.ownerMethodHasLocals);
-		P3ValueId iteratorValueId = elementValueId(receiverValueId);
-		String contextKey = iteratorContextKey(operation.ownerClass, operation.ownerMethod, operation.valueParameterName);
-		iteratorValueReceivers.put(contextKey, receiverExpression);
-		iteratorValueIds.put(contextKey, iteratorValueId);
-		iteratorBindingsByContext.computeIfAbsent(contextKey, ignored -> new java.util.ArrayList<>())
-				.add(new IteratorBinding(receiverExpression, iteratorValueId, operation.startOffset));
+				parameterName);
+		if (!receiverExpression.isEmpty()) {
+			iteratorValueReceivers.put(contextKey, receiverExpression);
+		}
+		iteratorValueIds.put(contextKey, valueId);
+		iteratorBindingsByContext.computeIfAbsent(
+						contextKey,
+						ignored -> new java.util.ArrayList<>())
+				.add(new IteratorBinding(
+						receiverExpression,
+						valueId,
+						operation.bindingStartOffset,
+						operation.bindingEndOffset));
+		P3ResolvedShape intrinsicShape =
+				P3ImplicitBindingShapes.valueShape(operation.bindingKind);
+		if (intrinsicShape != null && parameterName.equals(
+				operation.valueParameterName)) {
+			mergeResolvedShape(valueId, intrinsicShape);
+			if (intrinsicShape.hashKeys != null) {
+				shapesByValueId.computeIfAbsent(
+								valueId,
+								ignored -> new ValueShape())
+						.mergeHashKeys(intrinsicShape.hashKeys);
+			}
+		}
+	}
+
+	private static @NotNull P3ValueId bindingParameterValueId(
+			@NotNull P3IteratorBindingOperation operation,
+			@Nullable String parameterName,
+			boolean keyParameter
+	) {
+		String name = parameterName != null ? parameterName : "";
+		return P3ValueId.of(
+				"binding:"
+						+ operation.bindingKind.name().toLowerCase(java.util.Locale.ROOT)
+						+ ":"
+						+ (keyParameter ? "key:" : "value:")
+						+ name
+						+ "@"
+						+ operation.bindingStartOffset);
 	}
 
 	private void applyNestedWrite(@NotNull P3ParserOperation operation) {
-		P3ValueId iteratorValueId = iteratorValueIds.get(
-				iteratorContextKey(operation.ownerClass, operation.ownerMethod, operation.root));
+		P3ValueId iteratorValueId = selectedIteratorValueId(
+				iteratorContextKey(operation.ownerClass, operation.ownerMethod, operation.root),
+				operation.startOffset);
+		if (iteratorValueId == null) {
+			iteratorValueId = exactAliasValueId(
+					canonicalReceiverExpression("$" + operation.root, operation.ownerClass, false),
+					operation.ownerClass,
+					operation.ownerMethod);
+		}
 		if (iteratorValueId == null) {
 			applyDirectNestedWrite(operation);
 			return;
 		}
 
+		String targetExpression = canonicalAliasExpression(
+				canonicalReceiverExpression(
+						operation.expression,
+						operation.ownerClass,
+						false),
+				operation.ownerClass,
+				operation.ownerMethod);
+		prepareTargetRebinding(
+				operation.ownerClass,
+				operation.ownerMethod,
+				targetExpression);
+		P3ValueId assignedValueId = resetAssignedExpressionValue(operation);
 		shapesByValueId.computeIfAbsent(iteratorValueId, ignored -> new ValueShape())
-				.addRealPath(
+				.replaceRealPath(
 						operation.segments.subList(1, operation.segments.size()),
 						operation.segmentOffsets.subList(1, operation.segmentOffsets.size()),
 						operation.startOffset,
 						operationValueShape(operation));
+		if (assignedValueId != null) {
+			synchronizeSharedAliasPath(
+					operation,
+					iteratorValueId,
+					assignedValueId);
+		}
 	}
 
 	private void applyRootWrite(@NotNull P3ParserOperation operation) {
-		resetAssignedExpressionValue(operation);
+		prepareTargetRebinding(
+				operation.ownerClass,
+				operation.ownerMethod,
+				canonicalReceiverExpression(
+						operation.expression,
+						operation.ownerClass,
+						false));
+		P3ValueId valueId = resetAssignedExpressionValue(operation);
+		if (valueId != null) {
+			rebindActiveBinding(operation, valueId);
+		}
+	}
+
+	private void prepareTargetRebinding(
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			@NotNull String target
+	) {
+		aliasBindings.entrySet().removeIf(entry -> {
+			AliasBinding binding = entry.getValue();
+			return Objects.equals(ownerClass, binding.ownerClass)
+					&& Objects.equals(ownerMethod, binding.ownerMethod)
+					&& (binding.target.equals(target)
+							|| binding.target.startsWith(target + "."));
+		});
+		detachCopyTarget(target);
+		valueIdsByExpression.keySet().removeIf(
+				expression -> expression.startsWith(target + "."));
+	}
+
+	private void detachCopyTarget(@NotNull String target) {
+		java.util.Iterator<Map.Entry<String, CopySource>> iterator =
+				copySourceByTarget.entrySet().iterator();
+		while (iterator.hasNext()) {
+			Map.Entry<String, CopySource> entry = iterator.next();
+			String copyTarget = entry.getKey();
+			if (copyTarget.equals(target)
+					|| copyTarget.startsWith(target + ".")) {
+				iterator.remove();
+				continue;
+			}
+			if (target.startsWith(copyTarget + ".")) {
+				entry.getValue().addResetPrefix(
+						target.substring(copyTarget.length()));
+			}
+		}
+	}
+
+	private void synchronizeSharedAliasPath(
+			@NotNull P3ParserOperation operation,
+			@NotNull P3ValueId rootValueId,
+			@NotNull P3ValueId assignedValueId
+	) {
+		String rawRoot = canonicalReceiverExpression(
+				"$" + operation.root,
+				operation.ownerClass,
+				false);
+		String rawTarget = canonicalReceiverExpression(
+				operation.expression,
+				operation.ownerClass,
+				false);
+		if (!rawTarget.startsWith(rawRoot + ".")) {
+			return;
+		}
+		String suffix = rawTarget.substring(rawRoot.length());
+		List<AliasBinding> sharedAliases = new java.util.ArrayList<>();
+		for (AliasBinding binding : aliasBindings.values()) {
+			if (binding.sourceValueId.equals(rootValueId)) {
+				sharedAliases.add(binding);
+			}
+		}
+		for (AliasBinding binding : sharedAliases) {
+			String aliasPath = binding.target + suffix;
+			prepareTargetRebinding(
+					binding.ownerClass,
+					binding.ownerMethod,
+					aliasPath);
+			valueIdsByExpression.put(aliasPath, assignedValueId);
+		}
 	}
 
 	private void registerRootWriteContext(@NotNull P3ParserOperation operation) {
@@ -371,6 +671,17 @@ public final class P3ValueGraph {
 				canonicalReceiverExpression("$" + operation.root, operation.ownerClass, false),
 				operation.ownerClass,
 				operation.ownerMethod);
+		String targetExpression = canonicalAliasExpression(
+				canonicalReceiverExpression(
+						operation.expression,
+						operation.ownerClass,
+						false),
+				operation.ownerClass,
+				operation.ownerMethod);
+		prepareTargetRebinding(
+				operation.ownerClass,
+				operation.ownerMethod,
+				targetExpression);
 		resetAssignedExpressionValue(operation);
 		P3ValueId rootValueId = valueIdsByExpression.computeIfAbsent(rootExpression, P3ValueGraph::newExpressionValueId);
 		shapesByValueId.computeIfAbsent(rootValueId, ignored -> new ValueShape())
@@ -383,8 +694,10 @@ public final class P3ValueGraph {
 		propagateDirectWriteToCopies(operation, rootExpression);
 	}
 
-	private void resetAssignedExpressionValue(@NotNull P3ParserOperation operation) {
-		if (!(operation instanceof P3AssignmentOperation)) return;
+	private @Nullable P3ValueId resetAssignedExpressionValue(
+			@NotNull P3ParserOperation operation
+	) {
+		if (!(operation instanceof P3AssignmentOperation)) return null;
 		String operationExpression = canonicalAliasExpression(
 				canonicalReceiverExpression(operation.expression, operation.ownerClass, false),
 				operation.ownerClass,
@@ -392,6 +705,32 @@ public final class P3ValueGraph {
 		P3ValueId resetValueId = newResetValueId(operationExpression, operation.startOffset);
 		valueIdsByExpression.put(operationExpression, resetValueId);
 		shapesByValueId.put(resetValueId, new ValueShape());
+		return resetValueId;
+	}
+
+	private void rebindActiveBinding(
+			@NotNull P3ParserOperation operation,
+			@NotNull P3ValueId valueId
+	) {
+		if (operation.segments.size() != 1) return;
+		String contextKey = iteratorContextKey(
+				operation.ownerClass,
+				operation.ownerMethod,
+				operation.root);
+		IteratorBinding active = selectedIteratorBinding(
+				contextKey,
+				operation.startOffset);
+		if (active == null) return;
+		IteratorBinding rebound = new IteratorBinding(
+				"",
+				valueId,
+				operation.endOffset,
+				active.bindingEndOffset);
+		iteratorBindingsByContext.computeIfAbsent(
+						contextKey,
+						ignored -> new java.util.ArrayList<>())
+				.add(rebound);
+		iteratorValueIds.put(contextKey, valueId);
 	}
 
 	private void applyDirectNestedExpressionShapes(
@@ -502,8 +841,9 @@ public final class P3ValueGraph {
 	}
 
 	private void applyNestedRead(@NotNull P3ParserOperation operation) {
-		P3ValueId iteratorValueId = iteratorValueIds.get(
-				iteratorContextKey(operation.ownerClass, operation.ownerMethod, operation.root));
+		P3ValueId iteratorValueId = selectedIteratorValueId(
+				iteratorContextKey(operation.ownerClass, operation.ownerMethod, operation.root),
+				operation.startOffset);
 		if (iteratorValueId == null) return;
 
 		shapesByValueId.computeIfAbsent(iteratorValueId, ignored -> new ValueShape())
@@ -517,16 +857,31 @@ public final class P3ValueGraph {
 	private void aliasNestedExpressions(
 			@NotNull String target,
 			@NotNull String source,
-			@NotNull P3ValueId sourceId
+			@NotNull P3ValueId sourceId,
+			@NotNull Map<String, P3ValueId> sourceDescendants
 	) {
 		valueIdsByExpression.put(target, sourceId);
-		Map<String, P3ValueId> snapshot = new LinkedHashMap<>(valueIdsByExpression);
-		for (Map.Entry<String, P3ValueId> entry : snapshot.entrySet()) {
+		for (Map.Entry<String, P3ValueId> entry : sourceDescendants.entrySet()) {
 			String expression = entry.getKey();
-			if (!expression.startsWith(source + ".")) continue;
 			String targetExpression = target + expression.substring(source.length());
 			valueIdsByExpression.put(targetExpression, entry.getValue());
 		}
+	}
+
+	private @NotNull Map<String, P3ValueId> snapshotDescendantValueIds(
+			@NotNull String source
+	) {
+		if (source.isEmpty()) {
+			return Map.of();
+		}
+		Map<String, P3ValueId> result = new LinkedHashMap<>();
+		for (Map.Entry<String, P3ValueId> entry
+				: valueIdsByExpression.entrySet()) {
+			if (entry.getKey().startsWith(source + ".")) {
+				result.put(entry.getKey(), entry.getValue());
+			}
+		}
+		return result;
 	}
 
 	private @NotNull String canonicalAliasExpression(@NotNull String expression) {
@@ -540,7 +895,7 @@ public final class P3ValueGraph {
 	) {
 		String bestTarget = null;
 		String bestSource = null;
-		for (AliasBinding binding : aliasBindings) {
+		for (AliasBinding binding : aliasBindings.values()) {
 			if (!Objects.equals(ownerClass, binding.ownerClass)
 					|| !Objects.equals(ownerMethod, binding.ownerMethod)) {
 				continue;
@@ -564,6 +919,31 @@ public final class P3ValueGraph {
 		return bestSource + expression.substring(bestTarget.length());
 	}
 
+	private @Nullable P3ValueId exactAliasValueId(
+			@NotNull String expression,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod
+	) {
+		AliasBinding exact = aliasBindings.get(new AliasBindingKey(
+				ownerClass,
+				ownerMethod,
+				expression));
+		if (exact != null) return exact.sourceValueId;
+		if (ownerMethod != null) return null;
+		P3ValueId unique = null;
+		for (AliasBinding binding : aliasBindings.values()) {
+			if (!Objects.equals(ownerClass, binding.ownerClass)
+					|| !expression.equals(binding.target)) {
+				continue;
+			}
+			if (unique != null && !unique.equals(binding.sourceValueId)) {
+				return null;
+			}
+			unique = binding.sourceValueId;
+		}
+		return unique;
+	}
+
 	private @Nullable AliasBinding uniqueOwnerMethodAliasBinding(
 			@NotNull String expression,
 			@Nullable String ownerClass
@@ -571,7 +951,7 @@ public final class P3ValueGraph {
 		String bestTarget = null;
 		AliasBinding bestBinding = null;
 		boolean ambiguous = false;
-		for (AliasBinding binding : aliasBindings) {
+		for (AliasBinding binding : aliasBindings.values()) {
 			if (!Objects.equals(ownerClass, binding.ownerClass)) {
 				continue;
 			}
@@ -640,6 +1020,55 @@ public final class P3ValueGraph {
 		if (sourceShape != null) {
 			shapesByValueId.put(targetValueId, sourceShape.copy());
 		}
+		P3ResolvedShape resolvedShape = resolvedShapesByValueId.get(sourceValueId);
+		if (resolvedShape != null) {
+			resolvedShapesByValueId.put(targetValueId, resolvedShape);
+		}
+	}
+
+	private @NotNull P3ResolvedShape resolvedShape(@NotNull P3ValueId valueId) {
+		P3ResolvedShape base = resolvedShapesByValueId.getOrDefault(
+				valueId,
+				unknownResolvedShape());
+		ValueShape valueShape = shapesByValueId.get(valueId);
+		Map<String, P3HashEntry> graphKeys =
+				valueShape != null ? valueShape.toHashKeys(null) : null;
+		if (graphKeys == null || graphKeys.isEmpty()) {
+			return base;
+		}
+		return new P3ResolvedShape(
+				base.className,
+				base.columns,
+				base.columnShape,
+				P3VariableEffectiveShape.mergeHashEntryMaps(
+						base.hashKeys,
+						graphKeys),
+				base.sourceVarKey,
+				base.hashSourceVars,
+				base.methodName,
+				base.targetClassName,
+				base.receiverVarKey,
+				base.dynamicAccess);
+	}
+
+	private void mergeResolvedShape(
+			@NotNull P3ValueId valueId,
+			@NotNull P3ResolvedShape shape
+	) {
+		P3ResolvedShape existing = resolvedShapesByValueId.get(valueId);
+		resolvedShapesByValueId.put(
+				valueId,
+				existing != null
+						? P3ResolvedShape.mergeGuardStub(existing, shape)
+						: shape);
+	}
+
+	private static @NotNull P3ResolvedShape unknownResolvedShape() {
+		return new P3ResolvedShape(
+				P3VariableFileIndex.UNKNOWN_TYPE,
+				null,
+				null,
+				null);
 	}
 
 	private static @NotNull String iteratorContextKey(
@@ -660,14 +1089,11 @@ public final class P3ValueGraph {
 
 	private @Nullable P3ValueId selectedIteratorValueId(@NotNull String contextKey, int bindingOffset) {
 		IteratorBinding binding = selectedIteratorBinding(contextKey, bindingOffset);
-		if (binding != null) return binding.valueId;
-		return selectedIteratorValueId(contextKey);
+		return binding != null ? binding.valueId : null;
 	}
 
 	private @Nullable IteratorBinding selectedIteratorBinding(@NotNull String contextKey) {
-		List<IteratorBinding> bindings = iteratorBindingsByContext.get(contextKey);
-		if (bindings == null || bindings.isEmpty()) return null;
-		return bindings.get(bindings.size() - 1);
+		return selectedIteratorBinding(contextKey, resolutionOffset);
 	}
 
 	private @Nullable IteratorBinding selectedIteratorBinding(@NotNull String contextKey, int bindingOffset) {
@@ -675,8 +1101,8 @@ public final class P3ValueGraph {
 		if (bindings == null || bindings.isEmpty()) return null;
 		IteratorBinding best = null;
 		for (IteratorBinding binding : bindings) {
-			if (binding.receiverResolveOffset > bindingOffset) continue;
-			if (best == null || binding.receiverResolveOffset > best.receiverResolveOffset) {
+			if (!binding.isActiveAt(bindingOffset)) continue;
+			if (best == null || binding.receiverResolveOffset >= best.receiverResolveOffset) {
 				best = binding;
 			}
 		}
@@ -1012,15 +1438,23 @@ public final class P3ValueGraph {
 		private final @NotNull String receiverExpression;
 		private final @NotNull P3ValueId valueId;
 		private final int receiverResolveOffset;
+		private final int bindingEndOffset;
 
 		private IteratorBinding(
 				@NotNull String receiverExpression,
 				@NotNull P3ValueId valueId,
-				int receiverResolveOffset
+				int receiverResolveOffset,
+				int bindingEndOffset
 		) {
 			this.receiverExpression = receiverExpression;
 			this.valueId = valueId;
 			this.receiverResolveOffset = receiverResolveOffset;
+			this.bindingEndOffset = bindingEndOffset;
+		}
+
+		private boolean isActiveAt(int offset) {
+			return receiverResolveOffset <= offset
+					&& (bindingEndOffset < 0 || offset <= bindingEndOffset);
 		}
 	}
 
@@ -1029,17 +1463,59 @@ public final class P3ValueGraph {
 		private final @Nullable String ownerMethod;
 		private final @NotNull String target;
 		private final @NotNull String source;
+		private final @NotNull P3ValueId sourceValueId;
 
 		private AliasBinding(
 				@Nullable String ownerClass,
 				@Nullable String ownerMethod,
 				@NotNull String target,
-				@NotNull String source
+				@NotNull String source,
+				@NotNull P3ValueId sourceValueId
 		) {
 			this.ownerClass = ownerClass;
 			this.ownerMethod = ownerMethod;
 			this.target = target;
 			this.source = source;
+			this.sourceValueId = sourceValueId;
+		}
+	}
+
+	private static final class AliasBindingKey {
+		private final @Nullable String ownerClass;
+		private final @Nullable String ownerMethod;
+		private final @NotNull String target;
+
+		private AliasBindingKey(
+				@Nullable String ownerClass,
+				@Nullable String ownerMethod,
+				@NotNull String target
+		) {
+			this.ownerClass = ownerClass;
+			this.ownerMethod = ownerMethod;
+			this.target = target;
+		}
+
+		private static @NotNull AliasBindingKey from(
+				@NotNull AliasBinding binding
+		) {
+			return new AliasBindingKey(
+					binding.ownerClass,
+					binding.ownerMethod,
+					binding.target);
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) return true;
+			if (!(other instanceof AliasBindingKey key)) return false;
+			return Objects.equals(ownerClass, key.ownerClass)
+					&& Objects.equals(ownerMethod, key.ownerMethod)
+					&& target.equals(key.target);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(ownerClass, ownerMethod, target);
 		}
 	}
 

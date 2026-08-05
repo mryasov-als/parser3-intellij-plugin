@@ -10,8 +10,11 @@ import ru.artlebedev.parser3.Parser3TokenTypes;
 import ru.artlebedev.parser3.psi.Parser3CssBlock;
 import ru.artlebedev.parser3.psi.Parser3HtmlBlock;
 import ru.artlebedev.parser3.psi.Parser3JsBlock;
+import ru.artlebedev.parser3.utils.P3MethodDeclarationUtils;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 
 /**
@@ -37,6 +40,9 @@ import java.util.List;
  * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
  */
 public final class InjectorUtils {
+	private static final int MAX_FOCUSED_CONTEXT_LENGTH = 4096;
+	private static final int MAX_FOCUSED_CONTEXT_ELEMENTS = 4096;
+	private static final int MAX_SYNTHETIC_CSS_CLOSING_BRACES = 16;
 
 	private InjectorUtils() {
 		// Утилитный класс
@@ -418,6 +424,310 @@ public final class InjectorUtils {
 			sb.append(part.suffix);
 		}
 		return sb.toString();
+	}
+
+	/**
+	 * Создаёт короткую HTML-инъекцию для host-а, который не владеет полным multi-host документом.
+	 * Контекст ограничен текущим незакрытым тегом, поэтому подсветка не пересобирает весь метод для каждой строки.
+	 */
+	@NotNull
+	public static InjectionPart<Parser3HtmlBlock> createFocusedHtmlPart(@NotNull Parser3HtmlBlock host) {
+		String before = collectFocusedContextBefore(host, Parser3HtmlBlock.class, false);
+		return new InjectionPart<>(host, extractUnclosedHtmlTag(before), "");
+	}
+
+	/**
+	 * Создаёт короткую CSS-инъекцию с контекстом текущего правила или at-rule.
+	 * В prefix остаются заголовок незакрытого блока и только хвост текущей декларации.
+	 */
+	@NotNull
+	public static InjectionPart<Parser3CssBlock> createFocusedCssPart(@NotNull Parser3CssBlock host) {
+		String before = collectFocusedContextBefore(host, Parser3CssBlock.class, true);
+		String prefix = extractCurrentCssBlockContext(before);
+		int unclosedBraces = countUnclosedCssBraces(prefix + host.getText());
+		String suffix = unclosedBraces > 0
+				? "}".repeat(Math.min(unclosedBraces, MAX_SYNTHETIC_CSS_CLOSING_BRACES))
+				: "";
+		return new InjectionPart<>(host, prefix, suffix);
+	}
+
+	@NotNull
+	private static <T extends PsiLanguageInjectionHost> String collectFocusedContextBefore(
+			@NotNull T host,
+			@NotNull Class<T> hostClass,
+			boolean stopAtStyleTag
+	) {
+		Deque<String> chunks = new ArrayDeque<>();
+		int resultLength = 0;
+		int scannedSourceLength = 0;
+		int scannedElements = 0;
+		boolean previousWasPlaceholder = false;
+
+		for (PsiElement element = host.getPrevSibling();
+			 element != null
+					 && scannedSourceLength < MAX_FOCUSED_CONTEXT_LENGTH
+					 && scannedElements < MAX_FOCUSED_CONTEXT_ELEMENTS;
+			 element = element.getPrevSibling()) {
+			scannedElements++;
+			IElementType type = element.getNode() != null ? element.getNode().getElementType() : null;
+			if (P3MethodDeclarationUtils.isMethodDeclarationToken(type)) {
+				break;
+			}
+
+			String text = element.getText();
+			if (stopAtStyleTag && element instanceof Parser3HtmlBlock && text != null
+					&& text.toLowerCase(java.util.Locale.ROOT).startsWith("<style")) {
+				break;
+			}
+
+			// Parser3-узлы схлопываются в пробел, поэтому предел считаем по исходному диапазону, а не по prefix.
+			int sourceRemaining = MAX_FOCUSED_CONTEXT_LENGTH - scannedSourceLength;
+			int includedSourceLength = Math.min(Math.max(1, element.getTextLength()), sourceRemaining);
+			scannedSourceLength += includedSourceLength;
+
+			boolean preserve = hostClass.isInstance(element) || isWhiteSpace(element, type);
+			String chunk;
+			if (preserve) {
+				chunk = text != null ? text : "";
+				if (chunk.length() > includedSourceLength) {
+					chunk = chunk.substring(chunk.length() - includedSourceLength);
+				}
+				previousWasPlaceholder = false;
+			} else {
+				if (previousWasPlaceholder) {
+					continue;
+				}
+				chunk = " ";
+				previousWasPlaceholder = true;
+			}
+
+			chunks.addFirst(chunk);
+			resultLength += chunk.length();
+		}
+
+		StringBuilder result = new StringBuilder(resultLength);
+		for (String chunk : chunks) {
+			result.append(chunk);
+		}
+		return result.toString();
+	}
+
+	@NotNull
+	private static String extractUnclosedHtmlTag(@NotNull String text) {
+		int tagStart = -1;
+		char quote = 0;
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			if (tagStart < 0) {
+				if (c == '<') {
+					tagStart = i;
+				}
+				continue;
+			}
+
+			if (quote != 0) {
+				if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) {
+					quote = 0;
+				}
+				continue;
+			}
+			if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (c == '>') {
+				tagStart = -1;
+			} else if (c == '<') {
+				tagStart = i;
+			}
+		}
+		return tagStart >= 0 ? text.substring(tagStart) : "";
+	}
+
+	@NotNull
+	private static String extractCurrentCssBlockContext(@NotNull String text) {
+		Deque<CssBlockContext> blocks = new ArrayDeque<>();
+		List<Integer> lastBoundaries = new ArrayList<>();
+		lastBoundaries.add(-1);
+		char quote = 0;
+		boolean lineComment = false;
+		boolean blockComment = false;
+
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+			if (lineComment) {
+				if (c == '\n' || c == '\r') {
+					lineComment = false;
+				}
+				continue;
+			}
+			if (blockComment) {
+				if (c == '*' && next == '/') {
+					blockComment = false;
+					i++;
+				}
+				continue;
+			}
+			if (quote != 0) {
+				if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) {
+					quote = 0;
+				}
+				continue;
+			}
+			if (c == '/' && next == '*') {
+				blockComment = true;
+				i++;
+				continue;
+			}
+			if (c == '/' && next == '/') {
+				lineComment = true;
+				i++;
+				continue;
+			}
+			if (c == '\'' || c == '"') {
+				quote = c;
+				continue;
+			}
+
+			int depth = blocks.size();
+			ensureBoundaryDepth(lastBoundaries, depth);
+			if (c == '{') {
+				int selectorStart = lastBoundaries.get(depth) + 1;
+				blocks.push(new CssBlockContext(i, selectorStart));
+				ensureBoundaryDepth(lastBoundaries, depth + 1);
+				lastBoundaries.set(depth + 1, i);
+			} else if (c == '}' && !blocks.isEmpty()) {
+				blocks.pop();
+				int parentDepth = blocks.size();
+				ensureBoundaryDepth(lastBoundaries, parentDepth);
+				lastBoundaries.set(parentDepth, i);
+			} else if (c == ';') {
+				lastBoundaries.set(depth, i);
+			}
+		}
+
+		if (blocks.isEmpty()) {
+			return "";
+		}
+
+		CssBlockContext current = blocks.peek();
+		int depth = blocks.size();
+		ensureBoundaryDepth(lastBoundaries, depth);
+		int tailStart = Math.max(current.openBraceOffset + 1, lastBoundaries.get(depth) + 1);
+		String header = text.substring(current.selectorStartOffset, current.openBraceOffset + 1);
+		String tail = text.substring(Math.min(tailStart, text.length()));
+		return header + tail;
+	}
+
+	private static void ensureBoundaryDepth(@NotNull List<Integer> boundaries, int depth) {
+		while (boundaries.size() <= depth) {
+			boundaries.add(-1);
+		}
+	}
+
+	private static int countUnclosedCssBraces(@NotNull String text) {
+		int depth = 0;
+		char quote = 0;
+		boolean blockComment = false;
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+			if (blockComment) {
+				if (c == '*' && next == '/') {
+					blockComment = false;
+					i++;
+				}
+				continue;
+			}
+			if (quote != 0) {
+				if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) {
+					quote = 0;
+				}
+				continue;
+			}
+			if (c == '/' && next == '*') {
+				blockComment = true;
+				i++;
+			} else if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (c == '{') {
+				depth++;
+			} else if (c == '}' && depth > 0) {
+				depth--;
+			}
+		}
+		return depth;
+	}
+
+	private static final class CssBlockContext {
+		private final int openBraceOffset;
+		private final int selectorStartOffset;
+
+		private CssBlockContext(int openBraceOffset, int selectorStartOffset) {
+			this.openBraceOffset = openBraceOffset;
+			this.selectorStartOffset = selectorStartOffset;
+		}
+	}
+
+	/**
+	 * MultiHostInjector вызывается для каждого host-элемента отдельно.
+	 * Один составной виртуальный документ должен регистрироваться только на первом host-е группы,
+	 * иначе IntelliJ создаёт одинаковые injected PSI для каждой части и подсветка растёт квадратично.
+	 */
+	public static <T extends PsiLanguageInjectionHost> boolean isFirstInjectionHost(
+			@NotNull List<InjectionPart<T>> parts,
+			@NotNull T host
+	) {
+		return !parts.isEmpty() && parts.get(0).host == host;
+	}
+
+	/**
+	 * Быстрая проверка владельца multi-host injection до полной сборки виртуального документа.
+	 * Нужна, чтобы не пересобирать все части группы при вызове инжектора на каждом host-е.
+	 */
+	public static <T extends PsiLanguageInjectionHost> boolean isFirstHostInRange(
+			@NotNull Class<T> hostClass,
+			@NotNull PsiElement start,
+			@Nullable PsiElement end,
+			int startOffset,
+			int endOffset,
+			@NotNull T host
+	) {
+		PsiElement e = start instanceof PsiFile ? ((PsiFile) start).getFirstChild() : start.getNextSibling();
+		while (e != null && e != end) {
+			if (startOffset >= 0 && endOffset >= 0) {
+				int childStart = e.getTextOffset();
+				int childEnd = childStart + e.getTextLength();
+				if (childEnd <= startOffset) {
+					e = e.getNextSibling();
+					continue;
+				}
+				if (childStart >= endOffset) {
+					return false;
+				}
+			}
+			if (hostClass.isInstance(e)) {
+				return e == host;
+			}
+			e = e.getNextSibling();
+		}
+		return false;
+	}
+
+	/**
+	 * Быстрая проверка первого CSS/JS host-а внутри HTML-тега до collectPartsForHtmlTag().
+	 */
+	public static <T extends PsiLanguageInjectionHost> boolean isFirstHostInHtmlTag(
+			@NotNull Class<T> hostClass,
+			@NotNull T current,
+			@NotNull String openTagPrefix,
+			@NotNull String closeTagPrefix
+	) {
+		PsiElement openTag = findHtmlTag(current, openTagPrefix, true);
+		if (openTag == null) {
+			return false;
+		}
+		PsiElement closeTag = findHtmlTag(openTag, closeTagPrefix, false);
+		return isFirstHostInRange(hostClass, openTag, closeTag, -1, -1, current);
 	}
 
 	/**

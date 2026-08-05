@@ -106,6 +106,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	// Кеш разбора SQL-колонок нужен именно для индексации:
 	// одни и те же SQL-фрагменты могут многократно проходить через inferResult() и парсер переменных.
 	private static final int SQL_COLUMNS_CACHE_SIZE = 128;
+	private static final int SQL_COLUMNS_CACHE_KEY_MAX_CHARACTERS = 64 * 1024;
 	private static final List<String> SQL_COLUMNS_NULL = List.of();
 	private static final Map<String, List<String>> SQL_COLUMNS_CACHE = Collections.synchronizedMap(
 			new LinkedHashMap<>(SQL_COLUMNS_CACHE_SIZE, 0.75f, true) {
@@ -257,6 +258,29 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		 */
 		public boolean isMethodCallType() {
 			return METHOD_CALL_MARKER.equals(className) && methodName != null;
+		}
+
+		public @NotNull VariableRecord withLocal(boolean local) {
+			if (isLocal == local) {
+				return this;
+			}
+			return new VariableRecord(
+					offset,
+					className,
+					ownerClass,
+					ownerMethod,
+					methodName,
+					targetClassName,
+					varPrefix,
+					local,
+					columns,
+					columnShape,
+					sourceVarKey,
+					hashKeys,
+					hashSourceVars,
+					isAdditive,
+					receiverVarKey
+			);
 		}
 
 		/**
@@ -649,9 +673,12 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	 * - Пропускает Parser3 конструкции ($var, ^method[])
 	 */
 	public static @Nullable List<String> parseSqlSelectColumns(@NotNull String sqlContent) {
-		List<String> cachedColumns = SQL_COLUMNS_CACHE.get(sqlContent);
-		if (cachedColumns != null) {
-			return cachedColumns == SQL_COLUMNS_NULL ? null : cachedColumns;
+		boolean cacheable = sqlContent.length() <= SQL_COLUMNS_CACHE_KEY_MAX_CHARACTERS;
+		if (cacheable) {
+			List<String> cachedColumns = SQL_COLUMNS_CACHE.get(sqlContent);
+			if (cachedColumns != null) {
+				return cachedColumns == SQL_COLUMNS_NULL ? null : cachedColumns;
+			}
 		}
 
 		String sqlWithoutComments = stripSqlColumnComments(sqlContent);
@@ -708,7 +735,9 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		}
 
 		List<String> result = columns.isEmpty() ? null : List.copyOf(columns);
-		SQL_COLUMNS_CACHE.put(sqlContent, result != null ? result : SQL_COLUMNS_NULL);
+		if (cacheable) {
+			SQL_COLUMNS_CACHE.put(sqlContent, result != null ? result : SQL_COLUMNS_NULL);
+		}
 		return result;
 	}
 
@@ -1715,6 +1744,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			// Единый посимвольный парсер — заменяет все 6 regex паттернов
 			result = P3VariableParser.parse(text, classBoundaries, methodBoundaries);
 		} catch (Exception e) {
+			P3IndexExceptionUtil.rethrowIfControlFlow(e);
 			System.out.println("[P3VariableFileIndex] Error parsing variables from text");
 			e.printStackTrace();
 		}
@@ -1730,6 +1760,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					ru.artlebedev.parser3.utils.Parser3ClassUtils.findMethodBoundaries(text, classBoundaries);
 			return P3VariableParser.parseWithOperations(text, classBoundaries, methodBoundaries);
 		} catch (Exception e) {
+			P3IndexExceptionUtil.rethrowIfControlFlow(e);
 			System.out.println("[P3VariableFileIndex] Error parsing variables and operations from text");
 			e.printStackTrace();
 			return new P3VariableParser.ParseResult(
@@ -1751,7 +1782,33 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					ru.artlebedev.parser3.utils.Parser3ClassUtils.findMethodBoundaries(text, classBoundaries);
 			return P3VariableParser.parseOperations(text, classBoundaries, methodBoundaries);
 		} catch (Exception e) {
+			P3IndexExceptionUtil.rethrowIfControlFlow(e);
 			System.out.println("[P3VariableFileIndex] Error parsing operations from text");
+			e.printStackTrace();
+			return java.util.Collections.emptyList();
+		}
+	}
+
+	/**
+	 * Парсит операции для стабильного снимка файла, где перевод строки завершает
+	 * последнее чтение. Completion продолжает использовать более строгий вход выше.
+	 */
+	public static @NotNull List<P3ParserOperation> parseCompletedOperationsFromText(
+			@NotNull String text
+	) {
+		try {
+			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries =
+					ru.artlebedev.parser3.utils.Parser3ClassUtils.findClassBoundaries(text);
+			List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries =
+					ru.artlebedev.parser3.utils.Parser3ClassUtils.findMethodBoundaries(text, classBoundaries);
+			return P3VariableParser.parseCompletedOperations(
+					text,
+					classBoundaries,
+					methodBoundaries
+			);
+		} catch (Exception e) {
+			P3IndexExceptionUtil.rethrowIfControlFlow(e);
+			System.out.println("[P3VariableFileIndex] Error parsing completed operations from text");
 			e.printStackTrace();
 			return java.util.Collections.emptyList();
 		}
@@ -1780,13 +1837,20 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 				usedCompatibilityInfos.add(new VariableInfoKey(compatibilityInfo.varKey, compatibilityInfo.info.offset));
 			}
 			String varKey = occurrenceVarKey(operation, compatibilityInfo);
-			result.add(P3VariableOccurrence.fromOperation(
-					operation,
-					varKey,
-					compatibilityInfo != null ? compatibilityInfo.info : null,
-					file
-			));
+			if (!(operation instanceof P3IteratorBindingOperation iteratorOperation)
+					|| !iteratorOperation.receiverSegments.isEmpty()) {
+				result.add(P3VariableOccurrence.fromOperation(
+						operation,
+						varKey,
+						compatibilityInfo != null ? compatibilityInfo.info : null,
+						file
+				));
+			}
 			if (operation instanceof P3IteratorBindingOperation iteratorOperation) {
+				P3VariableOccurrence keyBinding = P3VariableOccurrence.fromIteratorKeyBinding(iteratorOperation, file);
+				if (keyBinding != null) {
+					result.add(keyBinding);
+				}
 				P3VariableOccurrence valueBinding = P3VariableOccurrence.fromIteratorValueBinding(iteratorOperation, file);
 				if (valueBinding != null) {
 					result.add(valueBinding);
@@ -1800,6 +1864,20 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					continue;
 				}
 				result.add(P3VariableOccurrence.fromVariableRecord(entry.getKey(), info, file));
+			}
+		}
+		P3ImplicitBindingSemantics.ScopeIndex scopeIndex =
+				P3ImplicitBindingSemantics.scopeIndex(operations);
+		for (int index = 0; index < result.size(); index++) {
+			P3VariableOccurrence occurrence = result.get(index);
+			P3IteratorBindingOperation binding = scopeIndex.find(
+					occurrence.ownerClass,
+					occurrence.ownerMethod,
+					occurrence.varKey,
+					occurrence.bindingOffset);
+			if (binding != null
+					&& P3ImplicitBindingSemantics.isBindingMethodLocal(binding)) {
+				result.set(index, occurrence.withLocal(true));
 			}
 		}
 		result.sort(java.util.Comparator.comparingInt(occurrence -> occurrence.offset));
@@ -1914,7 +1992,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 	@Override
 	public int getVersion() {
-		return 55; // v55: вложенные array-мутации не индексируют имя системного метода как hash key
+		return 59; // v59: системный ^for и типизированные iterator-binding пересобираются корректно
 	}
 
 	@Override

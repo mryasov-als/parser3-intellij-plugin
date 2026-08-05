@@ -6,23 +6,21 @@ import com.intellij.codeInsight.lookup.LookupElementBuilder;
 import com.intellij.injected.editor.DocumentWindow;
 import com.intellij.lang.injection.InjectedLanguageManager;
 import com.intellij.openapi.editor.Document;
-import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
-import com.intellij.util.indexing.FileBasedIndex;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.index.P3ClassIndex;
-import ru.artlebedev.parser3.index.P3MethodFileIndex;
+import ru.artlebedev.parser3.index.P3BuiltinDynamicPropertySource;
+import ru.artlebedev.parser3.index.P3CompletionSymbolCache;
 import ru.artlebedev.parser3.index.P3ResolvedElement;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
-import ru.artlebedev.parser3.utils.Parser3BuiltinStaticPropertyUsageUtils;
 import ru.artlebedev.parser3.utils.Parser3ChainUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 import ru.artlebedev.parser3.utils.Parser3PsiUtils;
@@ -79,8 +77,14 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 						CompletionTextContext textContext = getCompletionTextContext(parameters);
 						int cursorOffset = textContext.offset;
 						String originalEditorText = textContext.text.toString();
-						long requestId = DEBUG_PERF ? System.nanoTime() : 0;
-						long requestStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+						long slowRequestStart = P3CompletionPerfLog.now();
+						long requestId = P3CompletionPerfLog.nextRequestId();
+						long requestStart = slowRequestStart;
+						P3CompletionPerfLog.logTrace("P3VarCompletion", requestId,
+								"START autoPopup=" + parameters.isAutoPopup()
+										+ " invocation=" + parameters.getInvocationCount()
+										+ " file=" + virtualFile.getName()
+										+ " offset=" + cursorOffset);
 						if (DEBUG_PERF) {
 							System.out.println("[P3VarCompletion.PERF] START id=" + requestId
 									+ " file=" + virtualFile.getName()
@@ -108,6 +112,10 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 								System.out.println("[P3VarCompletion.PERF] TOTAL id=" + requestId
 										+ " route=tableColumn elapsed=" + (System.currentTimeMillis() - requestStart) + "ms");
 							}
+							P3CompletionPerfLog.logSlow("P3VarCompletion", slowRequestStart,
+									"request=" + requestId
+											+ " route=tableColumn file=" + virtualFile.getName()
+											+ " offset=" + cursorOffset);
 							result.stopHere();
 							return;
 						}
@@ -133,6 +141,10 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 								System.out.println("[P3VarCompletion.PERF] TOTAL id=" + requestId
 										+ " route=pseudoHashParamText elapsed=" + (System.currentTimeMillis() - requestStart) + "ms");
 							}
+							P3CompletionPerfLog.logSlow("P3VarCompletion", slowRequestStart,
+									"request=" + requestId
+											+ " route=pseudoHashParamText file=" + virtualFile.getName()
+											+ " offset=" + cursorOffset);
 							result.stopHere();
 							return;
 						}
@@ -154,6 +166,10 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 								System.out.println("[P3VarCompletion.PERF] TOTAL id=" + requestId
 										+ " route=noVarContext elapsed=" + (System.currentTimeMillis() - requestStart) + "ms");
 							}
+							P3CompletionPerfLog.logSlow("P3VarCompletion", slowRequestStart,
+									"request=" + requestId
+											+ " route=noVarContext file=" + virtualFile.getName()
+											+ " offset=" + cursorOffset);
 							return;
 						}
 						result.stopHere();
@@ -190,6 +206,13 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 									+ " route=" + varCtx.contextType
 									+ " elapsed=" + (System.currentTimeMillis() - requestStart) + "ms");
 						}
+						P3CompletionPerfLog.logSlow("P3VarCompletion", slowRequestStart,
+								"request=" + requestId
+										+ " route=" + varCtx.contextType
+										+ " prefix='" + varCtx.typedPrefix + "'"
+										+ " varKey=" + varCtx.varKey
+										+ " file=" + virtualFile.getName()
+										+ " offset=" + cursorOffset);
 					}
 				}
 		);
@@ -712,7 +735,14 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 		// $builtinClass:field — свойства встроенного класса (form:fields, env:PARSER_VERSION, etc.)
 		if ("builtinClassProp".equals(varCtx.contextType) && varCtx.varKey != null) {
 			long branchStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-			addBuiltinClassPropCompletions(result, varCtx, originalEditorText, cursorOffset);
+			addBuiltinClassPropCompletions(
+					project,
+					virtualFile,
+					result,
+					varCtx,
+					originalEditorText,
+					cursorOffset
+			);
 			// Подавляем Live Templates и другие контрибьюторы — в $form: они не нужны
 			result.stopHere();
 			if (DEBUG_PERF) {
@@ -739,57 +769,72 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 		P3VariableIndex varTypeIndex = P3VariableIndex.getInstance(project);
 
 		varTypeIndex.withSharedResolveCache(() -> {
-		if (shouldSkipRootVariableCompletionByGlobalPrefix(project, originalEditorText, cursorOffset, varCtx)) {
-			if (DEBUG_PERF) {
-				System.out.println("[P3VarCompletion.PERF] rootPrefixNoGlobalCandidate: 0ms"
-						+ " context=" + varCtx.contextType
-						+ " prefix='" + varCtx.typedPrefix + "'");
+			long preflightStart = P3CompletionPerfLog.now();
+			if (shouldSkipRootVariableCompletionByGlobalPrefix(project, virtualFile, originalEditorText, cursorOffset, varCtx)) {
+				P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootPreflight",
+						P3CompletionPerfLog.now() - preflightStart);
+				if (DEBUG_PERF) {
+					System.out.println("[P3VarCompletion.PERF] rootPrefixNoGlobalCandidate: 0ms"
+							+ " context=" + varCtx.contextType
+							+ " prefix='" + varCtx.typedPrefix + "'");
+				}
+				return null;
 			}
-			return null;
-		}
-		long tvf = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		P3ScopeContext scopeContext = new P3ScopeContext(project, virtualFile, cursorOffset);
-		varTypeIndex.cacheScopeContextForRequest(scopeContext);
-		List<VirtualFile> visibleFiles = scopeContext.getVariableSearchFiles();
-		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] visibleFiles=" + visibleFiles.size()
-				+ " allMethods=" + scopeContext.isAllMethodsMode()
-				+ " calcTime=" + (System.currentTimeMillis() - tvf) + "ms");
+			P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootPreflight",
+					P3CompletionPerfLog.now() - preflightStart);
+			long tvf = DEBUG_PERF ? System.currentTimeMillis() : 0;
+			long scopeStart = P3CompletionPerfLog.now();
+			P3ScopeContext scopeContext =
+					varTypeIndex.getScopeContextForCompletion(virtualFile, cursorOffset);
+			varTypeIndex.cacheScopeContextForRequest(scopeContext);
+			List<VirtualFile> visibleFiles = scopeContext.getVariableSearchFiles();
+			P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootScope",
+					P3CompletionPerfLog.now() - scopeStart);
+			if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] visibleFiles=" + visibleFiles.size()
+					+ " allMethods=" + scopeContext.isAllMethodsMode()
+					+ " calcTime=" + (System.currentTimeMillis() - tvf) + "ms");
 
-		long t1 = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		// Тот же источник данных что и для ^var.
-		List<P3VariableIndex.VisibleVariable> allVisible =
-				varTypeIndex.getVisibleVariables(new P3VariableScopeContext(scopeContext));
-		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] getVisibleVariables: " + (System.currentTimeMillis() - t1) + "ms, allVisible=" + allVisible.size());
+			long t1 = DEBUG_PERF ? System.currentTimeMillis() : 0;
+			// Тот же источник данных что и для ^var.
+			List<P3VariableIndex.VisibleVariable> allVisible =
+					varTypeIndex.getVisibleVariablesForRootCompletion(new P3VariableScopeContext(scopeContext));
+			P3VariableIndex.RootCompletionSnapshot rootSnapshot =
+					varTypeIndex.getRootCompletionSnapshotForRequest(virtualFile);
+			if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] getVisibleVariables: " + (System.currentTimeMillis() - t1) + "ms, allVisible=" + allVisible.size());
 
 		// Определяем текущий класс для фильтрации
 		long t2a = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		ru.artlebedev.parser3.model.P3ClassDeclaration cursorClass = scopeContext.getCurrentClass();
-		String cursorOwnerClass = cursorClass != null ? cursorClass.getName() : null;
+		String cursorOwnerClass = rootSnapshot.ownerClass;
 		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] getCurrentClassFromScope: " + (System.currentTimeMillis() - t2a) + "ms, class=" + cursorOwnerClass);
 
 		// Собираем иерархию @BASE для $self.var — переменные базовых классов тоже видны
 		long t2b = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		java.util.Set<String> classHierarchy = buildClassHierarchy(classIndex, cursorOwnerClass);
+		java.util.Set<String> classHierarchy = rootSnapshot.classHierarchy;
 		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] buildClassHierarchy: " + (System.currentTimeMillis() - t2b) + "ms, hierarchy=" + classHierarchy);
 
 		// Фильтрация через ЕДИНЫЙ ИСТОЧНИК
 		long t2c = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		boolean hasLocalsForFilter = varTypeIndex.hasLocalsAtOffset(virtualFile, cursorOffset);
+		long filterStart = P3CompletionPerfLog.now();
+		boolean hasLocalsForFilter = rootSnapshot.hasLocals;
 		if (DEBUG) System.out.println("[P3VarCompletion.addVars] hasLocalsForFilter=" + hasLocalsForFilter + " contextType=" + varCtx.contextType);
 		Map<String, P3VariableIndex.VisibleVariable> filtered = P3VariableIndex.filterByContext(
 				allVisible, varCtx.contextType, cursorOwnerClass, classHierarchy,
 				hasLocalsForFilter, null);
+		P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootFilter",
+				P3CompletionPerfLog.now() - filterStart);
 		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] filterByContext: " + (System.currentTimeMillis() - t2c) + "ms, filtered=" + filtered.size());
 
 		java.util.Set<String> getterPropertyNames = java.util.Collections.emptySet();
 		List<P3MethodDeclaration> getterMethods = java.util.Collections.emptyList();
 		long getterNamesStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+		long getterCatalogStart = P3CompletionPerfLog.now();
 		if (cursorOwnerClass != null && ("self".equals(varCtx.contextType) || "normal".equals(varCtx.contextType))) {
 			getterMethods = P3VariableMethodCompletionContributor.collectGetterMethods(
 					project, cursorOwnerClass, scopeContext.getClassSearchFiles());
 			getterPropertyNames = P3VariableMethodCompletionContributor.collectGetterPropertyNames(getterMethods);
 		}
+		P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootGetterCatalog",
+				P3CompletionPerfLog.now() - getterCatalogStart);
 		if (DEBUG_PERF) {
 			System.out.println("[P3VarCompletion.PERF] collectGetterPropertyNames: "
 					+ (System.currentTimeMillis() - getterNamesStart) + "ms"
@@ -822,6 +867,7 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 		}
 
 		long t3 = DEBUG_PERF ? System.currentTimeMillis() : 0;
+		long candidatesStart = P3CompletionPerfLog.now();
 		final int[] findColumnsCallCount = {0};
 		final long[] findColumnsTime = {0};
 		final int[] skippedByPrefixCount = {0};
@@ -837,6 +883,8 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 							ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.READ,
 							false
 					).withRootCompletionShapeFastPath(true);
+		rootCompletionContext.rememberExactKnownRootVariables(allVisible, rootSnapshot);
+		boolean useLazyRootInfo = shouldUseLazyRootVariableCompletionInfo(parameters, varCtx);
 		for (Map.Entry<String, P3VariableIndex.VisibleVariable> entry : filtered.entrySet()) {
 			String varName = entry.getKey();
 			P3VariableIndex.VisibleVariable v = entry.getValue();
@@ -862,7 +910,15 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 			// Ленивый резолв: $copy[$original] → тип original (глобально для всех типов)
 			long tc0 = DEBUG_PERF ? System.currentTimeMillis() : 0;
 			P3VariableIndex.VariableCompletionInfo completionInfo =
-					varTypeIndex.analyzeVariableCompletion(v, rootCompletionContext);
+					useLazyRootInfo
+							? varTypeIndex.fastRootCompletionInfoForKnownVariable(v)
+							: varTypeIndex.analyzeVariableCompletion(v, rootCompletionContext);
+			if (useLazyRootInfo && !varTypeIndex.canUseFastRootCompletionInfoForKnownVariable(v)) {
+				P3CompletionPerfLog.recordCounter("rootCompletion.lazyDeepFallback");
+				completionInfo = varTypeIndex.analyzeVariableCompletion(v, rootCompletionContext);
+			} else if (useLazyRootInfo) {
+				P3CompletionPerfLog.recordCounter("rootCompletion.lazyFastExact");
+			}
 			if (DEBUG_PERF) {
 				findColumnsCallCount[0]++;
 				findColumnsTime[0] += System.currentTimeMillis() - tc0;
@@ -872,6 +928,7 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 			boolean appendDot = completionInfo.appendDot;
 			String insertText = appendDot ? varName + "." : varName;
 			boolean opensDotChain = appendDot || insertText.endsWith(".");
+			long allocationStart = P3CompletionPerfLog.now();
 			LookupElementBuilder element = LookupElementBuilder
 					.create(insertText)
 					.withIcon(ru.artlebedev.parser3.icons.Parser3Icons.FileVariable)
@@ -938,13 +995,19 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 			}
 			P3ResolvedElement resolvedElement = completionInfo.resolvedElement;
 			if (resolvedElement == null) {
+				P3CompletionPerfLog.recordLookupAllocation("rootVariableDiscarded", 1,
+						allocationStart > 0 ? System.currentTimeMillis() - allocationStart : 0);
 				continue;
 			}
 			element.putUserData(P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY, resolvedElement);
 
 			varResult.addElement(PrioritizedLookupElement.withPriority(element, priority));
+			P3CompletionPerfLog.recordLookupAllocation("rootVariable", 1,
+					allocationStart > 0 ? System.currentTimeMillis() - allocationStart : 0);
 			emittedVariableNames.add(varName);
 		}
+		P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootCandidates",
+				P3CompletionPerfLog.now() - candidatesStart);
 
 		// Параметры метода теперь приходят через filtered (isMethodParam=true в VisibleVariable),
 		// добавленные в getVisibleVariables как единственный источник истины.
@@ -953,18 +1016,32 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 		// Для $self. и $var в классе — добавляем @GET_ геттеры текущего класса и @BASE иерархии
 		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] loop addElement: " + (System.currentTimeMillis() - t3) + "ms");
 		long t4 = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		if (cursorOwnerClass != null && ("self".equals(varCtx.contextType) || "normal".equals(varCtx.contextType))) {
+		long gettersStart = P3CompletionPerfLog.now();
+		if (cursorOwnerClass != null && !getterMethods.isEmpty()
+				&& ("self".equals(varCtx.contextType) || "normal".equals(varCtx.contextType))) {
+			InsertHandler<LookupElement> structuredGetterHandler =
+					P3VariableInsertHandler.createNormalContextHandler(
+							originalEditorText, cursorOffset, ".", true);
+			InsertHandler<LookupElement> plainGetterHandler =
+					P3VariableInsertHandler.createNormalContextHandler(
+							originalEditorText, cursorOffset, null, false);
 			P3VariableMethodCompletionContributor.addGetterPropertiesFromMethods(
 					project, cursorOwnerClass, getterMethods, scopeContext.getClassSearchFiles(), varResult, false,
-					emittedVariableNames);
+					emittedVariableNames,
+					opensDotChain -> opensDotChain ? structuredGetterHandler : plainGetterHandler);
 		}
+		P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootGetters",
+				P3CompletionPerfLog.now() - gettersStart);
 		if (DEBUG_PERF) System.out.println("[P3VarCompletion.PERF] addGetterProperties: " + (System.currentTimeMillis() - t4) + "ms");
 
 		// Встроенные классы с свойствами (form, env, request, etc.) — вставляют "form:" + popup
+		long builtinsStart = P3CompletionPerfLog.now();
 		if ("normal".equals(varCtx.contextType)) {
 			addScopeReceiverCompletions(varResult);
 			addBuiltinClassNameCompletions(varResult);
 		}
+		P3CompletionPerfLog.recordStage("P3VarCompletion", "stage=rootBuiltins",
+				P3CompletionPerfLog.now() - builtinsStart);
 
 		if (DEBUG_PERF) {
 			long totalTime = System.currentTimeMillis() - startTime;
@@ -976,6 +1053,13 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 		}
 		return null;
 		});
+	}
+
+	private static boolean shouldUseLazyRootVariableCompletionInfo(
+			@NotNull CompletionParameters parameters,
+			@NotNull VarPrefix varCtx
+	) {
+		return parameters.isAutoPopup() && isRootVariableContext(varCtx.contextType);
 	}
 
 	private static boolean isRootVariableContext(@NotNull String contextType) {
@@ -1001,34 +1085,61 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 				&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.supportsStaticPropertyAccess(className);
 	}
 
-	private static boolean shouldSkipRootVariableCompletionByGlobalPrefix(
+	static boolean shouldSkipRootVariableCompletionByGlobalPrefix(
 			@NotNull Project project,
+			@NotNull VirtualFile virtualFile,
 			@NotNull String currentText,
 			int cursorOffset,
 			@NotNull VarPrefix varCtx
 	) {
-		if (varCtx.typedPrefix.isEmpty()) return false;
-		if (!"self".equals(varCtx.contextType) && !"MAIN".equals(varCtx.contextType)) return false;
+		return shouldSkipRootVariableCompletionByGlobalPrefix(
+				project, virtualFile, currentText, cursorOffset, varCtx.contextType, varCtx.typedPrefix);
+	}
+
+	static boolean shouldSkipRootVariableCompletionByGlobalPrefix(
+			@NotNull Project project,
+			@NotNull VirtualFile virtualFile,
+			@NotNull String currentText,
+			int cursorOffset,
+			@NotNull String contextType,
+			@NotNull String typedPrefix
+	) {
+		if (typedPrefix.isEmpty()) return false;
+		if (!"normal".equals(contextType) && !"self".equals(contextType) && !"MAIN".equals(contextType)) return false;
 		if (DumbService.getInstance(project).isDumb()) return false;
 
 		long startTime = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		if (hasCurrentTextRootDeclarationPrefix(currentText, varCtx.contextType, varCtx.typedPrefix)) {
+		if (hasBuiltinRootPrefix(contextType, typedPrefix)) {
 			return false;
 		}
-		if (hasCurrentTextRootReadPrefix(currentText, cursorOffset, varCtx.contextType, varCtx.typedPrefix)) {
+		if (hasCurrentTextRootDeclarationPrefix(currentText, contextType, typedPrefix)) {
 			return false;
 		}
-		if (hasIndexedVariableRootPrefix(project, varCtx.typedPrefix)) {
+		if (hasCurrentTextRootReadPrefix(currentText, cursorOffset, contextType, typedPrefix)) {
 			return false;
 		}
-		if ("self".equals(varCtx.contextType) && hasIndexedGetterRootPrefix(project, varCtx.typedPrefix)) {
+		if (hasCurrentMethodParamPrefix(project, virtualFile, cursorOffset, typedPrefix)) {
+			return false;
+		}
+		if ("normal".equals(contextType)
+				&& P3VariableIndex.getInstance(project).hasImplicitTemporaryVariablePrefix(
+						virtualFile, cursorOffset, typedPrefix)) {
+			return false;
+		}
+		if ("normal".equals(contextType) && "result".startsWith(typedPrefix.toLowerCase(java.util.Locale.ROOT))) {
+			return false;
+		}
+		if (hasIndexedVariableRootPrefix(project, typedPrefix)) {
+			return false;
+		}
+		if (("normal".equals(contextType) || "self".equals(contextType)) && hasIndexedGetterRootPrefix(project, typedPrefix)) {
 			return false;
 		}
 		if (DEBUG_PERF) {
 			System.out.println("[P3VarCompletion.PERF] rootPrefixNoGlobalCandidateCheck: "
 					+ (System.currentTimeMillis() - startTime) + "ms"
-					+ " context=" + varCtx.contextType
-					+ " prefix='" + varCtx.typedPrefix + "'");
+					+ " context=" + contextType
+					+ " prefix='" + typedPrefix + "'");
 		}
 		return true;
 	}
@@ -1038,14 +1149,17 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 			@NotNull String contextType,
 			@NotNull String prefix
 	) {
-		String variableToken = "self".equals(contextType)
-				? "$self." + prefix
-				: "$MAIN:" + prefix;
-		if (hasCurrentTextAssignmentPrefix(text, variableToken)) {
-			return true;
+		if ("self".equals(contextType)) {
+			return hasCurrentTextAssignmentPrefix(text, "$self." + prefix)
+					|| hasCurrentTextGetterPrefix(text, "@GET_" + prefix);
 		}
-		return "self".equals(contextType)
-				&& hasCurrentTextGetterPrefix(text, "@GET_" + prefix);
+		if ("MAIN".equals(contextType)) {
+			return hasCurrentTextAssignmentPrefix(text, "$MAIN:" + prefix);
+		}
+		return hasCurrentTextAssignmentPrefix(text, "$" + prefix)
+				|| hasCurrentTextAssignmentPrefix(text, "$self." + prefix)
+				|| hasCurrentTextAssignmentPrefix(text, "$MAIN:" + prefix)
+				|| hasCurrentTextGetterPrefix(text, "@GET_" + prefix);
 	}
 
 	private static boolean hasCurrentTextRootReadPrefix(
@@ -1054,12 +1168,60 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 			@NotNull String contextType,
 			@NotNull String prefix
 	) {
+		if ("normal".equals(contextType)) {
+			return hasCurrentTextCompletedVariableReadPrefix(text, cursorOffset, "$" + prefix)
+					|| hasCurrentTextCompletedVariableReadPrefix(text, cursorOffset, "$self." + prefix)
+					|| hasCurrentTextCompletedVariableReadPrefix(text, cursorOffset, "$MAIN:" + prefix);
+		}
 		if ("MAIN".equals(contextType) && hasCurrentTextCompletedVariableReadPrefix(text, cursorOffset, "$MAIN:" + prefix)) {
 			return true;
 		}
 		return "self".equals(contextType)
 				&& (hasCurrentTextCompletedVariableReadPrefix(text, cursorOffset, "$self." + prefix)
 				|| hasCurrentTextCompletedVariableReadPrefix(text, cursorOffset, "$MAIN:" + prefix));
+	}
+
+	private static boolean hasCurrentMethodParamPrefix(
+			@NotNull Project project,
+			@NotNull VirtualFile virtualFile,
+			int cursorOffset,
+			@NotNull String prefix
+	) {
+		java.util.Set<String> methodParams = P3VariableIndex.getInstance(project)
+				.getMethodParamsAtOffset(virtualFile, cursorOffset);
+		if (methodParams == null || methodParams.isEmpty()) {
+			return false;
+		}
+		String normalizedPrefix = prefix.toLowerCase(java.util.Locale.ROOT);
+		for (String methodParam : methodParams) {
+			if (methodParam.toLowerCase(java.util.Locale.ROOT).startsWith(normalizedPrefix)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean hasBuiltinRootPrefix(
+			@NotNull String contextType,
+			@NotNull String prefix
+	) {
+		String normalizedPrefix = prefix.toLowerCase(java.util.Locale.ROOT);
+		if ("normal".equals(contextType)) {
+			if ("self".startsWith(normalizedPrefix)
+					|| "main".startsWith(normalizedPrefix)
+					|| "base".startsWith(normalizedPrefix)) {
+				return true;
+			}
+			for (String className : ru.artlebedev.parser3.lang.Parser3BuiltinMethods.getAllProperties().keySet()) {
+				if (!ru.artlebedev.parser3.lang.Parser3BuiltinMethods.supportsStaticPropertyAccess(className)) {
+					continue;
+				}
+				if (className.toLowerCase(java.util.Locale.ROOT).startsWith(normalizedPrefix)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private static boolean hasCurrentTextCompletedVariableReadPrefix(
@@ -1131,48 +1293,16 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 			@NotNull Project project,
 			@NotNull String prefix
 	) {
-		String normalizedPrefix = prefix.toLowerCase(java.util.Locale.ROOT);
-		boolean[] found = {false};
-		FileBasedIndex.getInstance().processAllKeys(
-				P3VariableFileIndex.NAME,
-				key -> {
-					ProgressManager.checkCanceled();
-					String pureName = P3VariableIndex.extractPureVarName(key)
-							.toLowerCase(java.util.Locale.ROOT);
-					if (pureName.startsWith(normalizedPrefix)) {
-						found[0] = true;
-						return false;
-					}
-					return true;
-				},
-				project
-		);
-		return found[0];
+		return P3CompletionSymbolCache.getInstance(project)
+				.hasVariableRootNamePrefix(prefix);
 	}
 
 	private static boolean hasIndexedGetterRootPrefix(
 			@NotNull Project project,
 			@NotNull String prefix
 	) {
-		String normalizedPrefix = prefix.toLowerCase(java.util.Locale.ROOT);
-		boolean[] found = {false};
-		FileBasedIndex.getInstance().processAllKeys(
-				P3MethodFileIndex.NAME,
-				methodName -> {
-					ProgressManager.checkCanceled();
-					if (methodName.length() <= 4 || !methodName.regionMatches(true, 0, "GET_", 0, 4)) {
-						return true;
-					}
-					String propertyName = methodName.substring(4).toLowerCase(java.util.Locale.ROOT);
-					if (propertyName.startsWith(normalizedPrefix)) {
-						found[0] = true;
-						return false;
-					}
-					return true;
-				},
-				project
-		);
-		return found[0];
+		return P3CompletionSymbolCache.getInstance(project)
+				.hasGetterNamePrefix(prefix);
 	}
 
 	private boolean shouldHideClassPropertyBehindGetter(
@@ -1246,6 +1376,8 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 	 * varCtx.typedPrefix = что набрано после :
 	 */
 	private void addBuiltinClassPropCompletions(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
 			@NotNull CompletionResultSet result,
 			@NotNull VarPrefix varCtx,
 			@NotNull CharSequence fileText,
@@ -1260,8 +1392,15 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 
 		java.util.List<ru.artlebedev.parser3.lang.Parser3BuiltinMethods.BuiltinCallable> properties =
 				ru.artlebedev.parser3.lang.Parser3BuiltinMethods.getStaticPropertiesForClass(className);
+		P3CompletionPerfLog.recordCounter("lookup.candidate.builtinStaticPropertyDollar", properties.size());
+		long allocationStart = P3CompletionPerfLog.now();
+		long allocatedCount = 0;
 
 		for (ru.artlebedev.parser3.lang.Parser3BuiltinMethods.BuiltinCallable prop : properties) {
+			addedNames.add(prop.name);
+			if (!propResult.getPrefixMatcher().prefixMatches(prop.name)) {
+				continue;
+			}
 			ru.artlebedev.parser3.lang.Parser3DocLookupObject docObject =
 					new ru.artlebedev.parser3.lang.Parser3DocLookupObject(
 							className + ":" + prop.name, prop.url, prop.description);
@@ -1294,15 +1433,27 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 							typeText, "$" + className + ":" + prop.name));
 
 			propResult.addElement(com.intellij.codeInsight.completion.PrioritizedLookupElement.withPriority(element, 95));
-			addedNames.add(prop.name);
+			allocatedCount++;
 		}
 
-		for (String localProperty : Parser3BuiltinStaticPropertyUsageUtils.collectPropertyNames(fileText, className, cursorOffset)) {
+		java.util.Set<String> localProperties =
+				P3BuiltinDynamicPropertySource.collectPropertyNames(
+						project,
+						currentFile,
+						fileText,
+						className,
+						cursorOffset
+				);
+		P3CompletionPerfLog.recordCounter("lookup.candidate.builtinStaticPropertyDollar", localProperties.size());
+		for (String localProperty : localProperties) {
 			if (!addedNames.add(localProperty)) {
 				continue;
 			}
+			if (!propResult.getPrefixMatcher().prefixMatches(localProperty)) {
+				continue;
+			}
 
-			String localTypeText = Parser3BuiltinStaticPropertyUsageUtils.getLocalPropertyTypeText(className);
+			String localTypeText = P3BuiltinDynamicPropertySource.getLocalPropertyTypeText(className);
 			com.intellij.codeInsight.lookup.LookupElementBuilder element =
 					com.intellij.codeInsight.lookup.LookupElementBuilder
 							.create(localProperty)
@@ -1315,7 +1466,12 @@ public class P3VariableCompletionContributor extends CompletionContributor {
 							localTypeText, "$" + className + ":" + localProperty));
 
 			propResult.addElement(com.intellij.codeInsight.completion.PrioritizedLookupElement.withPriority(element, 94));
+			allocatedCount++;
 		}
+		P3CompletionPerfLog.recordLookupAllocation(
+				"builtinStaticPropertyDollar",
+				allocatedCount,
+				P3CompletionPerfLog.now() - allocationStart);
 	}
 
 	/**

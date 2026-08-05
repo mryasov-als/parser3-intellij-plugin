@@ -44,6 +44,33 @@ public class Parser3HtmlInjector implements MultiHostInjector {
 			return;
 		}
 
+		Language html = Language.findLanguageByID("HTML");
+		if (html == null) {
+			return;
+		}
+
+		boolean firstHost = InjectorUtils.isFirstHostInRange(
+				Parser3HtmlBlock.class,
+				file,
+				null,
+				boundary.startOffset,
+				boundary.endOffset,
+				host
+		);
+		if (!firstHost) {
+			InjectorUtils.InjectionPart<Parser3HtmlBlock> focusedPart =
+					InjectorUtils.createFocusedHtmlPart(host);
+			registrar.startInjecting(html);
+			registrar.addPlace(
+					focusedPart.prefix,
+					focusedPart.suffix,
+					focusedPart.host,
+					new TextRange(0, focusedPart.host.getTextLength())
+			);
+			registrar.doneInjecting();
+			return;
+		}
+
 		// Используем единую функцию из InjectorUtils
 		List<InjectorUtils.InjectionPart<Parser3HtmlBlock>> parts =
 				InjectorUtils.collectPartsForHtml(file, boundary.startOffset, boundary.endOffset);
@@ -52,21 +79,7 @@ public class Parser3HtmlInjector implements MultiHostInjector {
 			return;
 		}
 
-		// Проверяем что текущий host входит в список
-		boolean hostInside = false;
-		for (InjectorUtils.InjectionPart<Parser3HtmlBlock> part : parts) {
-			if (part.host == host) {
-				hostInside = true;
-				break;
-			}
-		}
-		if (!hostInside) {
-			return;
-		}
-
-		// Ищем HTML язык
-		Language html = Language.findLanguageByID("HTML");
-		if (html == null) {
+		if (!InjectorUtils.isFirstInjectionHost(parts, host)) {
 			return;
 		}
 

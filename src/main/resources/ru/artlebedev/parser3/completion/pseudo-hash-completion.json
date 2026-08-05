@@ -288,7 +288,7 @@
 				"comment": "HTTP-заголовки запроса.",
 				"params": [
 					{
-						"name": "Arhorization",
+						"name": "Authorization",
 						"brackets": "[]",
 						"comment": "Значение HTTP-заголовка Authorization."
 					},

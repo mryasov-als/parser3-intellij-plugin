@@ -36,6 +36,22 @@ public final class Parser3VariableTailUtils {
 			int limit,
 			int dotChainSize
 	) {
+		return hasCompletedReadChainTerminator(
+				text,
+				from,
+				limit,
+				dotChainSize,
+				false
+		);
+	}
+
+	public static boolean hasCompletedReadChainTerminator(
+			@NotNull CharSequence text,
+			int from,
+			int limit,
+			int dotChainSize,
+			boolean acceptFinalLineBreak
+	) {
 		int pos = from;
 		boolean hasHorizontalWhitespaceTerminator = false;
 		boolean hasLineBreak = false;
@@ -49,6 +65,9 @@ public final class Parser3VariableTailUtils {
 			pos++;
 		}
 
+		if (acceptFinalLineBreak && hasLineBreak) {
+			return true;
+		}
 		if (pos >= limit) {
 			// Без явного завершающего символа цепочку не фиксируем:
 			// иначе недописанный хвост на последней строке попадает в completion сам на себя.

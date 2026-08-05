@@ -297,6 +297,166 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		assertTrue("$res.type. должен содержать value из вложенного hash literal: " + nested, nested.contains("value"));
 	}
 
+	public void testMethodResultInference_selfMethodBelowCaretKeepsHashLiteralKeys() {
+		List<String> c = doComplete("method_result_self_method_below_caret_hash_literal_keys.p",
+				"@main[]\n" +
+						"$itemsData[^self.get_items[]]\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+
+		assertTrue("$itemsData. должен видеть ключ items из $result[...] метода ниже курсора: " + c,
+				c.contains("items"));
+		assertTrue("$itemsData. должен видеть ключ users из $result[...] метода ниже курсора: " + c,
+				c.contains("users"));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup автокомплита должен быть активен", lookup);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$itemsData. должен получить lookup-элементы", elements);
+		assertEquals("Первый lookup должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
+	public void testMethodResultInference_emptyForeachDoesNotAppendDotToEmptyHashKey() {
+		assertEmptyIteratorMethodDoesNotAppendDotToEmptyHashKey("foreach", "method_result_empty_foreach_keeps_empty_hash_key_without_dot.p",
+				"@main[]\n" +
+						"$itemsData[^self.get_items[]]\n" +
+						"^itemsData.items.foreach[k;v]{\n" +
+						"}\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+	}
+
+	public void testMethodResultInference_emptyIteratorMethodsDoNotAppendDotToEmptyHashKey() {
+		assertEmptyIteratorMethodDoesNotAppendDotToSyntheticReadChainHashKey("for", "method_result_empty_for_read_chain_keeps_hash_key_without_dot.p",
+				"@main[]\n" +
+						"$itemsData[^self.get_items[]]\n" +
+						"^itemsData.extra.for[]{\n" +
+						"}\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+		assertEmptyIteratorMethodDoesNotAppendDotToEmptyHashKey("for", "method_result_empty_for_keeps_empty_hash_key_without_dot.p",
+				"@main[]\n" +
+						"$itemsData[^self.get_items[]]\n" +
+						"^itemsData.items.for[k;v]{\n" +
+						"}\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+		assertEmptyIteratorMethodDoesNotAppendDotToEmptyHashKey("select", "method_result_empty_select_keeps_empty_hash_key_without_dot.p",
+				"@main[]\n" +
+						"$itemsData[^self.get_items[]]\n" +
+						"^itemsData.items.select[k;v]{\n" +
+						"}\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+		assertEmptyIteratorMethodDoesNotAppendDotToEmptyHashKey("sort", "method_result_empty_sort_keeps_empty_hash_key_without_dot.p",
+				"@main[]\n" +
+						"$itemsData[^self.get_items[]]\n" +
+						"^itemsData.items.sort[k;v]{\n" +
+						"}\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+	}
+
+	public void testMethodResultInference_mainMethodCallFormsKeepEmptyHashKeysWithoutDot() {
+		assertMainMethodCallFormKeepsEmptyHashKeysWithoutDot("^get_items[]", "method_result_main_call_plain_keeps_empty_hash_key_without_dot.p");
+		assertMainMethodCallFormKeepsEmptyHashKeysWithoutDot("^MAIN:get_items[]", "method_result_main_call_main_keeps_empty_hash_key_without_dot.p");
+		assertMainMethodCallFormKeepsEmptyHashKeysWithoutDot("^self.get_items[]", "method_result_main_call_self_keeps_empty_hash_key_without_dot.p");
+	}
+
+	private void assertEmptyIteratorMethodDoesNotAppendDotToEmptyHashKey(String methodName, String fileName, String text) {
+		List<String> c = doComplete(fileName, text);
+
+		assertTrue("$itemsData. должен видеть items без точки, если " + methodName + " не доказал вложенные поля: " + c,
+				c.contains("items"));
+		assertFalse("$itemsData. не должен предлагать items. для пустого hash key после пустого " + methodName + ": " + c,
+				c.contains("items."));
+		assertTrue("$itemsData. должен видеть users без точки: " + c,
+				c.contains("users"));
+		assertFalse("$itemsData. не должен предлагать users. для пустого hash key: " + c,
+				c.contains("users."));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup автокомплита должен быть активен", lookup);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$itemsData. должен получить lookup-элементы", elements);
+		assertEquals("Первый lookup должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
+	private void assertEmptyIteratorMethodDoesNotAppendDotToSyntheticReadChainHashKey(String methodName, String fileName, String text) {
+		List<String> c = doComplete(fileName, text);
+
+		assertTrue("$itemsData. должен видеть extra без точки, если " + methodName + " не доказал вложенные поля: " + c,
+				c.contains("extra"));
+		assertFalse("$itemsData. не должен предлагать extra. для пустого read-chain после " + methodName + ": " + c,
+				c.contains("extra."));
+		assertTrue("$itemsData. должен видеть items из реального $result без точки: " + c,
+				c.contains("items"));
+		assertFalse("$itemsData. не должен предлагать items. для пустого hash key: " + c,
+				c.contains("items."));
+		assertTrue("$itemsData. должен видеть users из реального $result без точки: " + c,
+				c.contains("users"));
+		assertFalse("$itemsData. не должен предлагать users. для пустого hash key: " + c,
+				c.contains("users."));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup автокомплита должен быть активен", lookup);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$itemsData. должен получить lookup-элементы", elements);
+		assertEquals("Первый lookup должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
+	private void assertMainMethodCallFormKeepsEmptyHashKeysWithoutDot(String methodCall, String fileName) {
+		List<String> c = doComplete(fileName,
+				"@main[]\n" +
+						"$itemsData[" + methodCall + "]\n" +
+						"^itemsData.items.for[k;v]{\n" +
+						"}\n" +
+						"$itemsData.<caret>\n" +
+						"\n" +
+						"@get_items[]\n" +
+						"$result[\n" +
+						"\t$.items[^hash::create[]]\n" +
+						"\t$.users[^hash::create[]]\n" +
+						"]\n");
+
+		assertTrue(methodCall + " должен видеть items без точки: " + c, c.contains("items"));
+		assertFalse(methodCall + " не должен предлагать items. для пустого hash key: " + c, c.contains("items."));
+		assertTrue(methodCall + " должен видеть users без точки: " + c, c.contains("users"));
+		assertFalse(methodCall + " не должен предлагать users. для пустого hash key: " + c, c.contains("users."));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup автокомплита должен быть активен", lookup);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$itemsData. должен получить lookup-элементы", elements);
+		assertEquals("Первый lookup должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
 	public void testMethodResultInference_resultDotChainMergesWithHashLiteral() {
 		createParser3FileInDir("method_result_dot_chain/auto.p",
 				"@get_connect_data[]\n" +

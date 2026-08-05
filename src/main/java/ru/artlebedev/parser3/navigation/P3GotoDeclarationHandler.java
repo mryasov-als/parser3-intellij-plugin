@@ -6,12 +6,15 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
+import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiManager;
+import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.psi.tree.IElementType;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.index.P3HashEntry;
 import ru.artlebedev.parser3.index.P3ClassIndex;
+import ru.artlebedev.parser3.index.P3LookupMode;
 import ru.artlebedev.parser3.index.P3MethodIndex;
 import ru.artlebedev.parser3.index.P3MethodCallIndex;
 import ru.artlebedev.parser3.index.P3ResolveResult;
@@ -21,12 +24,15 @@ import ru.artlebedev.parser3.index.P3ResolvedSegment;
 import ru.artlebedev.parser3.index.P3VariableAccessExpression;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
+import ru.artlebedev.parser3.index.P3VariableSymbol;
 import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.psi.P3PsiExtractor;
+import ru.artlebedev.parser3.references.P3VariableUsageService;
 import ru.artlebedev.parser3.utils.Parser3ChainUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
+import ru.artlebedev.parser3.utils.P3MethodCallResolver;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.util.ArrayList;
@@ -34,6 +40,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import ru.artlebedev.parser3.Parser3TokenTypes;
 
@@ -71,6 +78,27 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		// Проверяем что это релевантный токен
 		if (elementType == null) {
 			return null;
+		}
+
+		PsiFile declarationFile = PsiDocumentManager
+				.getInstance(sourceElement.getProject())
+				.getPsiFile(editor.getDocument());
+		if (declarationFile != null
+				&& isLiteralDotBracketKeyOffset(
+						declarationFile.getText(),
+						offset
+				)) {
+			PsiElement declarationElement = declarationFile.findElementAt(offset);
+			PsiElement[] usageDeclarationResult =
+					handleVariableUsageDeclarationNavigation(
+							declarationElement != null
+									? declarationElement
+									: sourceElement,
+							offset
+					);
+			if (usageDeclarationResult != null) {
+				return usageDeclarationResult;
+			}
 		}
 
 		if (!isPotentialNavigationElementType(elementType)) {
@@ -159,6 +187,11 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 					return targets;
 				}
 				return null;
+			}
+			PsiElement[] usageDeclarationResult =
+					handleVariableUsageDeclarationNavigation(sourceElement);
+			if (usageDeclarationResult != null) {
+				return usageDeclarationResult;
 			}
 			// Клик на var после $ — навигация к определению переменной
 			PsiElement[] dollarVarResult = handleDollarVariableNavigation(sourceElement);
@@ -252,17 +285,18 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 
 		Project project = sourceElement.getProject();
 
-		// Получаем видимые файлы
-		List<VirtualFile> visibleFiles = getVisibleFiles(project, file.getVirtualFile(), sourceElement.getTextOffset());
-
 		// Вызов метода объекта (^var.method[]) — определяем тип переменной
 		if (callInfo.isObjectMethodCall()) {
 			// Сначала проверяем: может это hash key (^var.key.), а не метод класса
 			// ^config.name. — name может быть ключом хеша, а не методом
 			PsiElement[] hashKeyResult = handleHashKeyNavigation(sourceElement);
 			if (hashKeyResult != null) return hashKeyResult;
-			return handleObjectMethodCall(sourceElement, callInfo.getVariableName(),
-					callInfo.getMethodName(), project, visibleFiles);
+			return handleObjectMethodCall(
+					sourceElement,
+					callInfo.getVariableName(),
+					callInfo.getMethodName(),
+					project
+			);
 		}
 
 		// Вызов метода класса (^ClassName::method[])
@@ -272,6 +306,13 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			return handleClassMethodCall(sourceElement, callInfo.getClassName(),
 					callInfo.getMethodName(), project, classVisibleFiles);
 		}
+
+		// Получаем видимые файлы для BASE/self/MAIN и простого вызова.
+		List<VirtualFile> visibleFiles = getVisibleFiles(
+				project,
+				file.getVirtualFile(),
+				sourceElement.getTextOffset()
+		);
 
 		// Вызов через BASE: — ищем в базовом классе
 		if (callInfo.isBaseCall()) {
@@ -300,49 +341,26 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			@NotNull PsiElement sourceElement,
 			@NotNull String variableName,
 			@NotNull String methodName,
-			@NotNull Project project,
-			@NotNull List<VirtualFile> visibleFiles
+			@NotNull Project project
 	) {
 		PsiFile file = sourceElement.getContainingFile();
 		if (file == null || file.getVirtualFile() == null) {
 			return PsiElement.EMPTY_ARRAY;
 		}
-
-		ru.artlebedev.parser3.index.P3VariableIndex varTypeIndex =
-				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(project);
-		P3ScopeContext scopeContext = new P3ScopeContext(project, file.getVirtualFile(), sourceElement.getTextOffset());
-		ru.artlebedev.parser3.index.P3ResolveResult resolvedCall =
-				varTypeIndex.withSharedResolveCache(() -> {
-					varTypeIndex.cacheScopeContextForRequest(scopeContext);
-					return varTypeIndex.resolveChainResult(
-							variableName + "." + methodName,
-							new P3ResolverContext(
-									project,
-									file.getVirtualFile(),
-									sourceElement.getTextOffset(),
-									scopeContext.getVariableSearchFiles(),
-									P3ResolverContext.Mode.NAVIGATION,
-									P3ResolverContext.LookupMode.CALL
-							)
-					);
-				});
-		P3ResolvedSegment resolvedSegment = resolvedCall != null && !resolvedCall.resolvedSegments.isEmpty()
-				? resolvedCall.resolvedSegments.get(resolvedCall.resolvedSegments.size() - 1)
-				: null;
-
-		if (DEBUG) System.out.println("[handleObjectMethodCall] variableName=" + variableName
-				+ " methodName=" + methodName + " resolvedSegment=" + resolvedSegment
-				+ " offset=" + sourceElement.getTextOffset());
-
-		if (resolvedSegment == null
-				|| (resolvedSegment.kind != P3ResolvedElement.Kind.METHOD
-				&& resolvedSegment.kind != P3ResolvedElement.Kind.GETTER
-				&& resolvedSegment.kind != P3ResolvedElement.Kind.BUILTIN_METHOD)) {
+		List<P3MethodDeclaration> declarations =
+				P3MethodCallResolver.resolveObjectMethodDeclarations(
+						project,
+						file.getVirtualFile(),
+						sourceElement.getTextOffset(),
+						variableName,
+						methodName
+				);
+		if (declarations.isEmpty()) {
 			return PsiElement.EMPTY_ARRAY;
 		}
-		return createMethodTargetsFromResolvedElements(
+		return createMethodTargets(
 				project,
-				List.of(resolvedSegment.resolvedElement),
+				declarations,
 				methodName
 		);
 	}
@@ -359,8 +377,8 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			return null;
 		}
 
-		ObjectChainContext chainContext = buildCaretObjectChainContext(searchFrom);
-		if (chainContext == null || chainContext.clickedIndex <= 0) {
+		P3PsiExtractor.ObjectChainInfo chainContext = P3PsiExtractor.parseObjectChain(sourceElement);
+		if (chainContext == null || chainContext.getClickedIndex() <= 0) {
 			return null;
 		}
 
@@ -371,7 +389,9 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 
 		Project project = sourceElement.getProject();
 		VirtualFile currentVFile = file.getVirtualFile();
-		String propertyChain = joinSegments(chainContext.segments, 0, chainContext.clickedIndex + 1);
+		List<String> segments = chainContext.getSegments();
+		int clickedIndex = chainContext.getClickedIndex();
+		String propertyChain = joinSegments(segments, 0, clickedIndex + 1);
 
 		P3VariableIndex varIndex = P3VariableIndex.getInstance(project);
 		P3ResolveResult resolvedResult = resolveChainAtOffset(
@@ -381,7 +401,7 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 				currentVFile,
 				sourceElement.getTextOffset()
 		);
-		String clickedName = chainContext.segments.get(chainContext.clickedIndex);
+		String clickedName = segments.get(clickedIndex);
 		P3ResolvedSegment resolvedSegment = findResolvedSegmentByLookupName(resolvedResult, clickedName);
 		if (!hasResolvedNavigationSource(resolvedSegment)) {
 			return null;
@@ -406,9 +426,9 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			return null;
 		}
 
-		ObjectChainContext chainContext = buildCaretObjectChainContext(searchFrom);
-		if (chainContext == null || chainContext.segments.size() < 3
-				|| chainContext.clickedIndex != chainContext.segments.size() - 1) {
+		P3PsiExtractor.ObjectChainInfo chainContext = P3PsiExtractor.parseObjectChain(sourceElement);
+		if (chainContext == null || chainContext.getSegments().size() < 2
+				|| !chainContext.isClickedLastSegment()) {
 			return null;
 		}
 
@@ -418,10 +438,18 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		}
 
 		Project project = sourceElement.getProject();
-		List<VirtualFile> visibleFiles = getVisibleFiles(project, file.getVirtualFile(), sourceElement.getTextOffset());
-		String variableName = joinSegments(chainContext.segments, 0, chainContext.segments.size() - 1);
-		String methodName = chainContext.segments.get(chainContext.segments.size() - 1);
-		return handleObjectMethodCall(sourceElement, variableName, methodName, project, visibleFiles);
+		P3VariableAccessExpression expression = chainContext.getExpression();
+		if (expression.parentChain == null) {
+			return null;
+		}
+		String variableName = expression.parentChain;
+		String methodName = expression.lookupName;
+		return handleObjectMethodCall(
+				sourceElement,
+				variableName,
+				methodName,
+				project
+		);
 	}
 
 	private @NotNull PsiElement getSearchElement(@NotNull PsiElement sourceElement) {
@@ -443,10 +471,26 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		if (file == null) {
 			return sourceElement;
 		}
+		PsiElement current = file.findElementAt(offset);
+		PsiElement afterDot = navigationTokenAfterDot(current);
+		if (afterDot != null) {
+			if (isDotInsideDollarChain(current)) {
+				return afterDot;
+			}
+			PsiElement beforeDot = unwrapSingleChild(current.getPrevSibling());
+			if (beforeDot != null && beforeDot.getNode() != null && isNavigationToken(beforeDot)) {
+				return beforeDot;
+			}
+		}
 		PsiElement previous = file.findElementAt(offset - 1);
 		if (previous != null && previous.getNode() != null
 				&& !isNavigationTokenStartingAtOffset(sourceElement, offset)
 				&& previous.getNode().getElementType() == Parser3TokenTypes.DOT) {
+			PsiElement currentToken = unwrapSingleChild(current);
+			if (isDotInsideDollarChain(previous)
+					&& currentToken != null && currentToken.getNode() != null && isNavigationToken(currentToken)) {
+				return currentToken;
+			}
 			PsiElement beforeDot = previous.getPrevSibling();
 			if (beforeDot != null && beforeDot.getNode() != null) {
 				return beforeDot;
@@ -458,8 +502,92 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		return previous != null ? previous : sourceElement;
 	}
 
+	private static @Nullable PsiElement navigationTokenAfterDot(@Nullable PsiElement element) {
+		if (element == null || element.getNode() == null
+				|| element.getNode().getElementType() != Parser3TokenTypes.DOT) {
+			return null;
+		}
+		PsiElement next = unwrapSingleChild(element.getNextSibling());
+		if (next == null || next.getNode() == null || !isNavigationToken(next)) {
+			return null;
+		}
+		return next;
+	}
+
+	private static boolean isDotInsideDollarChain(@Nullable PsiElement dotElement) {
+		if (dotElement == null || dotElement.getNode() == null
+				|| dotElement.getNode().getElementType() != Parser3TokenTypes.DOT) {
+			return false;
+		}
+		PsiFile file = dotElement.getContainingFile();
+		if (file == null) {
+			return false;
+		}
+		return findAdjacentDollarChainBefore(file.getText(), dotElement.getTextOffset()) >= 0;
+	}
+
+	private static int findAdjacentDollarChainBefore(@NotNull String text, int fromOffset) {
+		for (int i = fromOffset; i >= 0; i--) {
+			char ch = text.charAt(i);
+			if (ch == '$') return i;
+			if (ch == ']' || ch == ')' || ch == '}') {
+				i = findMatchingOpenBracketBefore(text, i, ch);
+				if (i < 0) return -1;
+				continue;
+			}
+			if (Character.isLetterOrDigit(ch) || ch == '_' || ch == '.' || ch == ':' || ch == '{') {
+				continue;
+			}
+			return -1;
+		}
+		return -1;
+	}
+
+	private static int findMatchingOpenBracketBefore(@NotNull String text, int closeOffset, char closeChar) {
+		char openChar = switch (closeChar) {
+			case ']' -> '[';
+			case ')' -> '(';
+			case '}' -> '{';
+			default -> 0;
+		};
+		if (openChar == 0) return -1;
+		int depth = 0;
+		for (int i = closeOffset; i >= 0; i--) {
+			char ch = text.charAt(i);
+			if (ch == closeChar) {
+				depth++;
+				continue;
+			}
+			if (ch == openChar) {
+				depth--;
+				if (depth == 0) return i;
+			}
+			if ((ch == '\n' || ch == '\r' || ch == ';') && depth <= 1) {
+				return -1;
+			}
+		}
+		return -1;
+	}
+
+	private static @Nullable PsiElement unwrapSingleChild(@Nullable PsiElement element) {
+		if (element == null) {
+			return null;
+		}
+		if (element.getFirstChild() != null && element.getFirstChild() == element.getLastChild()) {
+			return element.getFirstChild();
+		}
+		return element;
+	}
+
 	private static boolean isNavigationTokenStartingAtOffset(@NotNull PsiElement sourceElement, int offset) {
 		if (sourceElement.getTextOffset() != offset || sourceElement.getNode() == null) {
+			return false;
+		}
+		return isNavigationToken(sourceElement);
+	}
+
+	private static boolean isNavigationToken(@NotNull PsiElement sourceElement) {
+		if (sourceElement.getNode() == null) {
 			return false;
 		}
 		IElementType elementType = sourceElement.getNode().getElementType();
@@ -493,53 +621,12 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		return element != null && element.getNode() != null && element.getNode().getElementType() == tokenType;
 	}
 
-	private @Nullable ObjectChainContext buildCaretObjectChainContext(@NotNull PsiElement clickedElement) {
-		ArrayList<String> reversedSegments = new ArrayList<>();
-		PsiElement current = clickedElement;
-		boolean foundRoot = false;
-
-		while (current != null) {
-			String text = current.getText();
-			if (text == null || text.isEmpty()) {
-				return null;
-			}
-
-			boolean isRoot = text.startsWith("^");
-			String segment = isRoot ? text.substring(1) : text;
-			if (segment.isEmpty()) {
-				return null;
-			}
-			reversedSegments.add(segment);
-
-			if (isRoot) {
-				foundRoot = true;
-				break;
-			}
-
-			PsiElement prev = current.getPrevSibling();
-			if (!hasSiblingToken(prev, Parser3TokenTypes.DOT)) {
-				return null;
-			}
-			current = prev.getPrevSibling();
-		}
-
-		if (!foundRoot || reversedSegments.isEmpty()) {
-			return null;
-		}
-
-		Collections.reverse(reversedSegments);
-		return new ObjectChainContext(reversedSegments, reversedSegments.size() - 1);
-	}
-
-	private static @NotNull String joinSegments(@NotNull List<String> segments, int fromInclusive, int toExclusive) {
-		StringBuilder builder = new StringBuilder();
-		for (int i = fromInclusive; i < toExclusive; i++) {
-			if (builder.length() > 0) {
-				builder.append('.');
-			}
-			builder.append(segments.get(i));
-		}
-		return builder.toString();
+	private static @NotNull String joinSegments(
+			@NotNull List<String> segments,
+			int fromInclusive,
+			int toExclusive
+	) {
+		return String.join(".", segments.subList(fromInclusive, toExclusive));
 	}
 
 	private PsiElement @Nullable [] createVariableNavigationTarget(
@@ -558,16 +645,6 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			return null;
 		}
 		return new PsiElement[]{P3NavigationTargets.createVariableTarget(targetElement, targetVFile, targetOffset)};
-	}
-
-	private static final class ObjectChainContext {
-		final @NotNull List<String> segments;
-		final int clickedIndex;
-
-		ObjectChainContext(@NotNull List<String> segments, int clickedIndex) {
-			this.segments = segments;
-			this.clickedIndex = clickedIndex;
-		}
 	}
 
 	/**
@@ -675,6 +752,8 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 	private PsiElement @Nullable [] handleDollarVariableNavigation(@NotNull PsiElement sourceElement) {
 		IElementType elementType = sourceElement.getNode().getElementType();
 		String varKey = null;
+		P3PsiExtractor.VariableRootInfo parsedRoot =
+				P3PsiExtractor.parseVariableRoot(sourceElement);
 
 		PsiElement searchFrom = sourceElement;
 		PsiElement parent = sourceElement.getParent();
@@ -711,11 +790,9 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		}
 
 		if (elementType == Parser3TokenTypes.DOLLAR_VARIABLE) {
-			// Клик на $ — берём имя из следующего VARIABLE токена
-			PsiElement next = searchFrom.getNextSibling();
-			if (next != null && next.getNode() != null
-					&& next.getNode().getElementType() == Parser3TokenTypes.VARIABLE) {
-				varKey = next.getText();
+			// Клик на $ использует тот же root extractor, что Find Usages.
+			if (parsedRoot != null) {
+				varKey = parsedRoot.getVarKey();
 			}
 		} else if (elementType == Parser3TokenTypes.NUMBER) {
 			// Клик на числовой индекс: $arr.0 → навигация по hash key chain
@@ -816,6 +893,12 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 
 		Project project = sourceElement.getProject();
 		VirtualFile currentVFile = file.getVirtualFile();
+		P3PsiExtractor.VariableRootInfo root = parsedRoot;
+		if (root != null
+				&& root.getLookupMode() == P3LookupMode.WRITE
+				&& varKey.equals(root.getVarKey())) {
+			return createVariableUsageNavigationTargets(project, currentVFile, root);
+		}
 
 		// Вычисляем offset начала $ — индекс хранит offset $, а sourceElement может быть на имени.
 		// Передаём dollarOffset в findVariable, чтобы текущее присваивание не попало в результат
@@ -841,6 +924,111 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		}
 
 		return target;
+	}
+
+	private PsiElement @Nullable [] handleVariableUsageDeclarationNavigation(
+			@NotNull PsiElement sourceElement
+	) {
+		return handleVariableUsageDeclarationNavigation(
+				sourceElement,
+				sourceElement.getTextOffset()
+		);
+	}
+
+	private PsiElement @Nullable [] handleVariableUsageDeclarationNavigation(
+			@NotNull PsiElement sourceElement,
+			int declarationOffset
+	) {
+		PsiFile file = sourceElement.getContainingFile();
+		if (file == null || file.getVirtualFile() == null) {
+			return null;
+		}
+
+		Project project = sourceElement.getProject();
+		P3VariableUsageService usageService =
+				P3VariableUsageService.getInstance(project);
+		P3VariableUsageService.DeclarationUsageResult declarationUsageResult =
+				usageService.findDeclarationUsages(
+						file.getVirtualFile(),
+						declarationOffset,
+						GlobalSearchScope.projectScope(project)
+				);
+		if (declarationUsageResult == null) {
+			return null;
+		}
+
+		PsiElement[] targets = createVariableUsageNavigationTargets(
+				project,
+				declarationUsageResult.usages(),
+				usage -> P3VariableUsageService.isSelectedDeclaration(
+						usage,
+						declarationUsageResult.target()
+				)
+		);
+		return targets.length > 0 ? targets : null;
+	}
+
+	private PsiElement @NotNull [] createVariableUsageNavigationTargets(
+			@NotNull Project project,
+			@NotNull VirtualFile selectedFile,
+			@NotNull P3PsiExtractor.VariableRootInfo root
+	) {
+		P3VariableUsageService usageService =
+				P3VariableUsageService.getInstance(project);
+		P3VariableSymbol symbol = usageService.resolveSymbol(
+				selectedFile,
+				root.getVarKey(),
+				root.getStartOffset(),
+				root.getLookupMode()
+		);
+		if (symbol == null) {
+			return PsiElement.EMPTY_ARRAY;
+		}
+
+		List<P3VariableUsageService.VariableUsage> usages = usageService.findUsages(
+				symbol,
+				GlobalSearchScope.projectScope(project)
+		);
+		return createVariableUsageNavigationTargets(
+				project,
+				usages,
+				usage -> P3VariableUsageService.isSelectedAssignment(
+						usage,
+						selectedFile,
+						root.getStartOffset()
+				)
+		);
+	}
+
+	private PsiElement @NotNull [] createVariableUsageNavigationTargets(
+			@NotNull Project project,
+			@NotNull List<P3VariableUsageService.VariableUsage> usages,
+			@NotNull Predicate<P3VariableUsageService.VariableUsage> excludedUsage
+	) {
+		List<PsiElement> targets = new ArrayList<>(usages.size());
+		PsiManager psiManager = PsiManager.getInstance(project);
+		for (P3VariableUsageService.VariableUsage usage : usages) {
+			if (excludedUsage.test(usage)) {
+				continue;
+			}
+			PsiFile usageFile = psiManager.findFile(usage.getFile());
+			if (usageFile == null
+					|| usage.getStartOffset() < 0
+					|| usage.getStartOffset() >= usageFile.getTextLength()) {
+				continue;
+			}
+			PsiElement targetElement = usageFile.findElementAt(usage.getStartOffset());
+			if (targetElement != null) {
+				targets.add(P3NavigationTargets.createVariableTarget(
+						targetElement,
+						usage.getFile(),
+						usage.getStartOffset()
+				));
+			}
+		}
+		return targets.isEmpty()
+				? PsiElement.EMPTY_ARRAY
+				: targets.toArray(new PsiElement[0]);
 	}
 
 	/**
@@ -1034,44 +1222,17 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			return null;
 		}
 
-		// Находим текущий класс
-		int offset = sourceElement.getTextOffset();
-		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		P3ClassDeclaration currentClass = classIndex.findClassAtOffset(file.getVirtualFile(), offset);
-
-		if (currentClass == null) {
-			return null;
-		}
-
-		// Получаем имя базового класса
-		String baseClassName = currentClass.getBaseClassName();
-		if (baseClassName == null || baseClassName.isEmpty()) {
-			return null;
-		}
-
-		// Находим базовый класс
-		P3ClassDeclaration baseClass = classIndex.findLastInFiles(baseClassName, visibleFiles);
-		if (baseClass == null) {
-			return null;
-		}
-
-		// Ищем метод в базовом классе
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		List<P3MethodDeclaration> allMethods = methodIndex.findInFiles(methodName, visibleFiles);
-
-		// Фильтруем — оставляем только методы из базового класса и его иерархии
-		List<P3MethodDeclaration> baseMethods = new ArrayList<>();
-		for (P3MethodDeclaration method : allMethods) {
-			if (isMethodInClassHierarchy(method, baseClass, classIndex, visibleFiles)) {
-				baseMethods.add(method);
-			}
-		}
+		List<P3MethodDeclaration> baseMethods = P3MethodCallResolver.resolveBaseMethodDeclarations(
+				project,
+				file.getVirtualFile(),
+				sourceElement.getTextOffset(),
+				methodName,
+				visibleFiles
+		);
 
 		if (baseMethods.isEmpty()) {
 			return null;
 		}
-
-		Collections.reverse(baseMethods);
 		return createMethodTargets(project, baseMethods, methodName);
 	}
 
@@ -1219,17 +1380,20 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		Project project = sourceElement.getProject();
 		VirtualFile currentFile = file.getVirtualFile();
 
-		// Определяем класс-владелец метода
+		// Обратный Ctrl-клик сохраняет прежний быстрый индексный путь.
 		int offset = sourceElement.getTextOffset();
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
-		P3ClassDeclaration ownerClass = classIndex.findClassAtOffset(currentFile, offset);
-		String ownerClassName = ownerClass != null ? ownerClass.getName() : null;
-
-		// Ищем вызовы метода с оптимизацией
-		List<P3MethodCallIndex.MethodCallResult> calls = findMethodCallsOptimized(
-				project, currentFile, methodName, ownerClassName
-		);
-
+		P3ClassDeclaration ownerClass =
+				classIndex.findClassAtOffset(currentFile, offset);
+		String ownerClassName =
+				ownerClass != null ? ownerClass.getName() : null;
+		List<P3MethodCallIndex.MethodCallResult> calls =
+				findMethodCallsOptimized(
+						project,
+						currentFile,
+						methodName,
+						ownerClassName
+				);
 
 		if (calls.isEmpty()) {
 			return PsiElement.EMPTY_ARRAY;
@@ -1240,49 +1404,42 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 	}
 
 	/**
-	 * Оптимизированный поиск вызовов метода.
-	 *
-	 * Вместо того чтобы сначала вычислять обратную видимость для ВСЕХ файлов проекта
-	 * (что очень медленно), мы:
-	 * 1. Получаем из индекса ВСЕ вызовы метода (быстро, это просто чтение индекса)
-	 * 2. Фильтруем по видимости только файлы с вызовами
-	 *
-	 * Это намного быстрее, потому что вызовов конкретного метода обычно мало.
+	 * Быстрый поиск вызовов для обратного Ctrl-клика по объявлению.
 	 */
-	private @NotNull List<P3MethodCallIndex.MethodCallResult> findMethodCallsOptimized(
-			@NotNull Project project,
-			@NotNull VirtualFile currentFile,
-			@NotNull String methodName,
-			@Nullable String ownerClassName
-	) {
-		P3MethodCallIndex callIndex = P3MethodCallIndex.getInstance(project);
-
-		// Получаем ВСЕ вызовы метода из индекса (быстро)
-		List<P3MethodCallIndex.MethodCallResult> allCalls = callIndex.findByName(methodName);
-
+	private @NotNull List<P3MethodCallIndex.MethodCallResult>
+			findMethodCallsOptimized(
+					@NotNull Project project,
+					@NotNull VirtualFile currentFile,
+					@NotNull String methodName,
+					@Nullable String ownerClassName
+			) {
+		P3MethodCallIndex callIndex =
+				P3MethodCallIndex.getInstance(project);
+		List<P3MethodCallIndex.MethodCallResult> allCalls =
+				callIndex.findByName(methodName);
 		if (allCalls.isEmpty()) {
 			return Collections.emptyList();
 		}
 
-		// 2. Собираем уникальные файлы с вызовами
 		Set<VirtualFile> filesWithCalls = new HashSet<>();
 		for (P3MethodCallIndex.MethodCallResult call : allCalls) {
 			filesWithCalls.add(call.file);
 		}
-
-		// Фильтруем файлы через общий контекст обратной видимости.
-		List<VirtualFile> visibleFilesWithCalls = P3ScopeContext.filterFilesThatCanSeeMethod(
-				project,
-				currentFile,
-				ownerClassName,
-				new ArrayList<>(filesWithCalls));
-
+		List<VirtualFile> visibleFilesWithCalls =
+				P3ScopeContext.filterFilesThatCanSeeMethod(
+						project,
+						currentFile,
+						ownerClassName,
+						new ArrayList<>(filesWithCalls)
+				);
 		if (visibleFilesWithCalls.isEmpty()) {
 			return Collections.emptyList();
 		}
-
-		// 4. Теперь ищем вызовы только в видимых файлах с учётом класса-владельца
-		return callIndex.findCallsForMethod(methodName, ownerClassName, visibleFilesWithCalls);
+		return callIndex.filterCallsForMethod(
+				ownerClassName,
+				visibleFilesWithCalls,
+				allCalls
+		);
 	}
 
 	/**
@@ -2069,10 +2226,54 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		return fullChain != null ? new BracketHashChainInfo(fullChain, literalKey) : null;
 	}
 
+	private static boolean isLiteralDotBracketKeyOffset(
+			@NotNull String text,
+			int clickOffset
+	) {
+		int textLen = text.length();
+		if (clickOffset < 0 || clickOffset >= textLen) {
+			return false;
+		}
+		int openBracket = -1;
+		for (int i = clickOffset; i >= 0; i--) {
+			char ch = text.charAt(i);
+			if (ch == '[') {
+				openBracket = i;
+				break;
+			}
+			if (ch == '\n' || ch == '\r') {
+				return false;
+			}
+		}
+		if (openBracket < 0) {
+			return false;
+		}
+		int closeBracket =
+				Parser3ChainUtils.findMatchingBracket(text, openBracket, textLen, '[');
+		if (closeBracket < 0 || clickOffset > closeBracket) {
+			return false;
+		}
+		String bracketText = text.substring(openBracket, closeBracket + 1);
+		if (Parser3ChainUtils.tryExtractLiteralBracketKey(bracketText) == null) {
+			return false;
+		}
+		int beforeBracket = openBracket - 1;
+		while (beforeBracket >= 0
+				&& Character.isWhitespace(text.charAt(beforeBracket))) {
+			beforeBracket--;
+		}
+		return beforeBracket >= 0 && text.charAt(beforeBracket) == '.';
+	}
+
 	private static int findChainDollarBefore(@NotNull String text, int fromOffset) {
 		for (int i = fromOffset; i >= 0; i--) {
 			char ch = text.charAt(i);
 			if (ch == '$') return i;
+			if (ch == ']' || ch == ')' || ch == '}') {
+				i = findMatchingOpenBracketBefore(text, i, ch);
+				if (i < 0) return -1;
+				continue;
+			}
 			if (ch == '\n' || ch == '\r' || ch == ';' || ch == '{' || ch == '}') break;
 		}
 		return -1;

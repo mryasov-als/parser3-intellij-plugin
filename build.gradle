@@ -7,7 +7,8 @@ def pluginVersion = providers.gradleProperty("pluginVersion").get()
 
 dependencies {
 	intellijPlatform {
-		intellijIdea("2026.1")
+		intellijIdea("2026.1.3")
+		bundledPlugin("com.intellij.css")
 		pluginVerifier()
 		testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform.INSTANCE)
 	}
@@ -24,6 +25,7 @@ java {
 
 intellijPlatform {
 	buildSearchableOptions = false
+	instrumentCode = false
 
 	runIde {
 		jvmArgs '-Xmx4096m'
@@ -36,16 +38,18 @@ intellijPlatform {
 		description = 'Parser3 language support for IntelliJ IDEA: syntax highlighting, code completion, navigation, quick documentation, formatting, folding, HTML/CSS/JavaScript/SQL injections, and safe refactoring for @USE and ^use[] paths.<br /><br /><em>Requires IntelliJ IDEA 2026.1 or newer.</em>'
 		changeNotes = '''
 			<ul>
-				<li>Reworked variable resolution around a unified resolver, value graph, and operation model so completion, navigation, documentation, and type inference use the same source of truth.</li>
-				<li>Improved completion and navigation for hash keys, table columns, SQL result fields, getter results, wildcard hashes, aliases, MAIN/self variables, and autouse-visible classes.</li>
-				<li>Improved foreach, sort, array, hash, and method-result shape inference, including nested values and copied or reassigned hash/table rows.</li>
-				<li>Added and refined builtin completion and documentation for status fields, file:list columns, request document-root, trim directions, date fields, unknown receivers, and MAIN service methods.</li>
-				<li>Improved SQL support: typed SQL calls, one-line and nested SQL auto-popup, SQL column completion for hash rows, and highlighting of ${...} expressions with colons inside SQL.</li>
-				<li>Fixed completion insertion issues that could corrupt Parser3 code or injected HTML/CSS/JavaScript, including scoped variables, Parser3 substitutions, and multiline paste/indent handling.</li>
-				<li>Fixed navigation for root/read-chain variables, object chains, hash keys, SQL keys, getters, object methods, BASE getters, and CLASS/use-only scenarios.</li>
-				<li>Improved performance: cached resolver contexts and CLASS navigation, reduced repeated visible-file and autouse scans, avoided forced Parser3 reindexing on startup, and skipped excluded folders.</li>
-				<li>Fixed several freezes and crashes, including indexing loops, StackOverflow cases, self-references through split, stale injected editors, and invalid SQL auto-popup editors.</li>
-				<li>Fixed parser and editor edge cases: comments with brackets, formatting after hash options, Enter before Parser3 variables in SQL injections, JSON arrays in text brackets, escaped semicolon strings, and hex escapes in table headers.</li>
+				<li>Significantly improved completion performance on large projects: added caches for scopes, classes, methods, resolver context, and repeated chains; reduced repeated autouse and visible-file scans.</li>
+				<li>Improved navigation and Find Usages for variables, hash keys, parameters, methods, and classes: added precise Find Usages, reverse navigation, and fast Parser3 structure navigation.</li>
+				<li>Added a fast Parser3 class and method structure for file navigation.</li>
+				<li>Fixed and improved completion and navigation for MAIN, self, BASE, read-chain, aliases, getters, nested object chains, and hash-key scenarios.</li>
+				<li>Improved method result resolution: hash/table/array shapes, foreach values, method parameters, alternative ^return[] branches, source refs, and wildcard keys are preserved more accurately.</li>
+				<li>Improved support for @OPTIONS locals, @USE/^use[], $.main in ^use, and autouse/auto-chain visibility.</li>
+				<li>Improved SQL support: restored SQL keyword completion in multiline queries; fixed nested SQL auto-popup, SQL WHERE, typed SQL calls, and hash::sql container/row handling.</li>
+				<li>Improved HTML/CSS/JS injections: fixed HTML/CSS completion in multiline blocks, HTML form fields, injected editor handling, and protection of HTML templates from corrupting tag tails.</li>
+				<li>Fixed completion insertion issues: extra dots, {} / [] bracket selection, object-method insertion, scoped variables, braced values, and Parser3 substitutions.</li>
+				<li>Added and refined builtin hints: env, form, request.document-root, file:list, status, date, trim, unknown receivers, and MAIN service methods.</li>
+				<li>Fixed parser and editor edge cases: Enter between HTML tags, Enter before Parser3 variables in SQL, auto-formatting of closing brackets in injected editors, multiline OPTIONS, CRLF offsets, and comments with brackets.</li>
+				<li>Fixed freezes and crashes: resolver recursion, indexing loops, stale injected editors, Find Usages in files of other languages, and navigation in CRLF files.</li>
 			</ul>
 		'''
 		vendor {
@@ -65,9 +69,40 @@ tasks.withType(JavaCompile).configureEach {
 
 test {
 	useJUnit()
+	exclude 'ru/artlebedev/parser3/performance/**'
 	testLogging {
 		events "passed", "skipped", "failed"
 		showStandardStreams = true
 		exceptionFormat = 'full'
+	}
+}
+
+
+intellijPlatformTesting {
+	testIde {
+		completionBenchmark {
+			testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform.INSTANCE)
+			task {
+				group = 'verification'
+				description = 'Запускает отдельные нагрузочные benchmark-тесты Parser3 completion и индексации.'
+				testClassesDirs = sourceSets.test.output.classesDirs
+				classpath += sourceSets.test.runtimeClasspath
+				useJUnit()
+				include '**/performance/P3BenchmarkSuite.class'
+				include '**/performance/P3CompletionColdPathBenchmark.class'
+				include '**/performance/P3MainObjectChainCompletionBenchmark.class'
+				include '**/performance/P3VariableUsagesBenchmark.class'
+				include '**/performance/P3StructureViewBenchmark.class'
+				systemProperty 'p3.completion.metrics', 'true'
+				maxParallelForks = 1
+				forkEvery = 0
+				outputs.upToDateWhen { false }
+				testLogging {
+					events "passed", "skipped", "failed"
+					showStandardStreams = true
+					exceptionFormat = 'full'
+				}
+			}
+		}
 	}
 }

@@ -203,8 +203,10 @@ public class x14_PseudoHashCompletionTest extends Parser3TestCase {
 				parser223RealCurlLoad("\t$.httpheader[\n\t\t$.A<caret>\n\t]\n")
 		);
 
-		assertContainsCompletion(completions, "Arhorization",
-				"Реальный Parser3 223-curl: во вложенном httpheader должен предлагаться Arhorization");
+		assertContainsCompletion(completions, "Authorization",
+				"Реальный Parser3 223-curl: во вложенном httpheader должен предлагаться Authorization");
+		assertFalse("Опечатка Arhorization не должна попадать в completion: " + completions,
+				completions.contains("Arhorization"));
 	}
 
 	public void testCurlOptionsUsesSamePseudoHashCompletionConfig() {
@@ -378,7 +380,7 @@ public class x14_PseudoHashCompletionTest extends Parser3TestCase {
 	public void testPseudoHashInsertReplacesExistingNestedSquareBrackets() {
 		createParser3File(
 				"test_insert_replace_nested_square.p",
-				parser223RealCurlLoad("\t$.httpheader[\n\t\t$.Arhorizati<caret>[]\n\t]\n")
+				parser223RealCurlLoad("\t$.httpheader[\n\t\t$.Authorizati<caret>[]\n\t]\n")
 		);
 
 		myFixture.complete(CompletionType.BASIC);
@@ -386,17 +388,18 @@ public class x14_PseudoHashCompletionTest extends Parser3TestCase {
 		assertNotNull("Должны быть варианты completion", elements);
 
 		LookupElement authorizationElement = Arrays.stream(elements)
-				.filter(element -> "Arhorization".equals(element.getLookupString()))
+				.filter(element -> "Authorization".equals(element.getLookupString()))
 				.findFirst()
 				.orElse(null);
-		assertNotNull("Должен быть вариант Arhorization", authorizationElement);
+		assertNotNull("Должен быть вариант Authorization", authorizationElement);
 
 		myFixture.getLookup().setCurrentItem(authorizationElement);
 		myFixture.finishLookup('\n');
 
 		String text = myFixture.getEditor().getDocument().getText();
-		assertTrue("После вставки должен остаться один блок $.Arhorization[]: " + text, text.contains("$.Arhorization[]"));
-		assertFalse("После вставки не должно быть $.Arhorization[][]: " + text, text.contains("$.Arhorization[][]"));
+		assertTrue("После вставки должен остаться один блок $.Authorization[]: " + text, text.contains("$.Authorization[]"));
+		assertFalse("После вставки не должно быть $.Authorization[][]: " + text, text.contains("$.Authorization[][]"));
+		assertFalse("После вставки не должно быть опечатки $.Arhorization[]: " + text, text.contains("$.Arhorization[]"));
 	}
 	public void testPseudoHashDoesNotFallbackToRegularVariables() {
 		List<String> completions = getCompletions(

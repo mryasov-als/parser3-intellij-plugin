@@ -584,10 +584,26 @@ final class Parser3SinglePassLexer {
 					continue;
 				}
 				if (text.charAt(pos) == '{' && !Parser3LexerUtils.isEscapedByCaret(text, pos)) {
-					parseBrace(inSql ? LiteralKind.SQL_BLOCK : literalKind, inSql, false);
+					// Фигурное значение переменной всегда code/junction и не наследует строковый режим внешних [].
+					parseVariableBrace(inSql);
 					continue;
 				}
 				break;
+			}
+		}
+
+		private void parseVariableBrace(boolean inSql) {
+			if (inSql) {
+				parseBrace(LiteralKind.SQL_BLOCK, true, false);
+				return;
+			}
+
+			boolean outerHtmlActive = methodHtmlActive;
+			methodHtmlActive = false;
+			try {
+				parseBrace(LiteralKind.TEMPLATE_DATA, false, false);
+			} finally {
+				methodHtmlActive = outerHtmlActive;
 			}
 		}
 
@@ -750,7 +766,7 @@ final class Parser3SinglePassLexer {
 		}
 
 		private void parseBracket(@NotNull LiteralKind innerLiteral, boolean inSql, boolean mergeIndentedNewline) {
-			int closePos = Parser3LexerUtils.findMatchingSquareBracket(text, pos, length);
+			int closePos = Parser3LexerUtils.findMatchingCodeSquareBracket(text, pos, length);
 			int limit = closePos >= 0 ? closePos : findUnterminatedRecoveryLimit(pos + 1);
 			add(pos, pos + 1, "LBRACKET");
 			pos++;
@@ -839,7 +855,9 @@ final class Parser3SinglePassLexer {
 		}
 
 		private void parseBrace(@NotNull LiteralKind kind, boolean inSql, boolean expressionContent) {
-			int closePos = Parser3LexerUtils.findMatchingBrace(text, pos, length);
+			int closePos = inSql
+					? Parser3LexerUtils.findMatchingBrace(text, pos, length)
+					: Parser3LexerUtils.findMatchingCodeBrace(text, pos, length);
 			int limit = closePos >= 0 ? closePos : findUnterminatedRecoveryLimit(pos + 1);
 			add(pos, pos + 1, "LBRACE");
 			pos++;

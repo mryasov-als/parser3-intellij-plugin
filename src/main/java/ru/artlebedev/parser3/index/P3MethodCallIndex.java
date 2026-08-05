@@ -3,6 +3,7 @@ package ru.artlebedev.parser3.index;
 import com.intellij.openapi.components.Service;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.util.indexing.FileBasedIndex;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -10,8 +11,11 @@ import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Сервис для поиска вызовов методов через индекс.
@@ -50,6 +54,19 @@ public final class P3MethodCallIndex {
 	 * Находит все вызовы метода по имени во всех файлах проекта.
 	 */
 	public @NotNull List<MethodCallResult> findByName(@NotNull String methodName) {
+		return findByName(
+				methodName,
+				P3IndexMaintenance.getParser3IndexScope(project)
+		);
+	}
+
+	/**
+	 * Находит все вызовы метода по имени в указанной области поиска.
+	 */
+	public @NotNull List<MethodCallResult> findByName(
+			@NotNull String methodName,
+			@NotNull GlobalSearchScope scope
+	) {
 		List<MethodCallResult> results = new ArrayList<>();
 		FileBasedIndex index = FileBasedIndex.getInstance();
 
@@ -63,7 +80,7 @@ public final class P3MethodCallIndex {
 					}
 					return true;
 				},
-				P3IndexMaintenance.getParser3IndexScope(project)
+				scope
 		);
 
 		return results;
@@ -74,21 +91,42 @@ public final class P3MethodCallIndex {
 	 */
 	public @NotNull List<MethodCallResult> findInFiles(@NotNull String methodName, @NotNull List<VirtualFile> files) {
 		List<MethodCallResult> results = new ArrayList<>();
-		FileBasedIndex index = FileBasedIndex.getInstance();
-
-		for (VirtualFile file : files) {
-			List<P3MethodCallFileIndex.MethodCallInfo> calls = index.getValues(
-							P3MethodCallFileIndex.NAME,
-							methodName,
-							com.intellij.psi.search.GlobalSearchScope.fileScope(project, file)
-					).stream()
-					.flatMap(List::stream)
-					.toList();
-
-			for (P3MethodCallFileIndex.MethodCallInfo call : calls) {
-				results.add(new MethodCallResult(file, call));
-			}
+		if (files.isEmpty()) {
+			return results;
 		}
+
+		Map<VirtualFile, Integer> fileOrder = new HashMap<>(files.size());
+		for (int i = 0; i < files.size(); i++) {
+			fileOrder.putIfAbsent(files.get(i), i);
+		}
+
+		FileBasedIndex index = FileBasedIndex.getInstance();
+		index.processValues(
+				P3MethodCallFileIndex.NAME,
+				methodName,
+				null,
+				(file, calls) -> {
+					if (!fileOrder.containsKey(file)) {
+						return true;
+					}
+					for (P3MethodCallFileIndex.MethodCallInfo call : calls) {
+						results.add(new MethodCallResult(file, call));
+					}
+					return true;
+				},
+				GlobalSearchScope.filesScope(project, files)
+		);
+
+		results.sort((left, right) -> {
+			int fileCompare = Integer.compare(
+					fileOrder.getOrDefault(left.file, Integer.MAX_VALUE),
+					fileOrder.getOrDefault(right.file, Integer.MAX_VALUE)
+			);
+			if (fileCompare != 0) {
+				return fileCompare;
+			}
+			return Integer.compare(left.callInfo.offset, right.callInfo.offset);
+		});
 
 		return results;
 	}
@@ -118,28 +156,174 @@ public final class P3MethodCallIndex {
 			@Nullable String ownerClassName,
 			@NotNull List<VirtualFile> visibleFiles
 	) {
-		// Собираем все классы, от которых нужно искать вызовы
-		// Для именованного класса — сам класс и все его наследники
-		java.util.Set<String> relevantClasses = new java.util.HashSet<>();
+		return filterCallsForMethod(
+				ownerClassName,
+				visibleFiles,
+				findInFiles(methodName, visibleFiles)
+		);
+	}
+
+	/**
+	 * Фильтрует уже полученные из индекса вызовы для конкретного владельца метода.
+	 */
+	public @NotNull List<MethodCallResult> filterCallsForMethod(
+			@Nullable String ownerClassName,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull List<MethodCallResult> candidateCalls
+	) {
 		boolean ownerIsMain = (ownerClassName == null || "MAIN".equals(ownerClassName));
-
-		if (!ownerIsMain) {
-			relevantClasses.add(ownerClassName);
-			// Ищем наследников
-			java.util.Set<String> descendants = findDescendantClasses(ownerClassName, visibleFiles);
-			relevantClasses.addAll(descendants);
-		}
-
-		List<MethodCallResult> allCalls = findInFiles(methodName, visibleFiles);
+		java.util.Set<String> relevantClasses = collectRelevantClasses(
+				ownerClassName,
+				visibleFiles
+		);
+		Set<VirtualFile> visibleFileSet = Set.copyOf(visibleFiles);
 		List<MethodCallResult> matchingCalls = new ArrayList<>();
 
-		for (MethodCallResult call : allCalls) {
+		for (MethodCallResult call : candidateCalls) {
+			if (!visibleFileSet.contains(call.file)) {
+				continue;
+			}
 			if (isCallMatchingMethodWithInheritance(call, ownerClassName, ownerIsMain, relevantClasses)) {
 				matchingCalls.add(call);
 			}
 		}
 
 		return matchingCalls;
+	}
+
+	/**
+	 * Быстро отсекает заведомо чужие вызовы перед точным общим резолвером.
+	 * Метод возвращает надмножество: запасной путь MAIN, наследование
+	 * и переопределения окончательно различаются только по файлу
+	 * и смещению объявления.
+	 */
+	public @NotNull List<MethodCallResult> filterResolutionCandidates(
+			@Nullable String ownerClassName,
+			@NotNull List<MethodCallResult> candidateCalls
+	) {
+		boolean ownerIsMain =
+				ownerClassName == null || "MAIN".equals(ownerClassName);
+		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
+		Map<String, Boolean> relevantClassCache = new HashMap<>();
+		List<MethodCallResult> result = new ArrayList<>();
+		for (MethodCallResult candidate : candidateCalls) {
+			P3MethodCallFileIndex.MethodCallInfo call = candidate.callInfo;
+			if (ownerIsMain) {
+				if (call.callType == P3MethodCallFileIndex.CallType.MAIN
+						|| call.callType
+								== P3MethodCallFileIndex.CallType.SIMPLE
+						|| (call.callType
+								== P3MethodCallFileIndex.CallType.SELF
+								&& call.callerClassName == null)) {
+					result.add(candidate);
+				}
+				continue;
+			}
+
+			switch (call.callType) {
+				case CLASS_STATIC:
+				case CLASS_CONSTRUCTOR:
+					if (isSameOrDescendantClass(
+							call.targetClassName,
+							ownerClassName,
+							classIndex,
+							relevantClassCache,
+							new java.util.HashSet<>()
+					)) {
+						result.add(candidate);
+					}
+					break;
+				case SELF:
+				case SIMPLE:
+					if (isSameOrDescendantClass(
+							call.callerClassName,
+							ownerClassName,
+							classIndex,
+							relevantClassCache,
+							new java.util.HashSet<>()
+					)) {
+						result.add(candidate);
+					}
+					break;
+				case BASE:
+					if (isSameOrDescendantClass(
+							call.callerClassName,
+							ownerClassName,
+							classIndex,
+							relevantClassCache,
+							new java.util.HashSet<>()
+					)
+							&& !ownerClassName.equals(
+									call.callerClassName
+							)) {
+						result.add(candidate);
+					}
+					break;
+				case OBJECT:
+					result.add(candidate);
+					break;
+				case MAIN:
+				default:
+					break;
+			}
+		}
+		return result;
+	}
+
+	private boolean isSameOrDescendantClass(
+			@Nullable String className,
+			@NotNull String ownerClassName,
+			@NotNull P3ClassIndex classIndex,
+			@NotNull Map<String, Boolean> cache,
+			@NotNull java.util.Set<String> visiting
+	) {
+		if (className == null) {
+			return false;
+		}
+		if (ownerClassName.equals(className)) {
+			return true;
+		}
+		Boolean cached = cache.get(className);
+		if (cached != null) {
+			return cached;
+		}
+		if (!visiting.add(className)) {
+			return false;
+		}
+		for (P3ClassDeclaration declaration :
+			classIndex.findByName(className)) {
+			String baseClassName = declaration.getBaseClassName();
+			if (baseClassName != null
+					&& isSameOrDescendantClass(
+							baseClassName,
+							ownerClassName,
+							classIndex,
+							cache,
+							visiting
+					)) {
+				visiting.remove(className);
+				cache.put(className, true);
+				return true;
+			}
+		}
+		visiting.remove(className);
+		cache.put(className, false);
+		return false;
+	}
+
+	private @NotNull java.util.Set<String> collectRelevantClasses(
+			@Nullable String ownerClassName,
+			@NotNull List<VirtualFile> visibleFiles
+	) {
+		java.util.Set<String> relevantClasses = new java.util.HashSet<>();
+		if (ownerClassName == null || "MAIN".equals(ownerClassName)) {
+			return relevantClasses;
+		}
+		relevantClasses.add(ownerClassName);
+		relevantClasses.addAll(
+				findDescendantClasses(ownerClassName, visibleFiles)
+		);
+		return relevantClasses;
 	}
 
 	/**

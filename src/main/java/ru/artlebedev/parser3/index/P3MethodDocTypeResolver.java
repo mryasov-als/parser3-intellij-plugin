@@ -1,6 +1,7 @@
 package ru.artlebedev.parser3.index;
 
 import com.intellij.openapi.components.Service;
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectRootModificationTracker;
@@ -23,7 +24,7 @@ import java.util.Set;
  * Сначала использует inferred result из тела метода, затем тип из документации метода.
  */
 @Service(Service.Level.PROJECT)
-public final class P3MethodDocTypeResolver {
+public final class P3MethodDocTypeResolver implements Disposable {
 
 	private final Project project;
 	private static final boolean DEBUG_PERF = false;
@@ -44,6 +45,13 @@ public final class P3MethodDocTypeResolver {
 
 	public static P3MethodDocTypeResolver getInstance(@NotNull Project project) {
 		return project.getService(P3MethodDocTypeResolver.class);
+	}
+
+	@Override
+	public void dispose() {
+		synchronized (methodResultCacheLock) {
+			methodResultCache.clear();
+		}
 	}
 
 	private @Nullable P3ResolvedMethodResult getCachedMethodResult(@NotNull MethodResultKey key) {
@@ -192,36 +200,101 @@ public final class P3MethodDocTypeResolver {
 			@NotNull Set<String> visited
 	) {
 		long t0 = DEBUG_PERF ? System.currentTimeMillis() : 0;
+		boolean debugErrorChain = P3ErrorChainDebug.matchesMethod(methodName, ownerClass);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodIndex start",
+					"method=" + methodName
+							+ " owner=" + (ownerClass != null ? ownerClass : "-")
+							+ " visibleFiles=" + visibleFiles.size()
+							+ " visited=" + visited.size());
+		}
 		com.intellij.util.indexing.FileBasedIndex index = com.intellij.util.indexing.FileBasedIndex.getInstance();
 		com.intellij.psi.search.GlobalSearchScope scope =
 				P3IndexMaintenance.getParser3IndexScope(project);
 
 		final P3ResolvedMethodResult[] exact = {null};
 		final P3ResolvedMethodResult[] compatibleCandidate = {null};
+		List<VirtualFile> visibleFileList = new java.util.ArrayList<>(visibleFiles);
+		Map<VirtualFile, Map<String, List<P3VariableFileIndex.VariableRecord>>> parsedVariablesByFile =
+				new java.util.HashMap<>();
 		index.processValues(P3MethodFileIndex.NAME, methodName, null, (file, infos) -> {
 			if (!visibleFiles.contains(file)) return true;
+			if (debugErrorChain) {
+				P3ErrorChainDebug.log("methodIndex file",
+						"method=" + methodName
+								+ " file=" + file.getPath()
+								+ " infos=" + infos.size());
+			}
 
 			for (P3MethodFileIndex.MethodInfo info : infos) {
 				P3ResolvedValue resolved = resolveMethodInfo(info);
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodIndex candidate",
+							"method=" + methodName
+									+ " requestedOwner=" + (ownerClass != null ? ownerClass : "-")
+									+ " infoOwner=" + (info.ownerClass != null ? info.ownerClass : "-")
+									+ " file=" + file.getName()
+									+ " result=" + P3ErrorChainDebug.value(resolved));
+				}
 				resolved = bindSelfHashEntryMethodTargets(resolved, info.ownerClass);
+				resolved = resolveMethodLocalSourceRefs(
+						resolved,
+						info,
+						methodName,
+						file,
+						visibleFileList,
+						visited,
+						parsedVariablesByFile
+				);
 				resolved = attachHashEntryFiles(resolved, file);
 				resolved = resolveNestedMethodResultByIndex(resolved, info.ownerClass, visibleFiles, visited);
+				resolved = resolveNestedHashEntryMethodResultsByIndex(
+						resolved,
+						info.ownerClass,
+						visibleFiles,
+						visited,
+						MAX_NESTED_METHOD_RESULT_DEPTH
+				);
 				resolved = stripMethodLocalSourceRefs(resolved);
 				if (resolved == null) continue;
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodIndex resolved",
+							"method=" + methodName
+									+ " infoOwner=" + (info.ownerClass != null ? info.ownerClass : "-")
+									+ " file=" + file.getName()
+									+ " " + P3ErrorChainDebug.value(resolved));
+				}
 				P3ResolvedMethodResult methodResult =
 						P3ResolvedMethodResult.fromIndexedMethod(methodName, info, file, resolved);
 
 				if (ownerClass == null) {
 					if (info.ownerClass == null) {
+						if (debugErrorChain) {
+							P3ErrorChainDebug.log("methodIndex exact",
+									"method=" + methodName + " owner=- file=" + file.getPath());
+						}
 						exact[0] = methodResult;
 						return false;
 					}
 				} else if (ownerClass.equals(info.ownerClass)) {
+					if (debugErrorChain) {
+						P3ErrorChainDebug.log("methodIndex exact",
+								"method=" + methodName
+										+ " owner=" + ownerClass
+										+ " file=" + file.getPath());
+					}
 					exact[0] = methodResult;
 					return false;
 				}
 				if (compatibleCandidate[0] == null
 						&& isCompatibleMethodOwnerCandidate(ownerClass, info.ownerClass, visibleFiles)) {
+					if (debugErrorChain) {
+						P3ErrorChainDebug.log("methodIndex compatible",
+								"method=" + methodName
+										+ " requestedOwner=" + (ownerClass != null ? ownerClass : "-")
+										+ " infoOwner=" + (info.ownerClass != null ? info.ownerClass : "-")
+										+ " file=" + file.getPath());
+					}
 					compatibleCandidate[0] = methodResult;
 				}
 			}
@@ -229,6 +302,14 @@ public final class P3MethodDocTypeResolver {
 		}, scope);
 
 		P3ResolvedMethodResult result = exact[0] != null ? exact[0] : compatibleCandidate[0];
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodIndex end",
+					"method=" + methodName
+							+ " owner=" + (ownerClass != null ? ownerClass : "-")
+							+ " exact=" + (exact[0] != null)
+							+ " compatible=" + (compatibleCandidate[0] != null)
+							+ " result=" + (result != null ? P3ErrorChainDebug.shape(result.valueRef.shape) : "null"));
+		}
 
 		if (DEBUG_PERF) {
 			long elapsed = System.currentTimeMillis() - t0;
@@ -520,6 +601,53 @@ public final class P3MethodDocTypeResolver {
 
 	private @Nullable P3ResolvedValue resolveMethodLocalSourceRefs(
 			@Nullable P3ResolvedValue value,
+			@NotNull P3MethodFileIndex.MethodInfo methodInfo,
+			@NotNull String methodName,
+			@NotNull VirtualFile file,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull Set<String> visited,
+			@NotNull Map<VirtualFile, Map<String, List<P3VariableFileIndex.VariableRecord>>> parsedVariablesByFile
+	) {
+		if (value == null || value.hashKeys == null || value.hashKeys.isEmpty()
+				|| !hasMethodLocalSourceRef(value.hashKeys)) {
+			return value;
+		}
+		Map<String, List<P3VariableFileIndex.VariableRecord>> variables = parsedVariablesByFile.get(file);
+		if (variables == null) {
+			String text = readFileText(file);
+			if (text == null || text.isEmpty()) {
+				return value;
+			}
+			variables = P3VariableFileIndex.parseVariablesFromText(text);
+			parsedVariablesByFile.put(file, variables);
+		}
+		Map<String, P3HashEntry> hashKeys = resolveMethodLocalSourceRefs(
+				value.hashKeys,
+				variables,
+				methodInfo.ownerClass,
+				methodName,
+				visibleFiles,
+				visited
+		);
+		if (hashKeys == value.hashKeys) {
+			return value;
+		}
+		return new P3ResolvedValue(
+				value.className,
+				value.columns,
+				value.columnShape,
+				value.sourceVarKey,
+				hashKeys,
+				value.hashSourceVars,
+				value.methodName,
+				value.targetClassName,
+				value.receiverVarKey,
+				value.dynamicAccess
+		);
+	}
+
+	private @Nullable P3ResolvedValue resolveMethodLocalSourceRefs(
+			@Nullable P3ResolvedValue value,
 			@NotNull P3MethodDeclaration method,
 			@NotNull List<VirtualFile> visibleFiles,
 			@NotNull Set<String> visited
@@ -639,12 +767,16 @@ public final class P3MethodDocTypeResolver {
 						: nestedKeys,
 				info.offset,
 				info.file,
-				resolved != null && !isMethodLocalSourceRef(resolved.sourceVarKey) ? resolved.sourceVarKey : info.sourceVarKey,
+				resolved != null ? exportedResolvedSourceVarKey(resolved.sourceVarKey) : info.sourceVarKey,
 				resolved != null && resolved.methodName != null ? resolved.methodName : info.methodName,
 				resolved != null && resolved.targetClassName != null ? resolved.targetClassName : info.targetClassName,
 				resolved != null && resolved.receiverVarKey != null ? resolved.receiverVarKey : info.receiverVarKey,
 				info.syntheticReadChain
 		);
+	}
+
+	private static @Nullable String exportedResolvedSourceVarKey(@Nullable String sourceVarKey) {
+		return !isMethodLocalSourceRef(sourceVarKey) ? sourceVarKey : null;
 	}
 
 	private @Nullable P3ResolvedValue resolveMethodLocalSourceRefValue(
@@ -664,8 +796,28 @@ public final class P3MethodDocTypeResolver {
 			return null;
 		}
 		P3VariableAccessExpression parsed = P3VariableAccessExpression.parse(expression);
-		if (parsed.root.isEmpty() || parsed.segments.size() < 2) {
+		if (parsed.root.isEmpty()) {
 			return null;
+		}
+		if (parsed.segments.size() == 1) {
+			String visitKey = "method-local-source-var|" + ownerClass + "|" + ownerMethod
+					+ "|" + parsed.root + "|" + beforeOffset;
+			if (!visited.add(visitKey)) {
+				return null;
+			}
+			P3VariableParser.PreviousLocalValue local = P3VariableParser.resolvePreviousLocalValueRef(
+					parsed.root,
+					variables,
+					ownerClass,
+					ownerMethod,
+					beforeOffset,
+					new HashSet<>(),
+					value -> {
+						P3ResolvedValue resolved = resolveNestedMethodResult(value, ownerClass, visibleFiles, visited);
+						return resolved != null ? resolved : value;
+					}
+			);
+			return local != null ? local.value : null;
 		}
 		String receiverClass = findMethodLocalReceiverClass(
 				parsed.root,
@@ -1078,6 +1230,181 @@ public final class P3MethodDocTypeResolver {
 		);
 	}
 
+	private @Nullable P3ResolvedValue resolveNestedHashEntryMethodResultsByIndex(
+			@Nullable P3ResolvedValue value,
+			@Nullable String ownerClass,
+			@NotNull Set<VirtualFile> visibleFiles,
+			@NotNull Set<String> visited,
+			int maxDepth
+	) {
+		if (value == null || value.hashKeys == null || value.hashKeys.isEmpty() || maxDepth <= 0) {
+			return value;
+		}
+		java.util.Map<String, P3HashEntry> hashKeys =
+				resolveNestedHashEntryMethodResultsByIndex(value.hashKeys, ownerClass, visibleFiles, visited, maxDepth);
+		if (hashKeys == value.hashKeys) return value;
+		return P3ResolvedValue.of(
+				value.className,
+				value.columns,
+				value.sourceVarKey,
+				hashKeys,
+				value.hashSourceVars,
+				value.methodName,
+				value.targetClassName,
+				value.receiverVarKey
+		);
+	}
+
+	private @NotNull java.util.Map<String, P3HashEntry> resolveNestedHashEntryMethodResultsByIndex(
+			@NotNull java.util.Map<String, P3HashEntry> hashKeys,
+			@Nullable String ownerClass,
+			@NotNull Set<VirtualFile> visibleFiles,
+			@NotNull Set<String> visited,
+			int maxDepth
+	) {
+		java.util.Map<String, P3HashEntry> result = null;
+		for (java.util.Map.Entry<String, P3HashEntry> entry : hashKeys.entrySet()) {
+			P3HashEntry oldInfo = entry.getValue();
+			P3HashEntry newInfo = resolveNestedHashEntryMethodResultByIndex(
+					entry.getKey(),
+					oldInfo,
+					ownerClass,
+					visibleFiles,
+					visited,
+					maxDepth
+			);
+			if (newInfo != oldInfo) {
+				if (result == null) result = new java.util.LinkedHashMap<>(hashKeys);
+				result.put(entry.getKey(), newInfo);
+			}
+		}
+		return result != null ? result : hashKeys;
+	}
+
+	private @NotNull P3HashEntry resolveNestedHashEntryMethodResultByIndex(
+			@NotNull String entryKey,
+			@NotNull P3HashEntry info,
+			@Nullable String ownerClass,
+			@NotNull Set<VirtualFile> visibleFiles,
+			@NotNull Set<String> visited,
+			int maxDepth
+	) {
+		if (maxDepth <= 0) return info;
+		boolean debugErrorChain = P3ErrorChainDebug.matchesEntry(entryKey, info)
+				|| P3ErrorChainDebug.matchesMethod(info.methodName, info.targetClassName);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodIndex nested start",
+					"entryKey=" + entryKey
+							+ " owner=" + (ownerClass != null ? ownerClass : "-")
+							+ " depth=" + maxDepth
+							+ " info=" + P3ErrorChainDebug.entry(info));
+		}
+
+		if (P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(info.className)
+				&& info.methodName != null
+				&& !info.methodName.isEmpty()) {
+			String targetOwnerClass = info.targetClassName;
+			if ((targetOwnerClass == null || targetOwnerClass.isEmpty())
+					&& "self".equals(info.receiverVarKey)
+					&& ownerClass != null && !ownerClass.isEmpty()) {
+				targetOwnerClass = ownerClass;
+			}
+			if (info.receiverVarKey != null
+					&& !"self".equals(info.receiverVarKey)
+					&& (targetOwnerClass == null || targetOwnerClass.isEmpty())) {
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodIndex nested stop externalReceiver",
+							"entryKey=" + entryKey
+									+ " receiver=" + info.receiverVarKey
+									+ " method=" + info.methodName);
+				}
+				return info;
+			}
+
+			String visitKey = "hash-entry-index|" + info.methodName + "|" + targetOwnerClass + "|" + info.receiverVarKey;
+			if (!visited.add(visitKey)) {
+				if (debugErrorChain) {
+					P3ErrorChainDebug.log("methodIndex nested stop visited", "visitKey=" + visitKey);
+				}
+				return info;
+			}
+
+			P3ResolvedMethodResult methodResult = getMethodResolveResultByIndexQueryInternal(
+					info.methodName,
+					targetOwnerClass,
+					visibleFiles,
+					visited
+			);
+			P3ResolvedValue resolved = methodResult != null ? methodResult.valueRef.shape.toResolvedValue() : null;
+			resolved = bindSelfHashEntryMethodTargets(resolved, targetOwnerClass);
+			resolved = resolveNestedHashEntryMethodResultsByIndex(
+					resolved,
+					targetOwnerClass,
+					visibleFiles,
+					visited,
+					maxDepth - 1
+			);
+			if (debugErrorChain) {
+				P3ErrorChainDebug.log("methodIndex nested resolved",
+						"entryKey=" + entryKey
+								+ " method=" + info.methodName
+								+ " owner=" + (targetOwnerClass != null ? targetOwnerClass : "-")
+								+ " " + P3ErrorChainDebug.value(resolved));
+			}
+			if (resolved == null || resolved.isUnknown()) return info;
+			resolved = arrayElementValueForWildcardMethodEntry(entryKey, resolved);
+
+			P3HashEntry result = new P3HashEntry(
+					resolved.className,
+					resolved.columns != null ? resolved.columns : info.columns,
+					P3VariableEffectiveShape.mergeHashEntryMaps(resolved.hashKeys, info.nestedKeys),
+					info.offset,
+					info.file,
+					resolved.sourceVarKey != null ? resolved.sourceVarKey : info.sourceVarKey,
+					resolved.methodName != null ? resolved.methodName : info.methodName,
+					resolved.targetClassName != null ? resolved.targetClassName : info.targetClassName,
+					resolved.receiverVarKey != null ? resolved.receiverVarKey : info.receiverVarKey,
+					info.syntheticReadChain
+			);
+			if (debugErrorChain) {
+				P3ErrorChainDebug.log("methodIndex nested end",
+						"entryKey=" + entryKey + " result=" + P3ErrorChainDebug.entry(result));
+			}
+			return result;
+		}
+
+		if (info.nestedKeys == null || info.nestedKeys.isEmpty()) return info;
+		java.util.Map<String, P3HashEntry> nestedKeys =
+				resolveNestedHashEntryMethodResultsByIndex(info.nestedKeys, ownerClass, visibleFiles, visited, maxDepth);
+		if (nestedKeys == info.nestedKeys) return info;
+		P3HashEntry result = new P3HashEntry(
+				info.className,
+				info.columns,
+				nestedKeys,
+				info.offset,
+				info.file,
+				info.sourceVarKey,
+				info.methodName,
+				info.targetClassName,
+				info.receiverVarKey,
+				info.syntheticReadChain
+		);
+		if (debugErrorChain) {
+			P3ErrorChainDebug.log("methodIndex nested keys end",
+					"entryKey=" + entryKey + " result=" + P3ErrorChainDebug.entry(result));
+		}
+		return result;
+	}
+
+	private static @NotNull P3ResolvedValue arrayElementValueForWildcardMethodEntry(
+			@NotNull String entryKey,
+			@NotNull P3ResolvedValue resolved
+	) {
+		if (!"*".equals(entryKey) || !"array".equals(resolved.className)) return resolved;
+		P3HashEntry elementInfo = P3VariableEffectiveShape.mergeArrayElementInfos(resolved.hashKeys);
+		return elementInfo != null ? P3VariableParser.hashEntryToResolvedValue(elementInfo) : resolved;
+	}
+
 	private @NotNull java.util.Map<String, P3HashEntry> resolveNestedHashEntryMethodResults(
 			@NotNull java.util.Map<String, P3HashEntry> hashKeys,
 			@Nullable String ownerClass,
@@ -1089,6 +1416,7 @@ public final class P3MethodDocTypeResolver {
 		for (java.util.Map.Entry<String, P3HashEntry> entry : hashKeys.entrySet()) {
 			P3HashEntry oldInfo = entry.getValue();
 			P3HashEntry newInfo = resolveNestedHashEntryMethodResult(
+					entry.getKey(),
 					oldInfo,
 					ownerClass,
 					visibleFiles,
@@ -1104,6 +1432,7 @@ public final class P3MethodDocTypeResolver {
 	}
 
 	private @NotNull P3HashEntry resolveNestedHashEntryMethodResult(
+			@NotNull String entryKey,
 			@NotNull P3HashEntry info,
 			@Nullable String ownerClass,
 			@NotNull List<VirtualFile> visibleFiles,
@@ -1145,6 +1474,7 @@ public final class P3MethodDocTypeResolver {
 					maxDepth - 1
 			);
 			if (resolved == null || resolved.isUnknown()) return info;
+			resolved = arrayElementValueForWildcardMethodEntry(entryKey, resolved);
 
 			return new P3HashEntry(
 					resolved.className,

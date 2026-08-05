@@ -6,7 +6,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 
-import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +31,7 @@ public final class P3VariableScopeContext {
 	private final @NotNull Set<VirtualFile> positionallyVisibleFiles;
 	private final @NotNull Set<VirtualFile> explicitVariableUseOffsetFiles;
 	private final @NotNull Map<VirtualFile, Boolean> inheritedMainLocalsMap;
+	private final @NotNull Map<VirtualFile, Boolean> inheritedMainLocalsFallbackCache = new HashMap<>();
 	private final @NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap;
 
 	public P3VariableScopeContext(
@@ -66,7 +67,7 @@ public final class P3VariableScopeContext {
 				cursorOffset));
 		this.explicitVariableUseOffsetFiles = new HashSet<>(useOffsetMap.keySet());
 		this.inheritedMainLocalsMap = P3EffectiveScopeService.getInstance(project)
-				.buildInheritedMainLocalsMap(searchFiles, currentFile);
+				.buildInheritedMainLocalsMap(searchFiles, currentFile, useOffsetMap);
 		this.sourceMaxOffsetMap = sourceMaxOffsetMap;
 	}
 
@@ -101,8 +102,28 @@ public final class P3VariableScopeContext {
 		return currentFile;
 	}
 
+	public @NotNull Object getStableSnapshotIdentity() {
+		return scopeContext != null ? scopeContext : this;
+	}
+
+	public @Nullable Long getCachedExternalScopeHash() {
+		return scopeContext != null
+				? scopeContext.getCachedExternalVariableScopeHash()
+				: null;
+	}
+
+	public long cacheExternalScopeHash(long hash) {
+		return scopeContext != null
+				? scopeContext.cacheExternalVariableScopeHash(hash)
+				: hash;
+	}
+
 	public int getCursorOffset() {
 		return cursorOffset;
+	}
+
+	public boolean hasStableScopeSnapshot() {
+		return scopeContext != null;
 	}
 
 	public int getUseOffset(@NotNull VirtualFile sourceFile) {
@@ -142,8 +163,12 @@ public final class P3VariableScopeContext {
 		if (inheritedFromCurrentVisibility != null) {
 			return inheritedFromCurrentVisibility;
 		}
-		return P3EffectiveScopeService.getInstance(project)
-				.hasInheritedMainLocals(sourceFile, getFileEndOffset(sourceFile));
+		Boolean cached = inheritedMainLocalsFallbackCache.get(sourceFile);
+		if (cached != null) return cached;
+		boolean result = P3EffectiveScopeService.getInstance(project)
+				.hasInheritedMainLocalsAtFileEnd(sourceFile);
+		inheritedMainLocalsFallbackCache.put(sourceFile, result);
+		return result;
 	}
 
 	private boolean hasExplicitVariableUseOffset(@NotNull VirtualFile sourceFile) {
@@ -153,17 +178,4 @@ public final class P3VariableScopeContext {
 		return explicitVariableUseOffsetFiles.contains(sourceFile);
 	}
 
-	private static int getFileEndOffset(@NotNull VirtualFile file) {
-		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
-				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
-		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
-		if (document != null && documentManager.isDocumentUnsaved(document)) {
-			return document.getTextLength();
-		}
-		try {
-			return new String(file.contentsToByteArray(), StandardCharsets.UTF_8).length();
-		} catch (Exception ignored) {
-			return 0;
-		}
-	}
 }

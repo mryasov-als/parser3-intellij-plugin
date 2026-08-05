@@ -195,6 +195,35 @@ public class x8_FormattingTest extends Parser3TestCase {
 		);
 	}
 
+	public void testUnclosedHtmlInsideHashCurlyDoesNotIndentOuterCode() {
+		String input = "@main[]\n" +
+				"$data[\n" +
+				"\t$.html{\n" +
+				"\t\tText <strong>tag\n" +
+				"\t\t}\n" +
+				"\t]\n" +
+				"\n" +
+				"\toutside parser text\n";
+
+		PsiFile file = createParser3File("hash_curly_html_scope.p", input);
+
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> {
+			CodeStyleManager.getInstance(getProject()).reformat(file);
+		});
+
+		assertEquals(
+				"@main[]\n" +
+						"$data[\n" +
+						"\t$.html{\n" +
+						"\t\tText <strong>tag\n" +
+						"\t}\n" +
+						"]\n" +
+						"\n" +
+						"outside parser text\n",
+				file.getText()
+		);
+	}
+
 	/**
 	 * Тест сохранения комментариев внутри выражений
 	 */

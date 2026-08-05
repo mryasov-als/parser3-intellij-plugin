@@ -4,6 +4,7 @@ import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ModuleRootManager;
+import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VfsUtilCore;
 import com.intellij.psi.search.FilenameIndex;
@@ -13,8 +14,10 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.Parser3FileType;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -76,7 +79,59 @@ public final class Parser3FileUtils {
 					+ " sample=" + samplePaths(result));
 		}
 
-		return result;
+		ArrayList<VirtualFile> ordered = new ArrayList<>(result);
+		ordered.sort(Parser3FileUtils::compareCanonicalProjectFiles);
+		return List.copyOf(ordered);
+	}
+
+	/**
+	 * Возвращает только Parser3-файлы под project base, которые не покрываются
+	 * обычными content roots. Индексируемые поддеревья пропускаются целиком.
+	 */
+	public static @NotNull Collection<VirtualFile> getUnindexedProjectParser3Files(
+			@NotNull Project project
+	) {
+		VirtualFile baseDir = project.getBaseDir();
+		if (baseDir == null || !baseDir.isValid()) return List.of();
+		LinkedHashSet<VirtualFile> result = new LinkedHashSet<>();
+		ProjectFileIndex fileIndex = ProjectFileIndex.getInstance(project);
+		collectUnindexedProjectFiles(fileIndex, baseDir, result);
+		ArrayList<VirtualFile> ordered = new ArrayList<>(result);
+		ordered.sort(Parser3FileUtils::compareCanonicalProjectFiles);
+		return List.copyOf(ordered);
+	}
+
+	private static void collectUnindexedProjectFiles(
+			@NotNull ProjectFileIndex fileIndex,
+			@NotNull VirtualFile file,
+			@NotNull Set<VirtualFile> result
+	) {
+		if (!file.isValid() || fileIndex.isExcluded(file)) return;
+		if (fileIndex.isInContent(file)) return;
+		if (file.isDirectory()) {
+			for (VirtualFile child : file.getChildren()) {
+				collectUnindexedProjectFiles(fileIndex, child, result);
+			}
+			return;
+		}
+		if (isParser3File(file)) result.add(file);
+	}
+
+	/**
+	 * Единый порядок для полной и инкрементальной сборки файлов проекта.
+	 */
+	public static int compareCanonicalProjectFiles(
+			@NotNull VirtualFile first,
+			@NotNull VirtualFile second
+	) {
+		if (first instanceof com.intellij.openapi.vfs.VirtualFileWithId firstWithId) {
+			if (second instanceof com.intellij.openapi.vfs.VirtualFileWithId secondWithId) {
+				return Integer.compare(secondWithId.getId(), firstWithId.getId());
+			}
+			return -1;
+		}
+		if (second instanceof com.intellij.openapi.vfs.VirtualFileWithId) return 1;
+		return second.getPath().compareTo(first.getPath());
 	}
 
 	private static void addProjectBaseFiles(

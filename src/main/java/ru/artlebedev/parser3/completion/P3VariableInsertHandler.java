@@ -116,11 +116,19 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 
 		return (context, item) -> {
 			suppressDuplicateCompletionDot(context, item);
+			if (context.getCompletionChar() == '.' && insertSuffix.endsWith(".")) {
+				context.setAddCompletionChar(false);
+			}
 			Document doc = resolveHostDocument(context);
 			Editor editor = resolveCompletionEditor(context, doc);
-			String expectedLine = linePrefix + item.getLookupString() + insertSuffix + lineSuffix;
+			String insertedText = item.getLookupString() + insertSuffix;
+			String effectiveLineSuffix = insertedText.endsWith(".") && lineSuffix.startsWith(".")
+					? lineSuffix.substring(1)
+					: lineSuffix;
+			String expectedLine = linePrefix + insertedText + effectiveLineSuffix;
 			boolean hasInjectedDocument = doc != context.getDocument();
-			int caretTarget = Math.min(doc.getTextLength(), restoreLineStart + linePrefix.length() + item.getLookupString().length() + insertSuffix.length());
+			int caretTarget = Math.min(doc.getTextLength(),
+					restoreLineStart + linePrefix.length() + insertedText.length());
 			Runnable finishCaretAndPopup = () -> {
 				moveCaretToHostOffset(editor, doc, caretTarget);
 				if (openPopupAfterInsert && !needsDeferredRestore) {

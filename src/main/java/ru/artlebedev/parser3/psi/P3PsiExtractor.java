@@ -7,6 +7,8 @@ import com.intellij.psi.util.PsiTreeUtil;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.Parser3TokenTypes;
+import ru.artlebedev.parser3.index.P3LookupMode;
+import ru.artlebedev.parser3.index.P3VariableAccessExpression;
 import ru.artlebedev.parser3.model.P3MethodCallType;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 
@@ -82,6 +84,260 @@ public final class P3PsiExtractor {
 		}
 	}
 
+	/**
+	 * Канонический PSI-контекст объектной цепочки с точным выбранным сегментом.
+	 */
+	public static final class ObjectChainInfo {
+		private final @NotNull P3VariableAccessExpression expression;
+		private final int clickedIndex;
+
+		private ObjectChainInfo(
+				@NotNull P3VariableAccessExpression expression,
+				int clickedIndex
+		) {
+			this.expression = expression;
+			this.clickedIndex = clickedIndex;
+		}
+
+		public @NotNull P3VariableAccessExpression getExpression() {
+			return expression;
+		}
+
+		public @NotNull String getChain() {
+			return expression.text;
+		}
+
+		public @NotNull List<String> getSegments() {
+			return expression.segments;
+		}
+
+		public int getClickedIndex() {
+			return clickedIndex;
+		}
+
+		public boolean isClickedLastSegment() {
+			return clickedIndex == expression.segments.size() - 1;
+		}
+	}
+
+	/**
+	 * Корневая переменная, выбранная в PSI-цепочке.
+	 */
+	public static final class VariableRootInfo {
+		private final @NotNull String varKey;
+		private final int startOffset;
+		private final int endOffset;
+		private final @NotNull P3LookupMode lookupMode;
+
+		private VariableRootInfo(
+				@NotNull String varKey,
+				int startOffset,
+				int endOffset,
+				@NotNull P3LookupMode lookupMode
+		) {
+			this.varKey = varKey;
+			this.startOffset = startOffset;
+			this.endOffset = endOffset;
+			this.lookupMode = lookupMode;
+		}
+
+		public @NotNull String getVarKey() {
+			return varKey;
+		}
+
+		public int getStartOffset() {
+			return startOffset;
+		}
+
+		public int getEndOffset() {
+			return endOffset;
+		}
+
+		public @NotNull P3LookupMode getLookupMode() {
+			return lookupMode;
+		}
+	}
+
+	/**
+	 * Извлекает только корень доступа к переменной под выбранным PSI-элементом.
+	 * Вложенные ключи и вызываемый метод не считаются корневой переменной.
+	 */
+	public static @Nullable VariableRootInfo parseVariableRoot(@NotNull PsiElement element) {
+		ObjectChainInfo callChain = parseObjectChain(element);
+		if (callChain != null && callChain.getClickedIndex() == 0) {
+			P3VariableAccessExpression expression = callChain.getExpression();
+			return variableRootInfo(expression, P3LookupMode.CALL);
+		}
+		return parseDollarVariableRoot(element);
+	}
+
+	private static @Nullable VariableRootInfo parseDollarVariableRoot(@NotNull PsiElement element) {
+		if (element.getNode() == null) {
+			return null;
+		}
+		IElementType elementType = element.getNode().getElementType();
+		if (elementType != Parser3TokenTypes.DOLLAR_VARIABLE
+				&& elementType != Parser3TokenTypes.VARIABLE
+				&& elementType != Parser3TokenTypes.IMPORTANT_VARIABLE) {
+			return null;
+		}
+
+		PsiElement searchFrom = element;
+		PsiElement parent = element.getParent();
+		if (parent != null && element.getNextSibling() == null && element.getPrevSibling() == null) {
+			searchFrom = parent;
+		}
+
+		PsiElement dollar = findDollarStart(searchFrom);
+		if (dollar == null) {
+			return null;
+		}
+		PsiElement firstIdentifier = dollar.getNextSibling();
+		boolean bracedRoot = isToken(firstIdentifier, Parser3TokenTypes.LBRACE);
+		if (bracedRoot) {
+			firstIdentifier = firstIdentifier.getNextSibling();
+		}
+		if (!isVariableIdentifier(firstIdentifier)) {
+			return null;
+		}
+
+		StringBuilder chain = new StringBuilder(firstIdentifier.getText());
+		PsiElement current = firstIdentifier;
+		while (true) {
+			PsiElement separator = current.getNextSibling();
+			if (!isVariableSeparator(separator)) {
+				break;
+			}
+			PsiElement identifier = separator.getNextSibling();
+			if (!isVariableIdentifier(identifier)) {
+				break;
+			}
+			chain.append(separator.getText()).append(identifier.getText());
+			current = identifier;
+		}
+
+		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(
+				chain.toString(),
+				P3LookupMode.READ,
+				firstIdentifier.getTextOffset()
+		);
+		if (expression.segments.isEmpty()
+				|| isStaticVariableRoot(expression.root)) {
+			return null;
+		}
+		P3LookupMode lookupMode = expression.segments.size() == 1
+				? lookupModeAfterVariableChain(current, bracedRoot)
+				: P3LookupMode.READ;
+
+		int rootStart = expression.segmentOffsets.get(0);
+		int rootEnd = expression.segmentEndOffsets.get(0);
+		boolean dollarClicked = elementType == Parser3TokenTypes.DOLLAR_VARIABLE;
+		int clickedOffset = element.getTextOffset();
+		if (!dollarClicked && (clickedOffset < rootStart || clickedOffset >= rootEnd)) {
+			return null;
+		}
+		return new VariableRootInfo(expression.root, rootStart, rootEnd, lookupMode);
+	}
+
+	private static @NotNull P3LookupMode lookupModeAfterVariableChain(
+			@NotNull PsiElement lastIdentifier,
+			boolean bracedRoot
+	) {
+		PsiFile file = lastIdentifier.getContainingFile();
+		if (file == null) {
+			return P3LookupMode.READ;
+		}
+		CharSequence text = file.getViewProvider().getContents();
+		int offset = lastIdentifier.getTextRange().getEndOffset();
+		if (bracedRoot && offset < text.length() && text.charAt(offset) == '}') {
+			offset++;
+		}
+		while (offset < text.length() && Character.isWhitespace(text.charAt(offset))) {
+			offset++;
+		}
+		if (offset >= text.length()) {
+			return P3LookupMode.READ;
+		}
+		char tail = text.charAt(offset);
+		return tail == '[' || tail == '(' || tail == '{'
+				? P3LookupMode.WRITE
+				: P3LookupMode.READ;
+	}
+
+	private static @Nullable VariableRootInfo variableRootInfo(
+			@NotNull P3VariableAccessExpression expression,
+			@NotNull P3LookupMode lookupMode
+	) {
+		if (expression.segments.isEmpty()) {
+			return null;
+		}
+		return new VariableRootInfo(
+				expression.root,
+				expression.segmentOffsets.get(0),
+				expression.segmentEndOffsets.get(0),
+				lookupMode
+		);
+	}
+
+	private static @Nullable PsiElement findDollarStart(@NotNull PsiElement searchFrom) {
+		PsiElement current = searchFrom;
+		while (current != null) {
+			if (isToken(current, Parser3TokenTypes.DOLLAR_VARIABLE)) {
+				return current;
+			}
+			PsiElement previous = current.getPrevSibling();
+			if (isToken(previous, Parser3TokenTypes.DOLLAR_VARIABLE)) {
+				return previous;
+			}
+			if (isToken(previous, Parser3TokenTypes.LBRACE)
+					&& isToken(previous.getPrevSibling(), Parser3TokenTypes.DOLLAR_VARIABLE)) {
+				return previous.getPrevSibling();
+			}
+			if (!isVariableSeparator(previous)) {
+				return null;
+			}
+			PsiElement identifier = previous.getPrevSibling();
+			if (!isVariableIdentifier(identifier)) {
+				return null;
+			}
+			current = identifier;
+		}
+		return null;
+	}
+
+	private static boolean isVariableIdentifier(@Nullable PsiElement element) {
+		if (element == null || element.getNode() == null) {
+			return false;
+		}
+		IElementType type = element.getNode().getElementType();
+		return type == Parser3TokenTypes.VARIABLE
+				|| type == Parser3TokenTypes.IMPORTANT_VARIABLE;
+	}
+
+	private static boolean isVariableSeparator(@Nullable PsiElement element) {
+		if (element == null) {
+			return false;
+		}
+		String text = element.getText();
+		return ".".equals(text) || ":".equals(text);
+	}
+
+	private static boolean isToken(
+			@Nullable PsiElement element,
+			@NotNull IElementType expectedType
+	) {
+		return element != null
+				&& element.getNode() != null
+				&& element.getNode().getElementType() == expectedType;
+	}
+
+	private static boolean isStaticVariableRoot(@NotNull String root) {
+		int colon = root.indexOf(':');
+		return colon >= 0
+				&& !root.startsWith("MAIN:")
+				&& !root.startsWith("BASE:");
+	}
+
 	// ========== ГЛАВНАЯ ФУНКЦИЯ: ПАРСИНГ ВЫЗОВА МЕТОДА ИЗ PSI ==========
 
 	/**
@@ -126,75 +382,27 @@ public final class P3PsiExtractor {
 			searchFrom = parent;
 		}
 
-		// Проверяем что ПЕРЕД элементом стоит DOT — это может быть вызов метода объекта
-		PsiElement prev = searchFrom.getPrevSibling();
-		if (prev != null && prev.getNode() != null) {
-			IElementType prevType = prev.getNode().getElementType();
-			if (prevType == Parser3TokenTypes.DOT) {
-				PsiElement beforeDot = prev.getPrevSibling();
-				if (beforeDot != null) {
-					String beforeDotText = beforeDot.getText();
-
-					// ^self.method[] — валидный вызов (НЕ ^self.var.method — проверяем что после нет ещё DOT)
-					if (beforeDotText.equals("^self")) {
-						String methodName = element.getText();
-						// Проверяем: после element есть DOT? Тогда это ^self.user.method — клик на "user"
-						PsiElement afterElement = searchFrom.getNextSibling();
-						if (afterElement != null && afterElement.getNode() != null
-								&& afterElement.getNode().getElementType() == Parser3TokenTypes.DOT) {
-							// ^self.user.method[] — клик на "user" → invalid, handleVariableNavigation перехватит
-							return MethodCallInfo.invalid();
-						}
-						// ^self.method[] — обычный self вызов
-						return new MethodCallInfo("^self." + methodName, null, methodName, true, false, true, false, false, false, null);
-					}
-
-					// ^var.method[] — вызов метода объекта (beforeDot = ^varName)
-					if (beforeDotText.startsWith("^")) {
-						String varName = beforeDotText.substring(1); // убираем ^
-						String methodName = element.getText();
-						return new MethodCallInfo("^" + varName + "." + methodName, null, methodName, true, false, false, false, false, true, varName);
-					}
-
-					// METHOD.method — промежуточный элемент (user в ^MAIN:user.method[] или ^self.user.method[])
-					// Идём дальше назад чтобы найти полный контекст
-					IElementType beforeDotType = beforeDot.getNode() != null ? beforeDot.getNode().getElementType() : null;
-					if (beforeDotType == Parser3TokenTypes.METHOD || beforeDotType == Parser3TokenTypes.CONSTRUCTOR) {
-						// user.method — ищем что перед user
-						PsiElement prevPrev = beforeDot.getPrevSibling();
-						if (prevPrev != null && prevPrev.getNode() != null) {
-							IElementType ppType = prevPrev.getNode().getElementType();
-							if (ppType == Parser3TokenTypes.COLON) {
-								// X:user.method — ищем X
-								PsiElement beforeColon = prevPrev.getPrevSibling();
-								if (beforeColon != null) {
-									String bcText = beforeColon.getText();
-									if (bcText != null && bcText.equals("^MAIN")) {
-										// ^MAIN:user.method[] — клик на method
-										String varName = beforeDot.getText();
-										String methodName = element.getText();
-										return new MethodCallInfo("^MAIN:" + varName + "." + methodName, null, methodName, true, false, false, false, false, true, "MAIN:" + varName);
-									}
-								}
-							}
-							if (ppType == Parser3TokenTypes.DOT) {
-								// X.user.method — ищем X
-								PsiElement beforeDot2 = prevPrev.getPrevSibling();
-								if (beforeDot2 != null) {
-									String bd2Text = beforeDot2.getText();
-									if (bd2Text != null && bd2Text.equals("^self")) {
-										// ^self.user.method[] — клик на method
-										String varName = beforeDot.getText();
-										String methodName = element.getText();
-										return new MethodCallInfo("^self." + varName + "." + methodName, null, methodName, true, false, false, false, false, true, "self." + varName);
-									}
-								}
-							}
-						}
-					}
-				}
+		ObjectChainInfo objectChain = parseObjectChain(element, searchFrom);
+		if (objectChain != null) {
+			if (!objectChain.isClickedLastSegment()) {
 				return MethodCallInfo.invalid();
 			}
+			P3VariableAccessExpression expression = objectChain.getExpression();
+			if (expression.parentChain == null || expression.lookupName.isEmpty()) {
+				return MethodCallInfo.invalid();
+			}
+			return new MethodCallInfo(
+					"^" + expression.text,
+					null,
+					expression.lookupName,
+					true,
+					false,
+					false,
+					false,
+					false,
+					true,
+					expression.parentChain
+			);
 		}
 
 		// Собираем полное имя вызова
@@ -208,11 +416,102 @@ public final class P3PsiExtractor {
 	}
 
 	/**
+	 * Разбирает объектную цепочку из PSI один раз для completion/navigation/call semantics.
+	 */
+	public static @Nullable ObjectChainInfo parseObjectChain(@NotNull PsiElement element) {
+		PsiElement searchFrom = element;
+		PsiElement parent = element.getParent();
+		if (parent != null && element.getNextSibling() == null && element.getPrevSibling() == null) {
+			searchFrom = parent;
+		}
+		return parseObjectChain(element, searchFrom);
+	}
+
+	private static @Nullable ObjectChainInfo parseObjectChain(
+			@NotNull PsiElement element,
+			@NotNull PsiElement searchFrom
+	) {
+		String fullCallName = extractFullCallNameFromPsi(element, searchFrom);
+		if (fullCallName == null || !fullCallName.startsWith("^") || fullCallName.length() < 2) {
+			return null;
+		}
+		PsiElement rootElement = findCallRootElement(searchFrom);
+		if (rootElement == null) {
+			return null;
+		}
+
+		String chain = fullCallName.substring(1);
+		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(
+				chain,
+				P3LookupMode.CALL,
+				rootElement.getTextOffset() + 1
+		);
+		if (expression.segments.size() < 2 || isStaticMethodRoot(expression.root)) {
+			return null;
+		}
+
+		int clickedOffset = element.getTextOffset();
+		String clickedText = element.getText();
+		if (clickedText != null && clickedText.startsWith("^")) {
+			clickedOffset++;
+		}
+		int clickedIndex = findClickedSegment(expression, clickedOffset);
+		return clickedIndex >= 0 ? new ObjectChainInfo(expression, clickedIndex) : null;
+	}
+
+	private static boolean isStaticMethodRoot(@NotNull String root) {
+		if (root.contains("::")) {
+			return true;
+		}
+		int colon = root.indexOf(':');
+		return colon >= 0 && !root.startsWith("MAIN:") && !root.startsWith("BASE:");
+	}
+
+	private static int findClickedSegment(
+			@NotNull P3VariableAccessExpression expression,
+			int clickedOffset
+	) {
+		for (int i = 0; i < expression.segments.size(); i++) {
+			if (clickedOffset >= expression.segmentOffsets.get(i)
+					&& clickedOffset < expression.segmentEndOffsets.get(i)) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	private static @Nullable PsiElement findCallRootElement(@NotNull PsiElement searchFrom) {
+		PsiElement current = searchFrom;
+		while (current != null) {
+			String text = current.getText();
+			if (text == null || text.isEmpty()) {
+				return null;
+			}
+			if (text.startsWith("^")) {
+				return current;
+			}
+			PsiElement separator = current.getPrevSibling();
+			if (separator == null || separator.getNode() == null) {
+				return null;
+			}
+			IElementType separatorType = separator.getNode().getElementType();
+			if (separatorType != Parser3TokenTypes.DOT && separatorType != Parser3TokenTypes.COLON) {
+				return null;
+			}
+			current = separator.getPrevSibling();
+		}
+		return null;
+	}
+
+	/**
 	 * Собирает полное имя вызова из PSI структуры.
 	 * Идёт назад до ^ и вперёд до конца вызова.
 	 */
 	private static @Nullable String extractFullCallNameFromPsi(@NotNull PsiElement element, @NotNull PsiElement searchFrom) {
 		String text = element.getText();
+		if (text == null || text.isEmpty()) {
+			return null;
+		}
 
 		// Если токен начинается с ^ — идём только вперёд
 		if (text.startsWith("^")) {

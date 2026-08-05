@@ -3,7 +3,9 @@ package ru.artlebedev.parser3;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.fileTypes.PlainTextFileType;
+import com.intellij.openapi.progress.EmptyProgressIndicator;
 import com.intellij.openapi.progress.ProcessCanceledException;
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VfsUtil;
 import com.intellij.psi.search.GlobalSearchScope;
@@ -20,6 +22,7 @@ import ru.artlebedev.parser3.index.P3MethodCallFileIndex;
 import ru.artlebedev.parser3.index.P3MethodFileIndex;
 import ru.artlebedev.parser3.index.P3UseFileIndex;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
+import ru.artlebedev.parser3.index.P3VariableParser;
 import ru.artlebedev.parser3.lexer.Parser3Lexer;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
@@ -57,6 +60,30 @@ public class x16_IndexControlFlowTest extends Parser3TestCase {
 
 	public void testIndexExceptionUtilKeepsRegularExceptionsForLogging() {
 		P3IndexExceptionUtil.rethrowIfControlFlow(new IllegalArgumentException("real index error"));
+	}
+
+	public void testVariableTextParsersDoNotSwallowCancellation() {
+		String text = "@CLASS\n" +
+				"Sample\n" +
+				"@OPTIONS\n" +
+				"locals\n" +
+				"@auto[]\n" +
+				"$self.enabled(true)\n" +
+				"\n" +
+				"@render[]\n" +
+				"<div class=\"item\">\n" +
+				"\t<span>Item</span>\n" +
+				"</div>\n" +
+				"^if($self.enabled){ok}\n";
+
+		assertParserCancellationPropagates(
+				() -> P3VariableFileIndex.parseVariablesAndOperationsFromText(text));
+		assertParserCancellationPropagates(() -> P3VariableFileIndex.parseVariablesFromText(text));
+		assertParserCancellationPropagates(() -> P3VariableFileIndex.parseOperationsFromText(text));
+
+		P3VariableParser.ParseResult parsed = P3VariableFileIndex.parseVariablesAndOperationsFromText(text);
+		assertTrue("После отменённой попытки повторный разбор того же текста должен находить переменную",
+				parsed.variables.containsKey("self.enabled"));
 	}
 
 	public void testIndexFiltersAcceptParser3ExtensionsWhenFileTypeIsPlainText() {
@@ -267,6 +294,24 @@ public class x16_IndexControlFlowTest extends Parser3TestCase {
 		);
 		assertFalse("Метод должен индексироваться: " + methodName, values.isEmpty());
 		assertFalse("Список MethodInfo не должен быть пустым: " + methodName, values.get(0).isEmpty());
+	}
+
+	private void assertParserCancellationPropagates(Runnable parserCall) {
+		EmptyProgressIndicator indicator = new EmptyProgressIndicator();
+		boolean[] parserEntered = {false};
+
+		try {
+			ProgressManager.getInstance().runProcess(() -> {
+				parserEntered[0] = true;
+				indicator.cancel();
+				parserCall.run();
+			}, indicator);
+			fail("Отмена разбора должна пробрасываться вызывающему коду");
+		} catch (ProcessCanceledException expected) {
+			// Отменённый результат нельзя возвращать и сохранять в кеше как корректный пустой снимок.
+		}
+
+		assertTrue("Тест должен отменять уже запущенный parser-wrapper", parserEntered[0]);
 	}
 
 	private VirtualFile createProjectBaseFile(String relativePath, String content) {

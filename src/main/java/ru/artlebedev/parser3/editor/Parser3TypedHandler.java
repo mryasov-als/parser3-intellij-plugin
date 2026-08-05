@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.editor;
 
+import com.intellij.codeInsight.AutoPopupController;
 import com.intellij.codeInsight.completion.CodeCompletionHandlerBase;
 import com.intellij.codeInsight.completion.CompletionType;
 import com.intellij.codeInsight.editorActions.TypedHandlerDelegate;
@@ -31,6 +32,7 @@ import java.util.Collections;
 
 public final class Parser3TypedHandler extends TypedHandlerDelegate {
 
+	private static final int MAX_HTML_CSS_AUTO_POPUP_LOOKBACK = 65536;
 
 	private static final Key<HtmlIndentRestoreContext> HTML_INDENT_RESTORE_CONTEXT_KEY = Key.create("parser3.html.indent.restore.context");
 
@@ -143,6 +145,10 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 			}
 			return Result.CONTINUE;
 		}
+		if (shouldScheduleHtmlCssInjectedAutoPopup(c, editor, file)) {
+			scheduleHtmlCssInjectedAutoPopup(project, editor);
+			return Result.CONTINUE;
+		}
 		if (shouldScheduleSqlInjectedAutoPopup(c, editor, file)) {
 			ApplicationManager.getApplication().invokeLater(() -> {
 				if (canInvokeSqlInjectedCompletion(project, editor)) {
@@ -153,6 +159,10 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		}
 
 		if (c != ']' && c != ')' && c != '}') {
+			return Result.CONTINUE;
+		}
+
+		if (editor.getDocument() instanceof DocumentWindow) {
 			return Result.CONTINUE;
 		}
 
@@ -274,6 +284,123 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		return Parser3PsiUtils.isParser3File(hostFile);
 	}
 
+	private static boolean shouldScheduleHtmlCssInjectedAutoPopup(
+			char typedChar,
+			@NotNull Editor editor,
+			@NotNull PsiFile file
+	) {
+		if (!Character.isLetter(typedChar)) {
+			return false;
+		}
+
+		Document document = editor.getDocument();
+		if (document instanceof DocumentWindow) {
+			CharSequence injectedText = document.getCharsSequence();
+			int injectedOffset = clampOffset(injectedText, editor.getCaretModel().getOffset());
+			PsiFile injectedFile = PsiDocumentManager.getInstance(file.getProject()).getPsiFile(document);
+			if (injectedFile == null) {
+				return false;
+			}
+			String languageId = injectedFile.getLanguage().getID();
+			if ("CSS".equalsIgnoreCase(languageId)) {
+				return isFirstCssIdentifierCharacter(injectedText, injectedOffset);
+			}
+			if ("HTML".equalsIgnoreCase(languageId)) {
+				return isFirstHtmlIdentifierCharacter(injectedText, injectedOffset)
+						&& isInsideHtmlTag(injectedText, injectedOffset);
+			}
+			return false;
+		}
+		if (!Parser3PsiUtils.isParser3File(file)) {
+			return false;
+		}
+		CharSequence hostText = document.getCharsSequence();
+		int hostOffset = clampOffset(hostText, editor.getCaretModel().getOffset());
+
+		if (isFirstHtmlIdentifierCharacter(hostText, hostOffset)
+				&& isInsideHtmlTag(hostText, hostOffset)) {
+			return true;
+		}
+		return isFirstCssIdentifierCharacter(hostText, hostOffset)
+				&& isInsideStyleBlock(hostText, hostOffset);
+	}
+
+	private static boolean isFirstHtmlIdentifierCharacter(@NotNull CharSequence text, int offset) {
+		int typedOffset = offset - 1;
+		if (typedOffset < 0 || typedOffset >= text.length()) {
+			return false;
+		}
+		return typedOffset == 0 || !isHtmlTagNameCharacter(text.charAt(typedOffset - 1));
+	}
+
+	private static boolean isInsideHtmlTag(@NotNull CharSequence text, int offset) {
+		int start = Math.max(0, offset - MAX_HTML_CSS_AUTO_POPUP_LOOKBACK);
+		char quote = 0;
+		for (int i = Math.min(offset - 2, text.length() - 1); i >= start; i--) {
+			char c = text.charAt(i);
+			if (quote != 0) {
+				if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) {
+					quote = 0;
+				}
+			} else if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (c == '>') {
+				return false;
+			} else if (c == '<') {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isHtmlTagNameCharacter(char c) {
+		return Character.isLetterOrDigit(c) || c == '-' || c == ':';
+	}
+
+	private static boolean isFirstCssIdentifierCharacter(@NotNull CharSequence text, int offset) {
+		int typedOffset = offset - 1;
+		if (typedOffset < 0 || typedOffset >= text.length()) {
+			return false;
+		}
+		if (typedOffset == 0) {
+			return true;
+		}
+		char previous = text.charAt(typedOffset - 1);
+		return !Character.isLetterOrDigit(previous) && previous != '_' && previous != '-';
+	}
+
+	private static boolean isInsideStyleBlock(@NotNull CharSequence text, int offset) {
+		int start = Math.max(0, offset - MAX_HTML_CSS_AUTO_POPUP_LOOKBACK);
+		for (int i = Math.min(offset - 1, text.length() - 1); i >= start; i--) {
+			if (text.charAt(i) != '<') {
+				continue;
+			}
+			if (regionMatchesIgnoreCase(text, i, "</style")) {
+				return false;
+			}
+			if (regionMatchesIgnoreCase(text, i, "<style")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean regionMatchesIgnoreCase(
+			@NotNull CharSequence text,
+			int offset,
+			@NotNull String expected
+	) {
+		if (offset < 0 || offset + expected.length() > text.length()) {
+			return false;
+		}
+		for (int i = 0; i < expected.length(); i++) {
+			if (Character.toLowerCase(text.charAt(offset + i)) != expected.charAt(i)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private static boolean shouldScheduleSqlInjectedAutoPopup(char typedChar, @NotNull Editor editor, @NotNull PsiFile file) {
 		if (!Character.isLetter(typedChar)) {
 			return false;
@@ -307,6 +434,22 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		boolean parser3Call = P3CompletionUtils.isEmbeddedParser3CallInsideSql(hostText, hostOffset);
 		boolean insideParser3 = P3CompletionUtils.isInsideParser3PrefixInSql(hostText, hostOffset);
 		return !parser3Prefix && !parser3Call && !insideParser3;
+	}
+
+	private static void scheduleHtmlCssInjectedAutoPopup(@NotNull Project project, @NotNull Editor editor) {
+		Editor completionEditor = editor instanceof EditorWindow
+				? ((EditorWindow) editor).getDelegate()
+				: editor;
+		AutoPopupController.getInstance(project).scheduleAutoPopup(
+				completionEditor,
+				CompletionType.BASIC,
+				Parser3TypedHandler::isHtmlOrCssLanguage
+		);
+	}
+
+	private static boolean isHtmlOrCssLanguage(@NotNull PsiFile psiFile) {
+		String languageId = psiFile.getLanguage().getID();
+		return "HTML".equalsIgnoreCase(languageId) || "CSS".equalsIgnoreCase(languageId);
 	}
 
 	private static boolean canInvokeSqlInjectedCompletion(@NotNull Project project, @NotNull Editor editor) {

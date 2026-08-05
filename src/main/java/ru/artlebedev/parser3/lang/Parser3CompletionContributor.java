@@ -23,6 +23,7 @@ import ru.artlebedev.parser3.templates.Parser3UserTemplatesService;
 import org.jetbrains.annotations.NotNull;
 
 import ru.artlebedev.parser3.icons.Parser3Icons;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.psi.Parser3SqlBlock;
 import ru.artlebedev.parser3.utils.Parser3PsiUtils;
 import ru.artlebedev.parser3.utils.Parser3TextUtils;
@@ -63,6 +64,13 @@ public class Parser3CompletionContributor extends CompletionContributor {
 						if (!Parser3PsiUtils.isParser3File(originalFile)) {
 							return;
 						}
+						long requestId = P3CompletionPerfLog.nextRequestId();
+						long requestStart = P3CompletionPerfLog.now();
+						P3CompletionPerfLog.logTrace("P3CoreCompletion", requestId,
+								"START autoPopup=" + parameters.isAutoPopup()
+										+ " invocation=" + parameters.getInvocationCount()
+										+ " file=" + originalFile.getName()
+										+ " offset=" + parameters.getOffset());
 
 						// Регистронезависимый автокомплит для Parser3
 						result = ru.artlebedev.parser3.completion.P3CompletionUtils.makeCaseInsensitive(result);
@@ -78,10 +86,18 @@ public class Parser3CompletionContributor extends CompletionContributor {
 
 						if (addHostSqlKeywordFallback(parameters, result, text, offset)
 								|| addPlainTextSqlKeywordFallback(parameters, result)) {
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=sqlKeywordFallback file=" + originalFile.getName()
+											+ " offset=" + offset);
 							return;
 						}
 
 						if (parameters.isAutoPopup() && isInTableColumnArgumentContext(originalFile, text, offset)) {
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=tableColumnArgumentContext file=" + originalFile.getName()
+											+ " offset=" + offset);
 							return;
 						}
 
@@ -102,7 +118,11 @@ public class Parser3CompletionContributor extends CompletionContributor {
 								&& !dollarVariablePrefixContext
 								&& !dollarVariableDotContext
 								&& !caretMethodDotContext) {
+							long templatesStart = P3CompletionPerfLog.now();
 							fillUserTemplates(result.withPrefixMatcher(""), null);
+							P3CompletionPerfLog.logSlowStage("P3CoreCompletionStage", requestId, templatesStart,
+									"stage=fillUserTemplates route=explicitCompletion file=" + originalFile.getName()
+											+ " offset=" + offset);
 							explicitUserTemplatesAdded = true;
 						}
 
@@ -110,8 +130,16 @@ public class Parser3CompletionContributor extends CompletionContributor {
 
 						if (dollarVariableDotContext) {
 							if (explicitCompletion && !suppressExplicitUserTemplates && result.getPrefixMatcher().getPrefix().isEmpty()) {
+								long templatesStart = P3CompletionPerfLog.now();
 								fillUserTemplates(result.withPrefixMatcher(""), null);
+								P3CompletionPerfLog.logSlowStage("P3CoreCompletionStage", requestId, templatesStart,
+										"stage=fillUserTemplates route=dollarVariableDot file=" + originalFile.getName()
+												+ " offset=" + offset);
 							}
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=dollarVariableDot file=" + originalFile.getName()
+											+ " offset=" + offset);
 							return;
 						}
 
@@ -120,8 +148,16 @@ public class Parser3CompletionContributor extends CompletionContributor {
 						if (off > 0 && off <= text.length() && text.charAt(off - 1) == '[') {
 							if (!explicitUserTemplatesAdded) {
 								result = result.withPrefixMatcher("");
+								long templatesStart = P3CompletionPerfLog.now();
 								fillUserTemplates(result,null);
+								P3CompletionPerfLog.logSlowStage("P3CoreCompletionStage", requestId, templatesStart,
+										"stage=fillUserTemplates route=bracketContext file=" + originalFile.getName()
+												+ " offset=" + offset);
 							}
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=bracketContext file=" + originalFile.getName()
+											+ " offset=" + offset);
 							return;
 						}
 						String txt = Parser3TextUtils.extractLeftSegment(text, offset);
@@ -151,8 +187,16 @@ public class Parser3CompletionContributor extends CompletionContributor {
 						if (neutralBracketContext) {
 							if (!explicitUserTemplatesAdded) {
 								result = result.withPrefixMatcher("");
+								long templatesStart = P3CompletionPerfLog.now();
 								fillUserTemplates(result, null);
+								P3CompletionPerfLog.logSlowStage("P3CoreCompletionStage", requestId, templatesStart,
+										"stage=fillUserTemplates route=neutralBracketContext file=" + originalFile.getName()
+												+ " offset=" + offset);
 							}
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=neutralBracketContext file=" + originalFile.getName()
+											+ " offset=" + offset);
 							return;
 						}
 
@@ -192,9 +236,19 @@ public class Parser3CompletionContributor extends CompletionContributor {
 								// Если в строке есть $ — показываем только шаблоны с prefix "$"
 								if (!explicitUserTemplatesAdded && !dollarVariablePrefixContext) {
 									boolean hasDollar = linePrefix.indexOf('$') != -1;
+									long templatesStart = P3CompletionPerfLog.now();
 									fillUserTemplates(result, hasDollar ? "$" : null);
+									P3CompletionPerfLog.logSlowStage("P3CoreCompletionStage", requestId, templatesStart,
+											"stage=fillUserTemplates route=noCaretNoDot selector="
+													+ (hasDollar ? "$" : "null")
+													+ " file=" + originalFile.getName()
+													+ " offset=" + offset);
 								}
 							}
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=noCaretNoDot file=" + originalFile.getName()
+											+ " offset=" + offset);
 							return;
 						}
 
@@ -228,7 +282,21 @@ public class Parser3CompletionContributor extends CompletionContributor {
 							if (caretPos == -1) return;
 							String prefix = txt.substring(caretPos + 1);
 							CompletionResultSet caretResult = result.withPrefixMatcher(prefix);
+							P3CompletionPerfLog.logTrace("P3CoreCompletionStage", requestId,
+									"START stage=fillConstructorsAndStaticMethods prefix='" + prefix + "'"
+											+ " file=" + originalFile.getName()
+											+ " offset=" + offset);
+							long builtinsStart = P3CompletionPerfLog.now();
 							fillConstructorsAndStaticMethods(caretResult, !explicitUserTemplatesAdded);
+							P3CompletionPerfLog.logSlowStage("P3CoreCompletionStage", requestId, builtinsStart,
+									"stage=fillConstructorsAndStaticMethods prefix='" + prefix + "'"
+											+ " file=" + originalFile.getName()
+											+ " offset=" + offset);
+							P3CompletionPerfLog.logSlow("P3CoreCompletion", requestStart,
+									"request=" + requestId
+											+ " route=constructorsAndStaticMethods prefix='" + prefix + "'"
+											+ " file=" + originalFile.getName()
+											+ " offset=" + offset);
 						}
 					}
 				}
@@ -353,6 +421,7 @@ public class Parser3CompletionContributor extends CompletionContributor {
 	}
 
 	private static void fillConstructorsAndStaticMethodsHelper(CompletionResultSet result, String separator, List<Parser3BuiltinMethods.CaretConstructor> list) {
+		P3CompletionPerfLog.recordCounter("lookup.candidate.builtinCaret", list.size());
 		for (Parser3BuiltinMethods.CaretConstructor item : list) {
 			String className   = item.className;
 			String name        = item.callable.name;
@@ -360,6 +429,18 @@ public class Parser3CompletionContributor extends CompletionContributor {
 			String suffix      = item.callable.suffix;	// "[]", "{}", "()"
 			String template    = item.callable.template;
 			String url         = item.callable.url;
+			String lookupText = className + separator + name;
+			if (!ru.artlebedev.parser3.completion.P3CompletionUtils.matchesAnyLookup(
+					result.getPrefixMatcher(),
+					lookupText,
+					lookupText + suffix,
+					className,
+					name,
+					"::".equals(separator) ? className + ":" : lookupText
+			)) {
+				continue;
+			}
+			long allocationStart = P3CompletionPerfLog.now();
 
 			String comment;
 			if (description == null || description.isEmpty()) {
@@ -369,7 +450,6 @@ public class Parser3CompletionContributor extends CompletionContributor {
 			}
 
 			// Lookup string БЕЗ скобок - они добавятся в InsertHandler
-			String lookupText = className + separator + name;
 			String presentableText = "^" + lookupText + suffix;
 
 			// Создаём объект с информацией о документации
@@ -403,6 +483,8 @@ public class Parser3CompletionContributor extends CompletionContributor {
 			}
 
 			result.addElement(builder);
+			P3CompletionPerfLog.recordLookupAllocation("builtinCaret", 1,
+					allocationStart > 0 ? System.currentTimeMillis() - allocationStart : 0);
 		}
 	}
 
@@ -544,6 +626,7 @@ public class Parser3CompletionContributor extends CompletionContributor {
 				char c = text.charAt(endOffset);
 				if (c == '[' || c == '(' || c == '{' ||
 						c == ']' || c == ')' || c == '}' ||
+						c == '<' || c == '>' ||
 						c == ' ' || c == '\t' ||
 						c == '^' || c == '$' ||
 						c == '\n' || c == '\r') {
@@ -734,6 +817,10 @@ public class Parser3CompletionContributor extends CompletionContributor {
 			String lookupString = item.getLookupString();
 
 			int baseStart = injectedDocument.injectedToHost(Math.max(0, context.getStartOffset()));
+			if (context.getStartOffset() < injectedTail && baseStart >= tail) {
+				// Синтетический prefix локальной инъекции схлопывает весь lookup в одну host-позицию.
+				baseStart = hostDocument.getLineStartOffset(hostDocument.getLineNumber(tail));
+			}
 			int start = findTemplateReplacementStart(hostDocument, tail, baseStart, rawTemplate.charAt(0), lookupString, suffix);
 			// В HTML-injection диапазон замены не должен уходить за границу Parser3-вызова и съедать тег.
 			tail = findTemplateReplacementTail(hostDocument, start, tail);

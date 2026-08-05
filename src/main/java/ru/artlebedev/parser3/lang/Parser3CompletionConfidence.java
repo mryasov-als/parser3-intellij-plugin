@@ -11,6 +11,7 @@ import com.intellij.psi.PsiFile;
 import com.intellij.util.ThreeState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.completion.P3CompletionUtils;
 import ru.artlebedev.parser3.completion.P3PathCompletionSupport;
 import ru.artlebedev.parser3.completion.P3PseudoHashCompletionRegistry;
@@ -27,48 +28,52 @@ public class Parser3CompletionConfidence extends CompletionConfidence {
 	public @NotNull ThreeState shouldSkipAutopopup(@NotNull PsiElement contextElement,
 												   @NotNull PsiFile psiFile,
 												   int offset) {
+		long requestId = P3CompletionPerfLog.nextRequestId();
+		long requestStart = P3CompletionPerfLog.now();
 		if (!Parser3PsiUtils.isParser3File(psiFile) && findParser3HostFile(psiFile) == null) {
-			return ThreeState.UNSURE;
+			return logDecision(requestId, requestStart, "notParser3", psiFile, offset, ThreeState.UNSURE);
 		}
 
 		// Для injected-языков внутри Parser3 гасим только чужой popup внутри Parser3-аргументов.
 		com.intellij.lang.Language contextLang = contextElement.getLanguage();
 		if (contextLang != ru.artlebedev.parser3.Parser3Language.INSTANCE) {
-			return shouldSkipInjectedAutopopup(contextElement, psiFile, offset);
+			ThreeState decision = shouldSkipInjectedAutopopup(contextElement, psiFile, offset);
+			return logDecision(requestId, requestStart, "injected:" + contextLang.getID(), psiFile, offset, decision);
 		}
 
 		Document document = PsiDocumentManager.getInstance(psiFile.getProject()).getDocument(psiFile);
 		if (document == null) {
-			return ThreeState.UNSURE;
+			return logDecision(requestId, requestStart, "noDocument", psiFile, offset, ThreeState.UNSURE);
 		}
 
 		CharSequence text = document.getCharsSequence();
 		if (offset <= 0 || offset > text.length()) {
-			return ThreeState.UNSURE;
+			return logDecision(requestId, requestStart, "badOffset", psiFile, offset, ThreeState.UNSURE);
 		}
 
 		// Разрешаем автопопап во всех файловых path-контекстах:
 		// ^use[], @USE, CLASS_PATH и методы с файловыми аргументами.
 		if (P3PathCompletionSupport.detectContext(text, offset) != null) {
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "path", psiFile, offset, ThreeState.NO);
 		}
 
 		if (isBooleanLiteralAutoPopupContext(text, offset)) {
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "booleanLiteral", psiFile, offset, ThreeState.NO);
 		}
 
 		if (P3CompletionUtils.isHashDeleteKeyContext(text, offset)) {
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "hashDelete", psiFile, offset, ThreeState.NO);
 		}
 
 		if (isInBaseContext(text, offset)) {
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "base", psiFile, offset, ThreeState.NO);
 		}
 
 		if (isInOptionsContext(text, offset)) {
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "options", psiFile, offset, ThreeState.NO);
 		}
 
+		long paramTextStart = P3CompletionPerfLog.now();
 		if (psiFile.getVirtualFile() != null
 				&& P3PseudoHashCompletionRegistry.isParamTextContext(
 				psiFile.getProject(),
@@ -76,30 +81,60 @@ public class Parser3CompletionConfidence extends CompletionConfidence {
 				text.toString(),
 				offset
 		)) {
+			P3CompletionPerfLog.logSlowStage("P3CompletionConfidenceStage", requestId, paramTextStart,
+					"stage=paramTextContext matched=true file=" + psiFile.getName()
+							+ " offset=" + offset);
 			if (DEBUG_LOG) {
 				System.out.println("[P3Confidence] allow autopopup in paramText context at offset=" + offset);
 			}
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "paramText", psiFile, offset, ThreeState.NO);
 		}
+		P3CompletionPerfLog.logSlowStage("P3CompletionConfidenceStage", requestId, paramTextStart,
+				"stage=paramTextContext matched=false file=" + psiFile.getName()
+						+ " offset=" + offset);
 
+		long tableColumnStart = P3CompletionPerfLog.now();
 		if (P3TableColumnArgumentCompletionSupport.isColumnArgumentSyntaxContext(text, offset)) {
+			P3CompletionPerfLog.logSlowStage("P3CompletionConfidenceStage", requestId, tableColumnStart,
+					"stage=tableColumnArgument matched=true file=" + psiFile.getName()
+							+ " offset=" + offset);
 			if (DEBUG_LOG) {
 				System.out.println("[P3Confidence] allow autopopup in table column argument at offset=" + offset);
 			}
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "tableColumnArgument", psiFile, offset, ThreeState.NO);
 		}
+		P3CompletionPerfLog.logSlowStage("P3CompletionConfidenceStage", requestId, tableColumnStart,
+				"stage=tableColumnArgument matched=false file=" + psiFile.getName()
+						+ " offset=" + offset);
 
 		if (P3CompletionUtils.isParser3AutoPopupPrefixContext(text, offset)) {
-			return ThreeState.NO;
+			return logDecision(requestId, requestStart, "parser3Prefix", psiFile, offset, ThreeState.NO);
 		}
 
 		if (P3CompletionUtils.isParser3CaretCallArgumentContext(text, offset)) {
-			return ThreeState.YES;
+			return logDecision(requestId, requestStart, "caretCallArgument", psiFile, offset, ThreeState.YES);
 		}
 
 		if (DEBUG_LOG) System.out.println("[P3Confidence] skip: offset=" + offset
 				+ " inQuotes=" + isInsideQuotedString(text, offset));
-		return ThreeState.YES;
+		return logDecision(requestId, requestStart, "defaultSkip", psiFile, offset, ThreeState.YES);
+	}
+
+	private static @NotNull ThreeState logDecision(
+			long requestId,
+			long requestStart,
+			@NotNull String route,
+			@NotNull PsiFile file,
+			int offset,
+			@NotNull ThreeState decision
+	) {
+		P3CompletionPerfLog.logSlow("P3CompletionConfidence", requestStart,
+				"request=" + requestId
+						+ " route=" + route
+						+ " decision=" + decision
+						+ " file=" + file.getName()
+						+ " offset=" + offset);
+		return decision;
 	}
 
 	private @NotNull ThreeState shouldSkipInjectedAutopopup(

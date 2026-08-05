@@ -42,6 +42,8 @@ public final class P3VariableOccurrence {
 	public final @Nullable P3ValueEdge valueEdge;
 	public final @NotNull P3ValueId valueId;
 	public final @NotNull P3Provenance provenance;
+	public final int bindingOffset;
+	public final int bindingEndOffset;
 
 	public P3VariableOccurrence(
 			@NotNull String varKey,
@@ -65,6 +67,105 @@ public final class P3VariableOccurrence {
 			@NotNull P3ValueId valueId,
 			@NotNull P3Provenance provenance
 	) {
+		this(
+				varKey,
+				segments,
+				segmentOffsets,
+				segmentEndOffsets,
+				segmentAccessKinds,
+				offset,
+				ownerClass,
+				ownerMethod,
+				local,
+				kind,
+				lookupMode,
+				shape,
+				sourceVarKey,
+				methodName,
+				targetClassName,
+				receiverVarKey,
+				rightHandExpression,
+				valueEdge,
+				valueId,
+				provenance,
+				offset,
+				-1
+		);
+	}
+
+	public P3VariableOccurrence(
+			@NotNull String varKey,
+			@NotNull List<String> segments,
+			@NotNull List<Integer> segmentOffsets,
+			@NotNull List<Integer> segmentEndOffsets,
+			@NotNull List<P3SegmentAccessKind> segmentAccessKinds,
+			int offset,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			boolean local,
+			@NotNull Kind kind,
+			@NotNull P3LookupMode lookupMode,
+			@NotNull P3ResolvedShape shape,
+			@Nullable String sourceVarKey,
+			@Nullable String methodName,
+			@Nullable String targetClassName,
+			@Nullable String receiverVarKey,
+			@Nullable String rightHandExpression,
+			@Nullable P3ValueEdge valueEdge,
+			@NotNull P3ValueId valueId,
+			@NotNull P3Provenance provenance,
+			int bindingEndOffset
+	) {
+		this(
+				varKey,
+				segments,
+				segmentOffsets,
+				segmentEndOffsets,
+				segmentAccessKinds,
+				offset,
+				ownerClass,
+				ownerMethod,
+				local,
+				kind,
+				lookupMode,
+				shape,
+				sourceVarKey,
+				methodName,
+				targetClassName,
+				receiverVarKey,
+				rightHandExpression,
+				valueEdge,
+				valueId,
+				provenance,
+				offset,
+				bindingEndOffset
+		);
+	}
+
+	public P3VariableOccurrence(
+			@NotNull String varKey,
+			@NotNull List<String> segments,
+			@NotNull List<Integer> segmentOffsets,
+			@NotNull List<Integer> segmentEndOffsets,
+			@NotNull List<P3SegmentAccessKind> segmentAccessKinds,
+			int offset,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			boolean local,
+			@NotNull Kind kind,
+			@NotNull P3LookupMode lookupMode,
+			@NotNull P3ResolvedShape shape,
+			@Nullable String sourceVarKey,
+			@Nullable String methodName,
+			@Nullable String targetClassName,
+			@Nullable String receiverVarKey,
+			@Nullable String rightHandExpression,
+			@Nullable P3ValueEdge valueEdge,
+			@NotNull P3ValueId valueId,
+			@NotNull P3Provenance provenance,
+			int bindingOffset,
+			int bindingEndOffset
+	) {
 		this.varKey = varKey;
 		this.segments = segments;
 		this.segmentOffsets = List.copyOf(segmentOffsets);
@@ -86,12 +187,44 @@ public final class P3VariableOccurrence {
 		this.valueEdge = valueEdge;
 		this.valueId = valueId;
 		this.provenance = provenance;
+		this.bindingOffset = bindingOffset;
+		this.bindingEndOffset = bindingEndOffset;
 	}
 
 	public boolean isAdditiveShape() {
 		if (kind == Kind.READ_CHAIN) return true;
 		if (valueEdge != null) return valueEdge.kind == P3ValueEdge.Kind.MUTATION;
 		return kind == Kind.MUTATION;
+	}
+
+	public @NotNull P3VariableOccurrence withLocal(boolean local) {
+		if (this.local == local) {
+			return this;
+		}
+		return new P3VariableOccurrence(
+				varKey,
+				segments,
+				segmentOffsets,
+				segmentEndOffsets,
+				segmentAccessKinds,
+				offset,
+				ownerClass,
+				ownerMethod,
+				local,
+				kind,
+				lookupMode,
+				shape,
+				sourceVarKey,
+				methodName,
+				targetClassName,
+				receiverVarKey,
+				rightHandExpression,
+				valueEdge,
+				valueId,
+				provenance,
+				bindingOffset,
+				bindingEndOffset
+		);
 	}
 
 	public static @NotNull P3VariableOccurrence fromVariableRecord(
@@ -334,43 +467,145 @@ public final class P3VariableOccurrence {
 			@NotNull P3IteratorBindingOperation operation,
 			@Nullable VirtualFile file
 	) {
-		if (operation.valueParameterName == null || operation.valueParameterName.isEmpty()
-				|| operation.valueParameterOffset < 0) {
+		return fromIteratorValueBinding(
+				operation,
+				file,
+				operation.bindingKind.isTemporary()
+						|| operation.ownerMethod != null
+		);
+	}
+
+	public static @Nullable P3VariableOccurrence fromIteratorValueBinding(
+			@NotNull P3IteratorBindingOperation operation,
+			@Nullable VirtualFile file,
+			boolean local
+	) {
+		if (operation.valueParameterName == null
+				|| operation.valueParameterName.isEmpty()) {
+			return null;
+		}
+		int sourceOffset = operation.valueParameterOffset >= 0
+				? operation.valueParameterOffset
+				: operation.bindingStartOffset;
+		int bindingOffset = operation.bindingStartOffset >= 0
+				? operation.bindingStartOffset
+				: sourceOffset;
+		P3Provenance provenance = new P3Provenance(
+				P3Provenance.Kind.VARIABLE,
+				file,
+				sourceOffset,
+				"$" + operation.valueParameterName,
+				false
+		);
+		P3ResolvedShape intrinsicShape =
+				P3ImplicitBindingShapes.valueShape(operation.bindingKind);
+		P3ResolvedShape shape = intrinsicShape != null
+				? intrinsicShape
+				: new P3ResolvedShape(
+						P3VariableFileIndex.UNKNOWN_TYPE,
+						null,
+						null,
+						null);
+		return new P3VariableOccurrence(
+				operation.valueParameterName,
+				List.of(operation.valueParameterName),
+				List.of(sourceOffset),
+				List.of(sourceOffset + operation.valueParameterName.length()),
+				List.of(P3SegmentAccessKind.ROOT),
+				sourceOffset,
+				operation.ownerClass,
+				operation.ownerMethod,
+				local,
+				Kind.ITERATOR_BINDING,
+				P3LookupMode.WRITE,
+				shape,
+				operation.bindingKind == P3BindingKind.COLLECTION_ITERATOR
+						? iteratorSourceVarKey(operation.receiverExpression)
+						: null,
+				null,
+				null,
+				null,
+				null,
+				operation.bindingKind != P3BindingKind.COLLECTION_ITERATOR
+						? null
+						: new P3ValueEdge(
+								P3ValueEdge.Kind.ITERATOR_VALUE,
+								"$" + operation.valueParameterName,
+								operation.receiverExpression,
+								bindingOffset),
+				P3ValueId.of(
+						(operation.bindingKind.name().toLowerCase(java.util.Locale.ROOT)
+								+ ":"
+								+ operation.receiverExpression
+								+ "->")
+								+ operation.valueParameterName
+								+ "@"
+								+ bindingOffset
+				),
+				provenance,
+				bindingOffset,
+				operation.bindingEndOffset
+		);
+	}
+
+	public static @Nullable P3VariableOccurrence fromIteratorKeyBinding(
+			@NotNull P3IteratorBindingOperation operation,
+			@Nullable VirtualFile file
+	) {
+		return fromIteratorKeyBinding(
+				operation,
+				file,
+				operation.ownerMethod != null
+		);
+	}
+
+	public static @Nullable P3VariableOccurrence fromIteratorKeyBinding(
+			@NotNull P3IteratorBindingOperation operation,
+			@Nullable VirtualFile file,
+			boolean local
+	) {
+		if (operation.keyParameterName == null || operation.keyParameterName.isEmpty()
+				|| operation.keyParameterOffset < 0) {
 			return null;
 		}
 		P3Provenance provenance = new P3Provenance(
 				P3Provenance.Kind.VARIABLE,
 				file,
-				operation.valueParameterOffset,
-				"$" + operation.valueParameterName,
+				operation.keyParameterOffset,
+				"$" + operation.keyParameterName,
 				false
 		);
+		int bindingOffset = operation.bindingStartOffset >= 0
+				? operation.bindingStartOffset
+				: operation.keyParameterOffset;
 		return new P3VariableOccurrence(
-				operation.valueParameterName,
-				List.of(operation.valueParameterName),
-				List.of(operation.valueParameterOffset),
-				List.of(operation.valueParameterOffset + operation.valueParameterName.length()),
+				operation.keyParameterName,
+				List.of(operation.keyParameterName),
+				List.of(operation.keyParameterOffset),
+				List.of(operation.keyParameterOffset + operation.keyParameterName.length()),
 				List.of(P3SegmentAccessKind.ROOT),
-				operation.valueParameterOffset,
+				operation.keyParameterOffset,
 				operation.ownerClass,
 				operation.ownerMethod,
-				true,
+				local,
 				Kind.ITERATOR_BINDING,
 				P3LookupMode.WRITE,
 				new P3ResolvedShape(P3VariableFileIndex.UNKNOWN_TYPE, null, null, null),
-				iteratorSourceVarKey(operation.receiverExpression),
+				null,
 				null,
 				null,
 				null,
 				null,
 				new P3ValueEdge(
-						P3ValueEdge.Kind.ITERATOR_VALUE,
-						"$" + operation.valueParameterName,
-						operation.receiverExpression,
-						operation.valueParameterOffset),
-				P3ValueId.of("iterator:" + operation.receiverExpression + "->" + operation.valueParameterName
-						+ "@" + operation.valueParameterOffset),
-				provenance
+								P3ValueEdge.Kind.ITERATOR_KEY,
+								"$" + operation.keyParameterName,
+								operation.receiverExpression,
+								bindingOffset),
+				P3ValueId.of("iterator-key:" + operation.receiverExpression + "->" + operation.keyParameterName
+						+ "@" + bindingOffset),
+				provenance,
+				bindingOffset,
+				operation.bindingEndOffset
 		);
 	}
 

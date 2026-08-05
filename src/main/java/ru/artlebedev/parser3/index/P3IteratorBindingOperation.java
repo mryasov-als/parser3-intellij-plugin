@@ -13,6 +13,9 @@ public final class P3IteratorBindingOperation extends P3ParserOperation {
 	public final @NotNull String receiverExpression;
 	public final @NotNull List<String> receiverSegments;
 	public final boolean ownerMethodHasLocals;
+	public final @NotNull P3BindingKind bindingKind;
+	public final int bindingStartOffset;
+	public final int bindingEndOffset;
 
 	public P3IteratorBindingOperation(
 			@NotNull String expression,
@@ -32,7 +35,13 @@ public final class P3IteratorBindingOperation extends P3ParserOperation {
 		this.valueParameterOffset = -1;
 		this.ownerMethodHasLocals = false;
 		this.receiverSegments = receiverSegmentsFromIteratorSegments(segments);
-		this.receiverExpression = receiverExpressionFromSegments(receiverSegments);
+		this.receiverExpression = receiverExpressionFromSegments(
+				receiverSegments,
+				segmentAccessKinds
+		);
+		this.bindingKind = P3BindingKind.COLLECTION_ITERATOR;
+		this.bindingStartOffset = endOffset;
+		this.bindingEndOffset = -1;
 	}
 
 	public P3IteratorBindingOperation(
@@ -62,7 +71,10 @@ public final class P3IteratorBindingOperation extends P3ParserOperation {
 				-1,
 				null,
 				-1,
-				false);
+				false,
+				P3BindingKind.COLLECTION_ITERATOR,
+				endOffset,
+				-1);
 	}
 
 	public P3IteratorBindingOperation(
@@ -82,6 +94,48 @@ public final class P3IteratorBindingOperation extends P3ParserOperation {
 			int valueParameterOffset,
 			boolean ownerMethodHasLocals
 	) {
+		this(
+				expression,
+				root,
+				segments,
+				segmentOffsets,
+				segmentEndOffsets,
+				segmentAccessKinds,
+				startOffset,
+				endOffset,
+				ownerClass,
+				ownerMethod,
+				keyParameterName,
+				keyParameterOffset,
+				valueParameterName,
+				valueParameterOffset,
+				ownerMethodHasLocals,
+				P3BindingKind.COLLECTION_ITERATOR,
+				endOffset,
+				-1
+		);
+	}
+
+	public P3IteratorBindingOperation(
+			@NotNull String expression,
+			@NotNull String root,
+			@NotNull List<String> segments,
+			@NotNull List<Integer> segmentOffsets,
+			@NotNull List<Integer> segmentEndOffsets,
+			@NotNull List<P3SegmentAccessKind> segmentAccessKinds,
+			int startOffset,
+			int endOffset,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			@Nullable String keyParameterName,
+			int keyParameterOffset,
+			@Nullable String valueParameterName,
+			int valueParameterOffset,
+			boolean ownerMethodHasLocals,
+			@NotNull P3BindingKind bindingKind,
+			int bindingStartOffset,
+			int bindingEndOffset
+	) {
 		super(expression, root, segments, segmentOffsets, segmentEndOffsets, segmentAccessKinds, startOffset, endOffset,
 				ownerClass, ownerMethod, P3LookupMode.WRITE, P3OperationEffect.BIND_ITERATOR_VALUE);
 		this.keyParameterName = keyParameterName;
@@ -90,7 +144,13 @@ public final class P3IteratorBindingOperation extends P3ParserOperation {
 		this.valueParameterOffset = valueParameterOffset;
 		this.ownerMethodHasLocals = ownerMethodHasLocals;
 		this.receiverSegments = receiverSegmentsFromIteratorSegments(segments);
-		this.receiverExpression = receiverExpressionFromSegments(receiverSegments);
+		this.receiverExpression = receiverExpressionFromSegments(
+				receiverSegments,
+				segmentAccessKinds
+		);
+		this.bindingKind = bindingKind;
+		this.bindingStartOffset = bindingStartOffset;
+		this.bindingEndOffset = bindingEndOffset;
 	}
 
 	public P3IteratorBindingOperation(
@@ -119,12 +179,15 @@ public final class P3IteratorBindingOperation extends P3ParserOperation {
 		return List.copyOf(segments.subList(0, segments.size() - 1));
 	}
 
-	private static @NotNull String receiverExpressionFromSegments(@NotNull List<String> receiverSegments) {
+	private static @NotNull String receiverExpressionFromSegments(
+			@NotNull List<String> receiverSegments,
+			@NotNull List<P3SegmentAccessKind> segmentAccessKinds
+	) {
 		if (receiverSegments.isEmpty()) return "";
-		StringBuilder expression = new StringBuilder("$").append(receiverSegments.get(0));
-		for (int i = 1; i < receiverSegments.size(); i++) {
-			expression.append('.').append(receiverSegments.get(i));
-		}
-		return expression.toString();
+		return "$" + P3VariableAccessExpression.buildChain(
+				receiverSegments,
+				segmentAccessKinds,
+				receiverSegments.size()
+		);
 	}
 }

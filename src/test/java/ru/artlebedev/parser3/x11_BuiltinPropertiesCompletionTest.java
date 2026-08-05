@@ -699,6 +699,186 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContains(completions, "custom_flag", "$form: должен содержать локальное поле custom_flag из ^form:");
 	}
 
+	public void testDollarFormColon_addsHtmlControlNamesFromWholeCurrentFile() {
+		String content =
+				"@main[]\n" +
+						"$form:<caret>\n" +
+						"<input name=\"user_name\">\n" +
+						"<select name=\"role\"></select>\n" +
+						"<textarea name=\"comment\"></textarea>\n" +
+						"<button name=\"save\">Save</button>\n" +
+						"<input name=\"action.x\">\n";
+		List<String> completions = getCompletions(content);
+
+		assertContains(completions, "user_name", "$form: должен видеть input ниже caret");
+		assertContains(completions, "role", "$form: должен видеть select ниже caret");
+		assertContains(completions, "comment", "$form: должен видеть textarea ниже caret");
+		assertContains(completions, "save", "$form: должен видеть button ниже caret");
+		assertContains(completions, "[action.x]", "$form: должен вставлять сложное имя в bracket-форме");
+
+		LookupElement userName = findLookupElement(content, "user_name");
+		assertEquals("HTML-поле формы должно показывать тип string",
+				"string", LookupElementPresentation.renderElement(userName).getTypeText());
+	}
+
+	public void testDollarFormColon_deduplicatesHtmlAndUsedProperty() {
+		List<String> completions = getCompletions(
+				"@main[]\n" +
+						"$value[$form:user_name]\n" +
+						"$form:<caret>\n" +
+						"<input name=\"user_name\">\n"
+		);
+
+		assertEquals("HTML name и уже использованное свойство должны дать один item: " + completions,
+				1, Collections.frequency(completions, "user_name"));
+	}
+
+	public void testDollarFormColon_htmlNamesAutoPopupSelectsFirstItem() {
+		createParser3File(
+				"test.p",
+				"@main[]\n" +
+						"$form<caret>\n" +
+						"<input name=\"user_name\">\n"
+		);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type(":");
+			lookupHolder[0] = waitForActiveLookupWithItems();
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("После обычного ввода $form: должен открыться auto-popup", lookup);
+		assertTrue("Auto-popup должен содержать HTML name",
+				lookup.getItems().stream()
+						.anyMatch(item -> "user_name".equals(item.getLookupString())));
+		assertNotNull("Первый lookup item должен быть выбран автоматически", lookup.getCurrentItem());
+		assertEquals("Выбранный item должен совпадать с первым элементом списка",
+				lookup.getItems().get(0), lookup.getCurrentItem());
+	}
+
+	public void testCaretFormColon_htmlNamesAutoPopupSelectsFirstItem() {
+		createParser3File(
+				"test.p",
+				"@main[]\n" +
+						"^form<caret>\n" +
+						"<input name=\"user_name\">\n"
+		);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type(":");
+			lookupHolder[0] = waitForActiveLookupWithItems();
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("После обычного ввода ^form: должен открыться auto-popup", lookup);
+		List<String> lookupStrings = lookup.getItems().stream()
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("Auto-popup должен содержать HTML name: " + lookupStrings,
+				lookupStrings.contains("user_name."));
+		assertNotNull("Первый lookup item должен быть выбран автоматически", lookup.getCurrentItem());
+		assertEquals("Выбранный item должен совпадать с первым элементом списка",
+				lookup.getItems().get(0), lookup.getCurrentItem());
+	}
+
+	public void testCaretFormColon_doesNotBuildProjectScope() {
+		ru.artlebedev.parser3.completion.P3CompletionPerfLog.setTestMetricsEnabled(true);
+		try {
+			List<String> completions = getCompletions(
+					"@main[]\n" +
+							"^form:<caret>\n" +
+							"<input name=\"user_name\">\n"
+			);
+			assertContainsAny(completions, "user_name", "^form: должен содержать HTML-поле");
+
+			java.util.Map<String, Long> metrics =
+					ru.artlebedev.parser3.completion.P3CompletionPerfLog.snapshotMetrics();
+			assertEquals(
+					"Встроенные свойства не должны строить общий project scope: " + metrics,
+					0L,
+					metrics.getOrDefault(
+							"stage.P3MethodCompletionStage.scopeContext.calls",
+							0L
+					).longValue()
+			);
+			assertEquals(
+					"Встроенные свойства не должны строить cold project scope: " + metrics,
+					0L,
+					metrics.getOrDefault(
+							"files.scanned.symbolCatalogColdScope",
+							0L
+					).longValue()
+			);
+		} finally {
+			ru.artlebedev.parser3.completion.P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+	}
+
+	public void testCaretFormColon_preservesVisibleUserClassMethods() {
+		List<String> completions = getCompletions(
+				"@CLASS\n" +
+						"form\n\n" +
+						"@custom_method[]\n" +
+						"$result[]\n\n" +
+						"@main[]\n" +
+						"^form:<caret>\n"
+		);
+
+		assertContainsAny(
+				completions,
+				"custom_method",
+				"Пользовательский @CLASS form не должен подавляться builtin fast path"
+		);
+	}
+
+	public void testDollarFormTablesDot_addsHtmlFieldTables() {
+		String content =
+				"@main[]\n" +
+						"$form:tables.<caret>\n" +
+						"<input name=\"user_name\">\n" +
+						"<select name=\"role\"></select>\n" +
+						"<textarea name=\"comment\"></textarea>\n" +
+						"<button name=\"save\">Save</button>\n" +
+						"<input name=\"action.x\">\n";
+		createParser3File("test.p", content);
+		myFixture.complete(CompletionType.BASIC);
+
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("form:tables должен получить HTML-поля", elements);
+		List<String> names = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertContainsAny(names, "user_name", "form:tables должен содержать input");
+		assertContainsAny(names, "role", "form:tables должен содержать select");
+		assertContainsAny(names, "comment", "form:tables должен содержать textarea");
+		assertContainsAny(names, "save", "form:tables должен содержать button");
+		assertContainsAny(names, "[action.x]", "form:tables должен использовать bracket-доступ");
+
+		LookupElement userName = Arrays.stream(elements)
+				.filter(item -> item.getLookupString().startsWith("user_name"))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Не найден table-item user_name: " + names, userName);
+		assertEquals("Значение form:tables.user_name должно показывать тип table",
+				"table", LookupElementPresentation.renderElement(userName).getTypeText());
+		assertNotNull("Первый lookup item form:tables должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранный item form:tables должен совпадать с первым",
+				elements[0], myFixture.getLookup().getCurrentItem());
+	}
+
+	public void testDollarFormTableFieldDot_showsFieldColumn() {
+		List<String> completions = getCompletions(
+				"@main[]\n" +
+						"$form:tables.user_name.<caret>\n" +
+						"<input name=\"user_name\">\n"
+		);
+
+		assertContains(completions, "field",
+				"form:tables.user_name должен содержать колонку field");
+	}
+
 	public void testDollarFormColon_localPropertyHasStringTypeText() {
 		LookupElement customLogin = findLookupElement(
 				parser102RealFormBase("$str[$form:custom_login]\n" +
@@ -966,6 +1146,33 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 		assertContainsAny(completions, "custom_flag", "^form: должен содержать локальное поле custom_flag");
 	}
 
+	public void testCaretFormColon_addsHtmlControlNamesFromWholeCurrentFile() {
+		List<String> completions = getCompletions(
+				"@main[]\n" +
+						"^form:<caret>\n" +
+						"<input name=\"user_name\">\n" +
+						"<select name=\"role\"></select>\n" +
+						"<textarea name=\"comment\"></textarea>\n" +
+						"<button name=\"save\">Save</button>\n"
+		);
+
+		assertContainsAny(completions, "user_name", "^form: должен видеть input ниже caret");
+		assertContainsAny(completions, "role", "^form: должен видеть select ниже caret");
+		assertContainsAny(completions, "comment", "^form: должен видеть textarea ниже caret");
+		assertContainsAny(completions, "save", "^form: должен видеть button ниже caret");
+	}
+
+	public void testCaretFormTablesFieldDot_showsFieldColumn() {
+		List<String> completions = getCompletions(
+				"@main[]\n" +
+						"^form:tables.user_name.<caret>\n" +
+						"<input name=\"user_name\">\n"
+		);
+
+		assertContainsAny(completions, "field",
+				"^form:tables.user_name должен содержать колонку field");
+	}
+
 	public void testCaretFormLocalPropertyDot_usesStringMethodsOnly() {
 		List<String> completions = getCompletions(
 				parser102RealFormBase("$str[$form:custom_login]\n" +
@@ -976,12 +1183,32 @@ public class x11_BuiltinPropertiesCompletionTest extends Parser3TestCase {
 	}
 
 	/**
-	 * ^fo<caret> — не предлагает отдельный form:, свойства остаются доступны через ^form:
+	 * ^fo<caret> — предлагает form: как receiver для ^form:fields.
 	 */
-	public void testCaretFo_hidesFormClassReceiver() {
+	public void testCaretFo_showsFormClassReceiver() {
 		List<String> completions = getCompletions(parser102RealFormBase("^fo<caret>"));
-		assertFalse("^fo не должен содержать отдельный form: receiver: " + completions,
+		assertTrue("^fo должен содержать form: receiver: " + completions,
 				completions.contains("form:"));
+	}
+
+	public void testCaretEnvPrefixDoesNotShowUsedStaticPropertyReceiver() {
+		List<String> completions = getPresentableTexts(parser097RealHttpGlobalsBase(
+				"@is_developer[]\n" +
+						"$result(def $env:REMOTE_ADDR && ^env:REMOTE_ADDR.match[test_value])\n" +
+						"^en<caret>"
+		));
+
+		assertTrue("^en должен предлагать env: receiver: " + completions,
+				completions.contains("env:"));
+		assertFalse("^en не должен предлагать использованное свойство env как отдельный receiver: " + completions,
+				completions.contains("env:REMOTE_ADDR."));
+		assertFalse("^en не должен предлагать REMOTE_ADDR. вне контекста ^env:: " + completions,
+				completions.contains("REMOTE_ADDR."));
+		Lookup lookup = com.intellij.codeInsight.lookup.LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup автокомплита должен быть активен", lookup);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("^en должен получить lookup-элементы", elements);
+		assertEquals("Первый lookup должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
 	}
 
 	// =============================================================================

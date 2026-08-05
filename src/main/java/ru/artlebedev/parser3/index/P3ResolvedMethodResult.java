@@ -120,7 +120,9 @@ public final class P3ResolvedMethodResult {
 			int methodOffset
 	) {
 		java.util.Map<String, P3HashEntry> normalizedNested = normalizeMethodRelativeOffsets(entry.nestedKeys, methodOffset);
-		int normalizedOffset = entry.offset >= 0 && entry.offset < methodOffset
+		// Смещение с привязанным файлом уже абсолютное. Его нельзя повторно сдвигать
+		// относительно метода: ключ может прийти из более раннего метода-источника.
+		int normalizedOffset = entry.file == null && entry.offset >= 0 && entry.offset < methodOffset
 				? methodOffset + entry.offset
 				: entry.offset;
 		if (normalizedNested == entry.nestedKeys && normalizedOffset == entry.offset) {

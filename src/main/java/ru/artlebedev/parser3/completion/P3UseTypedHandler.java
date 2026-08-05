@@ -33,18 +33,30 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 		CharSequence text = editor.getDocument().getCharsSequence();
 		offset = P3PathCompletionSupport.clampOffset(text, offset);
 		if (P3CompletionUtils.shouldAutoPopupBooleanLiteral(text, offset, c)) {
+			logTyped("beforeCharTyped.booleanLiteral", c, file, offset);
 			ApplicationManager.getApplication().invokeLater(
 					() -> AutoPopupController.getInstance(project).scheduleAutoPopup(editor)
 			);
 		}
-		if (P3ClassCompletionContributor.shouldAutoPopupBeforeClassMethodSeparator(text, offset, c)) {
+		boolean builtinStaticPropertySeparator =
+				P3CompletionUtils.shouldScheduleBuiltinStaticPropertyAutoPopupBeforeInsert(text, offset, c);
+		if (builtinStaticPropertySeparator) {
+			logTyped("beforeCharTyped.builtinStaticPropertySeparator", c, file, offset);
+			showBasicCompletionWhenCommitted(project, editor, false, "beforeCharTyped.builtinStaticPropertySeparator");
+		} else if (P3ClassCompletionContributor.shouldAutoPopupBeforeClassMethodSeparator(text, offset, c)) {
+			logTyped("beforeCharTyped.classMethodSeparator", c, file, offset);
 			ApplicationManager.getApplication().invokeLater(
 					() -> AutoPopupController.getInstance(project).scheduleAutoPopup(editor)
 			);
 		}
 		if (!isInjectedHtmlContext(editor, file)
 				&& P3CompletionUtils.shouldScheduleDollarVariablePrefixAutoPopupBeforeInsert(text, offset, c)) {
-			showBasicCompletionWhenCommitted(project, editor, false);
+			logTyped("beforeCharTyped.dollarVariablePrefix", c, file, offset);
+			showBasicCompletionWhenCommitted(project, editor, false, "beforeCharTyped.dollarVariablePrefix");
+		}
+		if (P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert(text, offset, c)) {
+			logTyped("beforeCharTyped.caretMethodPrefix", c, file, offset);
+			showCaretMethodCompletionWhenCommitted(project, editor, "beforeCharTyped.caretMethodPrefix");
 		}
 		return Result.CONTINUE;
 	}
@@ -77,6 +89,7 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 				System.out.println("[P3UseTypedHandler] shouldAutoPopupParamText=" + shouldPopup);
 			}
 			if (shouldPopup) {
+				logTyped("checkAutoPopup.paramText", c, file, offset);
 				AutoPopupController.getInstance(project).scheduleAutoPopup(editor);
 				if (DEBUG_PARAM_TEXT) {
 					System.out.println("[P3UseTypedHandler] scheduleAutoPopup for paramText");
@@ -91,6 +104,7 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 					offset,
 					c
 			)) {
+				logTyped("checkAutoPopup.tableColumnArgument", c, file, offset);
 				AutoPopupController.getInstance(project).scheduleAutoPopup(editor);
 				return Result.STOP;
 			}
@@ -98,6 +112,7 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 
 		if (c == ':') {
 			if (P3ClassCompletionContributor.shouldAutoPopupAfterClassMethodSeparator(text, offset, c)) {
+				logTyped("checkAutoPopup.classMethodSeparator", c, file, offset);
 				AutoPopupController.getInstance(project).scheduleAutoPopup(editor);
 				return Result.STOP;
 			}
@@ -105,15 +120,18 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 		}
 
 		if (P3CompletionUtils.shouldAutoPopupVariableDot(text, offset, c)) {
-			showBasicCompletionWhenCommitted(project, editor, true);
+			logTyped("checkAutoPopup.variableDot", c, file, offset);
+			showBasicCompletionWhenCommitted(project, editor, true, "checkAutoPopup.variableDot");
 			return Result.STOP;
 		}
 
 		if (P3CompletionUtils.shouldAutoPopupDollarVariablePrefix(text, offset, c)) {
 			if (isInjectedHtmlContext(editor, file)) {
+				logTyped("checkAutoPopup.dollarVariablePrefixInjectedHtmlStop", c, file, offset);
 				return Result.STOP;
 			}
-			showBasicCompletionWhenCommitted(project, editor, false);
+			logTyped("checkAutoPopup.dollarVariablePrefix", c, file, offset);
+			showBasicCompletionWhenCommitted(project, editor, false, "checkAutoPopup.dollarVariablePrefix");
 			return Result.STOP;
 		}
 
@@ -122,6 +140,7 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 		}
 
 		if (P3PathCompletionSupport.shouldAutoPopupOnTypedChar(text, offset, c)) {
+			logTyped("checkAutoPopup.path", c, file, offset);
 			AutoPopupController.getInstance(project).scheduleAutoPopup(editor);
 			return Result.STOP;
 		}
@@ -144,7 +163,8 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 	private static void showBasicCompletionWhenCommitted(
 			@NotNull Project project,
 			@NotNull Editor editor,
-			boolean variableDot
+			boolean variableDot,
+			@NotNull String route
 	) {
 		Editor completionEditor = editor instanceof EditorWindow
 				? ((EditorWindow) editor).getDelegate()
@@ -162,23 +182,80 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 					return;
 				}
 				if (LookupManager.getActiveLookup(completionEditor) != null) {
+					logCompletionInvoke(route, variableDot, "invokeBasicExistingLookup", completionEditor);
 					P3VariableInsertHandler.showBasicCompletion(project, completionEditor);
 					return;
 				}
+				logCompletionInvoke(route, variableDot, "scheduleBasicAutoPopup", completionEditor);
 				P3VariableInsertHandler.scheduleBasicAutoPopup(project, completionEditor);
 				return;
 			}
 			if (LookupManager.getActiveLookup(completionEditor) != null) {
 				return;
 			}
-			if (!isCurrentDollarVariablePrefix(completionEditor)) {
+			if (!isCurrentRootCompletionPrefix(completionEditor)) {
 				return;
 			}
+			logCompletionInvoke(route, variableDot, "invokeBasic", completionEditor);
 			P3VariableInsertHandler.showBasicCompletion(project, completionEditor);
 		});
 	}
 
-	private static boolean isCurrentDollarVariablePrefix(@NotNull Editor editor) {
+	private static void showCaretMethodCompletionWhenCommitted(
+			@NotNull Project project,
+			@NotNull Editor editor,
+			@NotNull String route
+	) {
+		Editor completionEditor = editor instanceof EditorWindow
+				? ((EditorWindow) editor).getDelegate()
+				: editor;
+		ApplicationManager.getApplication().invokeLater(() -> {
+			if (project.isDisposed()) {
+				return;
+			}
+			if (completionEditor instanceof EditorEx && ((EditorEx) completionEditor).isDisposed()) {
+				return;
+			}
+			PsiDocumentManager.getInstance(project).commitAllDocuments();
+			if (LookupManager.getActiveLookup(completionEditor) != null) {
+				return;
+			}
+			if (!isCurrentCaretMethodPrefix(completionEditor)) {
+				return;
+			}
+			logCompletionInvoke(route, false, "invokeBasicCaretMethod", completionEditor);
+			P3VariableInsertHandler.showBasicCompletion(project, completionEditor);
+		});
+	}
+
+	private static void logCompletionInvoke(
+			@NotNull String route,
+			boolean variableDot,
+			@NotNull String action,
+			@NotNull Editor completionEditor
+	) {
+		long requestId = P3CompletionPerfLog.nextRequestId();
+		P3CompletionPerfLog.logTrace("P3TypedCompletion", requestId,
+				action + " route=" + route
+						+ " variableDot=" + variableDot
+						+ " offset=" + completionEditor.getCaretModel().getOffset());
+	}
+
+	private static void logTyped(
+			@NotNull String route,
+			char c,
+			@NotNull PsiFile file,
+			int offset
+	) {
+		long requestId = P3CompletionPerfLog.nextRequestId();
+		P3CompletionPerfLog.logTrace("P3TypedCompletion", requestId,
+				"route=" + route
+						+ " char='" + c + "'"
+						+ " file=" + file.getName()
+						+ " offset=" + offset);
+	}
+
+	private static boolean isCurrentRootCompletionPrefix(@NotNull Editor editor) {
 		int offset = editor.getCaretModel().getOffset();
 		CharSequence text = editor.getDocument().getCharsSequence();
 		offset = P3PathCompletionSupport.clampOffset(text, offset);
@@ -188,7 +265,8 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 		if (P3CompletionUtils.isDollarVariableDotCompletionContext(text, offset)) {
 			return false;
 		}
-		return P3CompletionUtils.shouldAutoPopupDollarVariablePrefix(text, offset, text.charAt(offset - 1));
+		return P3CompletionUtils.shouldAutoPopupDollarVariablePrefix(text, offset, text.charAt(offset - 1))
+				|| P3CompletionUtils.isBuiltinStaticPropertyPrefixCompletionContext(text, offset);
 	}
 
 	private static boolean isCurrentDollarVariableDot(@NotNull Editor editor) {
@@ -196,5 +274,15 @@ public class P3UseTypedHandler extends TypedHandlerDelegate {
 		CharSequence text = editor.getDocument().getCharsSequence();
 		offset = P3PathCompletionSupport.clampOffset(text, offset);
 		return P3CompletionUtils.isDollarVariableDotCompletionContext(text, offset);
+	}
+
+	private static boolean isCurrentCaretMethodPrefix(@NotNull Editor editor) {
+		int offset = editor.getCaretModel().getOffset();
+		CharSequence text = editor.getDocument().getCharsSequence();
+		offset = P3PathCompletionSupport.clampOffset(text, offset);
+		if (offset <= 0) {
+			return false;
+		}
+		return P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert(text, offset, text.charAt(offset - 1));
 	}
 }

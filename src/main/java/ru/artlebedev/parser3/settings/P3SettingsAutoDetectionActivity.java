@@ -4,13 +4,23 @@ import com.intellij.notification.Notification;
 import com.intellij.notification.NotificationGroupManager;
 import com.intellij.notification.NotificationType;
 import com.intellij.notification.NotificationAction;
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.options.ShowSettingsUtil;
-import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.startup.StartupActivity;
+import com.intellij.psi.search.FileTypeIndex;
+import com.intellij.psi.search.GlobalSearchScope;
+import com.intellij.util.concurrency.AppExecutorUtil;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+import ru.artlebedev.parser3.Parser3FileType;
+import ru.artlebedev.parser3.index.P3CompletionSymbolCache;
 import ru.artlebedev.parser3.index.P3IndexMaintenance;
+
+import java.util.function.Consumer;
 
 /**
  * Запускается при открытии проекта.
@@ -21,49 +31,77 @@ import ru.artlebedev.parser3.index.P3IndexMaintenance;
  * так как ProjectActivity — это Kotlin suspend fun и плохо работает из Java.
  */
 public final class P3SettingsAutoDetectionActivity implements StartupActivity.DumbAware {
+	private static volatile @Nullable Consumer<Boolean> indexProbeThreadObserver;
+
+	@TestOnly
+	public static void setIndexProbeThreadObserverForTests(
+			@Nullable Consumer<Boolean> observer
+	) {
+		indexProbeThreadObserver = observer;
+	}
 
 	@Override
 	public void runActivity(@NotNull Project project) {
+		P3IndexMaintenance.bootstrapIndexesIfNeeded(project);
+		boolean detectionRequired = !wasDetectionPerformed(project);
+		P3ProjectSettingsDetector detector = detectionRequired
+				? P3ProjectSettingsDetector.getInstance(project)
+				: null;
+		ReadAction.nonBlocking(() -> collectStartupFacts(project, detectionRequired, detector))
+				.inSmartMode(project)
+				.expireWith(project)
+				.coalesceBy(project, P3SettingsAutoDetectionActivity.class)
+				.finishOnUiThread(ModalityState.defaultModalityState(), facts ->
+						applyStartupFacts(project, facts))
+				.submit(AppExecutorUtil.getAppExecutorService());
+	}
 
-		// Ждём окончания индексации перед проверками
-		DumbService.getInstance(project).runWhenSmart(() -> {
+	private @NotNull StartupFacts collectStartupFacts(
+			@NotNull Project project,
+			boolean detectionRequired,
+			@Nullable P3ProjectSettingsDetector detector
+	) {
+		Consumer<Boolean> observer = indexProbeThreadObserver;
+		if (observer != null) {
+			observer.accept(ApplicationManager.getApplication().isDispatchThread());
+		}
+		boolean hasParser3Files = FileTypeIndex.containsFileOfType(
+				Parser3FileType.INSTANCE,
+				GlobalSearchScope.projectScope(project));
+		if (!detectionRequired || detector == null) {
+			return new StartupFacts(hasParser3Files, null, false, false);
+		}
+		if (!detector.hasAutoPFiles()) {
+			return new StartupFacts(hasParser3Files, null, true, false);
+		}
+		return new StartupFacts(hasParser3Files, detector.detectSettings(), true, true);
+	}
 
-			// Проверяем целостность индексов
-			P3IndexMaintenance.bootstrapIndexesIfNeeded(project);
-
-			// Проверяем флаг - была ли уже детекция настроек
-			if (wasDetectionPerformed(project)) {
-				return;
-			}
-
-			P3ProjectSettingsDetector detector = P3ProjectSettingsDetector.getInstance(project);
-			if (detector == null) {
-				return;
-			}
-
-			// Показываем уведомление только если в проекте есть хоть один auto.p
-			// Оборачиваем в ReadAction для безопасной работы с VFS
-			boolean hasAutoP = ReadAction.compute(() -> detector.hasAutoPFiles());
-
-			if (!hasAutoP) {
-				markDetectionPerformed(project);
-				return;
-			}
-
-			// Детекция настроек тоже должна быть в ReadAction
-			P3ProjectSettingsDetector.DetectionResult result = ReadAction.compute(() -> detector.detectSettings());
-
-			// Сохраняем найденные настройки
+	private void applyStartupFacts(
+			@NotNull Project project,
+			@NotNull StartupFacts facts
+	) {
+		if (project.isDisposed()) return;
+		if (facts.hasParser3Files) {
+			P3CompletionSymbolCache.getInstance(project).requestFullRefresh();
+		}
+		if (!facts.completeDetection || wasDetectionPerformed(project)) return;
+		P3ProjectSettingsDetector.DetectionResult result = facts.detectionResult;
+		if (facts.showNotification && result != null) {
 			if (result.documentRoot != null || result.mainAutoP != null) {
 				saveDetectedSettings(project, result);
 			}
-
-			// Показываем уведомление
 			showDetectionNotification(project, result);
+		}
+		markDetectionPerformed(project);
+	}
 
-			// Отмечаем что детекция была выполнена
-			markDetectionPerformed(project);
-		});
+	private record StartupFacts(
+			boolean hasParser3Files,
+			@Nullable P3ProjectSettingsDetector.DetectionResult detectionResult,
+			boolean completeDetection,
+			boolean showNotification
+	) {
 	}
 
 	/**

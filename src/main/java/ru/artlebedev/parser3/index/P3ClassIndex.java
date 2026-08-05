@@ -10,6 +10,7 @@ import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.util.indexing.FileBasedIndex;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
@@ -17,6 +18,7 @@ import ru.artlebedev.parser3.visibility.P3ScopeContext;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * Сервис для поиска объявлений классов в Parser3 файлах.
@@ -52,6 +54,7 @@ public final class P3ClassIndex {
 		Collection<VirtualFile> files = safeGetContainingFiles(name, scope);
 
 		for (VirtualFile file : files) {
+			P3CompletionPerfLog.recordFilesScanned("classFindByName", 1);
 			if (!file.isValid()) continue;
 			result.addAll(findInFileByName(file, name));
 		}
@@ -77,6 +80,7 @@ public final class P3ClassIndex {
 
 		// Один проход по файлам
 		for (VirtualFile file : allFiles) {
+			P3CompletionPerfLog.recordFilesScanned("allClasses", 1);
 			if (!file.isValid()) continue;
 
 			// Получаем данные классов для файла
@@ -113,6 +117,69 @@ public final class P3ClassIndex {
 		}
 
 		return result;
+	}
+
+	/**
+	 * Возвращает лёгкие объявления классов из общего completion-каталога.
+	 * До готовности точного снимка текущий completion request отменяется и перезапускается.
+	 */
+	public @NotNull List<P3CompletionSymbolCache.ClassDescriptor> getCachedCompletionClasses(
+			@NotNull List<VirtualFile> classSearchFiles,
+			boolean allProject
+	) {
+		return P3CompletionSymbolCache.getInstance(project)
+				.getClasses(classSearchFiles, allProject);
+	}
+
+	public @NotNull List<P3CompletionSymbolCache.ClassDescriptor> getCachedCompletionClasses(
+			@NotNull List<VirtualFile> classSearchFiles,
+			boolean allProject,
+			@NotNull String prefix,
+			@NotNull Predicate<String> nameMatcher
+	) {
+		return P3CompletionSymbolCache.getInstance(project)
+				.getClassesForCompletion(
+						classSearchFiles, allProject, prefix, nameMatcher);
+	}
+
+	public boolean hasCachedCompletionClassNamePrefix(@NotNull String prefix) {
+		return P3CompletionSymbolCache.getInstance(project).hasClassNamePrefix(prefix);
+	}
+
+	/**
+	 * Консервативно проверяет, может ли в проекте существовать пользовательский класс
+	 * с точным именем. Готовый каталог даёт точный ответ, холодное состояние использует
+	 * лёгкий индекс префиксов и допускает только ложноположительный результат.
+	 */
+	public boolean mayHaveCompletionClassName(@NotNull String className) {
+		P3CompletionSymbolCache symbolCache = P3CompletionSymbolCache.getInstance(project);
+		Collection<String> readyNames = symbolCache.getAllClassNames();
+		if (!readyNames.isEmpty()) {
+			return readyNames.contains(className);
+		}
+		return symbolCache.hasClassNamePrefix(className);
+	}
+
+	public @NotNull P3ClassDeclaration createDeclaration(
+			@NotNull P3CompletionSymbolCache.ClassDescriptor descriptor
+	) {
+		P3CompletionSymbolCache.ClassRange range = P3CompletionSymbolCache.getInstance(project)
+				.getEffectiveClassRange(descriptor);
+		ArrayList<P3MethodDeclaration> methods = new ArrayList<>(descriptor.methods.size());
+		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
+		for (P3CompletionSymbolCache.MethodDescriptor method : descriptor.methods) {
+			methods.add(methodIndex.createDeclaration(method));
+		}
+		return new P3ClassDeclaration(
+				descriptor.name,
+				descriptor.file,
+				range.startOffset,
+				range.endOffset,
+				descriptor.info.baseClassName,
+				descriptor.info.options,
+				methods,
+				"MAIN".equals(descriptor.name),
+				null);
 	}
 
 	/**
@@ -326,9 +393,22 @@ public final class P3ClassIndex {
 			@NotNull String name,
 			@NotNull List<VirtualFile> visibleFiles
 	) {
+		P3CompletionSymbolCache symbolCache =
+				project.getServiceIfCreated(P3CompletionSymbolCache.class);
+		List<P3CompletionSymbolCache.ClassDescriptor> cached = symbolCache == null
+				? null
+				: symbolCache.getReadyClassDeclarations(name, visibleFiles);
+		if (cached != null) {
+			ArrayList<P3ClassDeclaration> result = new ArrayList<>(cached.size());
+			for (P3CompletionSymbolCache.ClassDescriptor descriptor : cached) {
+				result.add(createDeclaration(descriptor));
+			}
+			return List.copyOf(result);
+		}
 		List<P3ClassDeclaration> result = new ArrayList<>();
 
 		for (VirtualFile file : visibleFiles) {
+			P3CompletionPerfLog.recordFilesScanned("classFindInFiles", 1);
 			if (!file.isValid()) continue;
 			result.addAll(findInFileByName(file, name));
 		}
@@ -360,25 +440,11 @@ public final class P3ClassIndex {
 
 	/**
 	 * Возвращает все имена классов в проекте.
-	 * Полезно для автодополнения.
+	 * Полезно для автодополнения. Имена берутся из готового immutable-каталога,
+	 * поэтому метод не запускает processAllKeys в горячем пути.
 	 */
 	public @NotNull Collection<String> getAllClassNames() {
-		List<String> names = new ArrayList<>();
-		try {
-			FileBasedIndex.getInstance().processAllKeys(
-					P3ClassFileIndex.NAME,
-					name -> {
-						names.add(name);
-						return true;
-					},
-					project
-			);
-		} catch (com.intellij.ide.startup.ServiceNotReadyException ignored) {
-			return names;
-		} catch (RuntimeException e) {
-			logIndexAccessFailure("processAllKeys(parser3.classes)", e);
-		}
-		return names;
+		return P3CompletionSymbolCache.getInstance(project).getAllClassNames();
 	}
 
 	private @NotNull Collection<VirtualFile> safeGetContainingFiles(
@@ -386,6 +452,7 @@ public final class P3ClassIndex {
 			@NotNull GlobalSearchScope scope
 	) {
 		try {
+			P3CompletionPerfLog.recordIndexAccess("getContainingFiles", "parser3.classes");
 			return FileBasedIndex.getInstance().getContainingFiles(P3ClassFileIndex.NAME, className, scope);
 		} catch (RuntimeException e) {
 			if (e instanceof com.intellij.openapi.progress.ProcessCanceledException) {
@@ -403,6 +470,7 @@ public final class P3ClassIndex {
 			@NotNull VirtualFile file
 	) {
 		try {
+			P3CompletionPerfLog.recordIndexAccess("getFileData", "parser3.classes");
 			return FileBasedIndex.getInstance().getFileData(P3ClassFileIndex.NAME, file, project);
 		} catch (RuntimeException e) {
 			if (e instanceof com.intellij.openapi.progress.ProcessCanceledException) {
@@ -420,6 +488,7 @@ public final class P3ClassIndex {
 			@NotNull VirtualFile file
 	) {
 		try {
+			P3CompletionPerfLog.recordIndexAccess("getFileData", "parser3.methods");
 			return FileBasedIndex.getInstance().getFileData(P3MethodFileIndex.NAME, file, project);
 		} catch (RuntimeException e) {
 			if (e instanceof com.intellij.openapi.progress.ProcessCanceledException) {

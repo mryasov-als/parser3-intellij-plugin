@@ -12,6 +12,7 @@ import com.intellij.psi.PsiFile;
 import com.intellij.util.ProcessingContext;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.icons.Parser3Icons;
+import ru.artlebedev.parser3.index.P3BuiltinDynamicPropertySource;
 import ru.artlebedev.parser3.index.P3ClassIndex;
 import ru.artlebedev.parser3.index.P3ResolvedElement;
 import ru.artlebedev.parser3.index.P3ResolverContext;
@@ -20,7 +21,6 @@ import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.model.P3MethodCallType;
-import ru.artlebedev.parser3.utils.Parser3BuiltinStaticPropertyUsageUtils;
 import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 import ru.artlebedev.parser3.utils.Parser3PsiUtils;
@@ -50,16 +50,28 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 							@NotNull ProcessingContext context,
 							@NotNull CompletionResultSet result
 					) {
+						long requestId = P3CompletionPerfLog.nextRequestId();
+						long requestStart = P3CompletionPerfLog.now();
 						PsiFile file = parameters.getOriginalFile();
 
 						if (!Parser3PsiUtils.isParser3File(file)) {
 							return;
 						}
+						P3CompletionPerfLog.logTrace("P3ClassCompletion", requestId,
+								"START autoPopup=" + parameters.isAutoPopup()
+										+ " invocation=" + parameters.getInvocationCount()
+										+ " file=" + file.getName()
+										+ " offset=" + parameters.getOffset());
 
 						// Регистронезависимый автокомплит
 						result = P3CompletionUtils.makeCaseInsensitive(result);
 
+						long detectStart = P3CompletionPerfLog.now();
 						String completionContext = detectContext(parameters);
+						P3CompletionPerfLog.logSlowStage("P3ClassCompletionStage", requestId, detectStart,
+								"stage=detectContext context=" + completionContext
+										+ " file=" + file.getName()
+										+ " offset=" + parameters.getOffset());
 
 						if (completionContext.startsWith("class_method:")) {
 							// ^User: или ^User:: — показываем только методы
@@ -69,12 +81,35 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 							if (parts.length >= 3) {
 								String className = parts[1];
 								boolean isSingleColon = "single".equals(parts[2]);
+								P3CompletionPerfLog.logTrace("P3ClassCompletionStage", requestId,
+										"START stage=addClassMethods class=" + className
+												+ " singleColon=" + isSingleColon
+												+ " file=" + file.getName()
+												+ " offset=" + parameters.getOffset());
+								long branchStart = P3CompletionPerfLog.now();
 								addClassMethods(parameters, result, file, className, isSingleColon);
+								P3CompletionPerfLog.logSlowStage("P3ClassCompletionStage", requestId, branchStart,
+										"stage=addClassMethods class=" + className
+												+ " singleColon=" + isSingleColon
+												+ " file=" + file.getName()
+												+ " offset=" + parameters.getOffset());
 							}
 						} else if (completionContext.equals("class_name")) {
 							// ^Us — показываем только имена классов
+							P3CompletionPerfLog.logTrace("P3ClassCompletionStage", requestId,
+									"START stage=addClassNames file=" + file.getName()
+											+ " offset=" + parameters.getOffset());
+							long branchStart = P3CompletionPerfLog.now();
 							addClassNames(parameters, result, file);
+							P3CompletionPerfLog.logSlowStage("P3ClassCompletionStage", requestId, branchStart,
+									"stage=addClassNames file=" + file.getName()
+											+ " offset=" + parameters.getOffset());
 						}
+						P3CompletionPerfLog.logSlow("P3ClassCompletion", requestStart,
+								"request=" + requestId
+										+ " route=" + completionContext
+										+ " file=" + file.getName()
+										+ " offset=" + parameters.getOffset());
 					}
 				}
 		);
@@ -204,7 +239,6 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 		// Извлекаем что пользователь ввёл после ^
 		CharSequence text = parameters.getEditor().getDocument().getCharsSequence();
 		int offset = clampOffset(text, parameters.getOffset());
-		P3ScopeContext scopeContext = new P3ScopeContext(project, virtualFile, offset);
 		StringBuilder typed = new StringBuilder();
 		for (int i = offset - 1; i >= 0; i--) {
 			char ch = text.charAt(i);
@@ -214,8 +248,9 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 			typed.insert(0, ch);
 		}
 		String typedText = typed.toString();
-
-		CompletionResultSet resultWithPrefix = result.withPrefixMatcher(typedText);
+		if (!typedText.isEmpty() && !typedText.contains(":") && !hasAnyClassNamePrefix(project, typedText)) {
+			return;
+		}
 
 		// Свойства встроенных классов (form:fields, env:PARSER_VERSION, etc.)
 		// Показываем когда введено ClassName: и ClassName — встроенный класс
@@ -225,12 +260,20 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 			String fldPrefix = typedText.substring(cp + 1);
 			if (!fldPrefix.contains(".")
 					&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.isBuiltinClass(clsName)
-					&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.supportsStaticPropertyAccess(clsName)) {
+					&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.supportsStaticPropertyAccess(clsName)
+					&& !P3ClassIndex.getInstance(project).mayHaveCompletionClassName(clsName)) {
 				CompletionResultSet propResult = result.withPrefixMatcher(fldPrefix);
 				java.util.LinkedHashSet<String> addedNames = new java.util.LinkedHashSet<>();
 				java.util.List<ru.artlebedev.parser3.lang.Parser3BuiltinMethods.BuiltinCallable> properties =
 						ru.artlebedev.parser3.lang.Parser3BuiltinMethods.getStaticPropertiesForClass(clsName);
+				P3CompletionPerfLog.recordCounter("lookup.candidate.builtinStaticPropertyCaret", properties.size());
+				long allocationStart = P3CompletionPerfLog.now();
+				long allocatedCount = 0;
 				for (ru.artlebedev.parser3.lang.Parser3BuiltinMethods.BuiltinCallable prop : properties) {
+					addedNames.add(prop.name);
+					if (!propResult.getPrefixMatcher().prefixMatches(prop.name)) {
+						continue;
+					}
 					ru.artlebedev.parser3.lang.Parser3DocLookupObject docObject =
 							new ru.artlebedev.parser3.lang.Parser3DocLookupObject(
 									clsName + ":" + prop.name, prop.url, prop.description);
@@ -256,15 +299,27 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 							});
 					propResult.addElement(
 							PrioritizedLookupElement.withPriority(propElement, 95));
-					addedNames.add(prop.name);
+					allocatedCount++;
 				}
 
-				for (String localProperty : Parser3BuiltinStaticPropertyUsageUtils.collectPropertyNames(text, clsName, offset)) {
+				Set<String> localProperties =
+						P3BuiltinDynamicPropertySource.collectPropertyNames(
+								project,
+								virtualFile,
+								text,
+								clsName,
+								offset
+						);
+				P3CompletionPerfLog.recordCounter("lookup.candidate.builtinStaticPropertyCaret", localProperties.size());
+				for (String localProperty : localProperties) {
 					if (!addedNames.add(localProperty)) {
 						continue;
 					}
+					if (!propResult.getPrefixMatcher().prefixMatches(localProperty)) {
+						continue;
+					}
 
-					String localTypeText = Parser3BuiltinStaticPropertyUsageUtils.getLocalPropertyTypeText(clsName);
+					String localTypeText = P3BuiltinDynamicPropertySource.getLocalPropertyTypeText(clsName);
 					LookupElementBuilder propElement = LookupElementBuilder
 							.create(localProperty + ".")
 							.withLookupString(localProperty)
@@ -285,15 +340,31 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 							});
 					propResult.addElement(
 							PrioritizedLookupElement.withPriority(propElement, 94));
+					allocatedCount++;
 				}
+				P3CompletionPerfLog.recordLookupAllocation(
+						"builtinStaticPropertyCaret",
+						allocatedCount,
+						P3CompletionPerfLog.now() - allocationStart);
+				result.stopHere();
+				return;
 			}
 		}
 
+		P3ScopeContext scopeContext = P3VariableIndex.getInstance(project)
+				.getScopeContextForCompletion(virtualFile, offset);
+		CompletionResultSet resultWithPrefix = result.withPrefixMatcher(typedText);
+
 		// Добавляем только имена классов (без методов)
 		if (scopeContext.isAllMethodsMode() || scopeContext.hasAutouse()) {
-			addAllClassNamesOnly(resultWithPrefix, project, typedText, virtualFile);
+			addAllClassNamesOnly(
+					resultWithPrefix,
+					project,
+					typedText,
+					virtualFile,
+					scopeContext.getClassSearchFiles());
 		} else {
-			addClassNamesFromFilesOnly(resultWithPrefix, project, scopeContext.getClassSearchFiles(), virtualFile);
+			addClassNamesFromFilesOnly(resultWithPrefix, project, scopeContext.getClassSearchFiles(), virtualFile, typedText);
 		}
 
 		// Перезапуск completion при вводе ":" — переход к показу методов
@@ -307,28 +378,31 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 			@NotNull CompletionResultSet result,
 			@NotNull Project project,
 			@NotNull String typedText,
-			@NotNull VirtualFile currentFile
+			@NotNull VirtualFile currentFile,
+			@NotNull List<VirtualFile> classSearchFiles
 	) {
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 
-		String filterPrefix = typedText.toLowerCase();
 		Set<String> addedClasses = new HashSet<>();
-
-		List<P3ClassDeclaration> allClasses = classIndex.getAllClasses();
-		for (P3ClassDeclaration cls : allClasses) {
+		List<ru.artlebedev.parser3.index.P3CompletionSymbolCache.ClassDescriptor> cachedClasses =
+				classIndex.getCachedCompletionClasses(
+						classSearchFiles,
+						true,
+						typedText,
+						result.getPrefixMatcher()::prefixMatches);
+		for (ru.artlebedev.parser3.index.P3CompletionSymbolCache.ClassDescriptor descriptor : cachedClasses) {
 			if (result.isStopped()) return;
-
-			String className = cls.getName();
-			if ("MAIN".equals(className)) continue;
-			if (addedClasses.contains(className)) continue;
-
-			// Ранняя фильтрация по prefix
-			if (!filterPrefix.isEmpty() && !className.toLowerCase().startsWith(filterPrefix)) {
+			String className = descriptor.name;
+			if (!addedClasses.add(className)
+					|| !shouldAddClassNameForPrefix(className, typedText)) {
 				continue;
 			}
-
-			addedClasses.add(className);
-			addClassNameElement(result, className, cls, project, currentFile);
+			addClassNameElement(
+					result,
+					className,
+					classIndex.createDeclaration(descriptor),
+					project,
+					currentFile);
 		}
 	}
 
@@ -339,24 +413,43 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 			@NotNull CompletionResultSet result,
 			@NotNull Project project,
 			@NotNull List<VirtualFile> visibleFiles,
-			@org.jetbrains.annotations.Nullable VirtualFile currentFile
+			@org.jetbrains.annotations.Nullable VirtualFile currentFile,
+			@NotNull String typedText
 	) {
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 		Set<String> addedClasses = new HashSet<>();
-
-		for (VirtualFile visibleFile : visibleFiles) {
-			List<P3ClassDeclaration> classes = classIndex.findInFile(visibleFile);
-
-			for (P3ClassDeclaration classDecl : classes) {
-				if (classDecl.isMainClass()) continue;
-
-				String className = classDecl.getName();
-				if (addedClasses.contains(className)) continue;
-				addedClasses.add(className);
-
-				addClassNameElement(result, className, classDecl, project, currentFile);
+		List<ru.artlebedev.parser3.index.P3CompletionSymbolCache.ClassDescriptor> cachedClasses =
+				classIndex.getCachedCompletionClasses(
+						visibleFiles,
+						false,
+						typedText,
+						result.getPrefixMatcher()::prefixMatches);
+		for (ru.artlebedev.parser3.index.P3CompletionSymbolCache.ClassDescriptor descriptor : cachedClasses) {
+			String className = descriptor.name;
+			if (!addedClasses.add(className)
+					|| !shouldAddClassNameForPrefix(className, typedText)) {
+				continue;
 			}
+			addClassNameElement(
+					result,
+					className,
+					classIndex.createDeclaration(descriptor),
+					project,
+					currentFile);
 		}
+	}
+
+	public static boolean shouldAddClassNameForPrefix(@NotNull String className, @NotNull String typedText) {
+		return typedText.isEmpty() || className.regionMatches(true, 0, typedText, 0, typedText.length());
+	}
+
+	private boolean hasAnyClassNamePrefix(@NotNull Project project, @NotNull String typedText) {
+		if (typedText.indexOf('.') >= 0) return false;
+		for (String className : P3ClassIndex.getInstance(project).getAllClassNames()) {
+			if (shouldAddClassNameForPrefix(className, typedText)) return true;
+		}
+		return P3ClassIndex.getInstance(project)
+				.hasCachedCompletionClassNamePrefix(typedText);
 	}
 
 	/**
@@ -438,7 +531,8 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 		// Извлекаем что пользователь ввёл после двоеточия (или двух двоеточий)
 		CharSequence text = parameters.getEditor().getDocument().getCharsSequence();
 		int offset = clampOffset(text, parameters.getOffset());
-		P3ScopeContext scopeContext = new P3ScopeContext(project, virtualFile, offset);
+		P3ScopeContext scopeContext = P3VariableIndex.getInstance(project)
+				.getScopeContextForCompletion(virtualFile, offset);
 		List<VirtualFile> visibleFiles = scopeContext.getClassSearchFilesForClass(className);
 		StringBuilder typed = new StringBuilder();
 		for (int i = offset - 1; i >= 0; i--) {
@@ -526,7 +620,15 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 
 		CharSequence text = file.getViewProvider().getContents();
 		int offset = position.getTextRange().getEndOffset() + 1;
-		return shouldAutoPopupAfterClassMethodSeparator(text, offset, typeChar);
+		boolean shouldPopup = shouldAutoPopupAfterClassMethodSeparator(text, offset, typeChar);
+		if (shouldPopup) {
+			long requestId = P3CompletionPerfLog.nextRequestId();
+			P3CompletionPerfLog.logTrace("P3ClassAutoPopup", requestId,
+					"route=classMethodSeparator char='" + typeChar + "'"
+							+ " file=" + file.getName()
+							+ " offset=" + offset);
+		}
+		return shouldPopup;
 	}
 
 	public static boolean shouldAutoPopupAfterClassMethodSeparator(
@@ -571,7 +673,7 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 
 		String className = afterCaret.substring(0, separatorPos);
 		String afterSeparator = afterCaret.substring(separatorPos);
-		if (!isValidUserClassNameForAutoPopup(className)) {
+		if (!isValidClassOrBaseReceiverForAutoPopup(className)) {
 			return false;
 		}
 		return ":".equals(afterSeparator) || "::".equals(afterSeparator);
@@ -608,7 +710,11 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 		}
 
 		String className = text.subSequence(caretPos + 1, safeOffset).toString();
-		return isValidUserClassNameForAutoPopup(className);
+		return isValidClassOrBaseReceiverForAutoPopup(className);
+	}
+
+	private static boolean isValidClassOrBaseReceiverForAutoPopup(@NotNull String name) {
+		return "BASE".equals(name) || isValidUserClassNameForAutoPopup(name);
 	}
 
 	private static boolean isValidUserClassNameForAutoPopup(@NotNull String name) {

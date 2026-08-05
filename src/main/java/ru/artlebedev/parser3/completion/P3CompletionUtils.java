@@ -14,9 +14,9 @@ import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.index.P3ClassIndex;
 import ru.artlebedev.parser3.index.P3SegmentAccessKind;
 import ru.artlebedev.parser3.index.P3VariableAccessExpression;
+import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.lexer.Parser3LexerCore;
 import ru.artlebedev.parser3.utils.Parser3VariableTailUtils;
-import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 /**
  * Общие утилиты для completion в Parser3.
@@ -102,6 +102,18 @@ public final class P3CompletionUtils {
 				return createCaseInsensitiveMatcher(newPrefix);
 			}
 		};
+	}
+
+	public static boolean matchesAnyLookup(
+			@NotNull PrefixMatcher matcher,
+			@NotNull String... lookupStrings
+	) {
+		for (String lookupString : lookupStrings) {
+			if (matcher.prefixMatches(lookupString)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -270,6 +282,67 @@ public final class P3CompletionUtils {
 	}
 
 	/**
+	 * Проверяет получатель встроенного класса перед вставкой двоеточия:
+	 * $form, ${form и ^form.
+	 */
+	public static boolean shouldScheduleBuiltinStaticPropertyAutoPopupBeforeInsert(
+			@NotNull CharSequence text,
+			int offset,
+			char typedChar
+	) {
+		if (typedChar != ':') return false;
+		int safeOffset = Math.max(0, Math.min(offset, text.length()));
+		int classStart = safeOffset;
+		while (classStart > 0 && isVarIdentChar(text.charAt(classStart - 1))) {
+			classStart--;
+		}
+		return isBuiltinStaticPropertyReceiver(text, classStart, safeOffset);
+	}
+
+	/**
+	 * Проверяет префикс свойства встроенного класса после вставки двоеточия.
+	 */
+	public static boolean isBuiltinStaticPropertyPrefixCompletionContext(
+			@NotNull CharSequence text,
+			int offset
+	) {
+		int safeOffset = Math.max(0, Math.min(offset, text.length()));
+		int propertyStart = safeOffset;
+		while (propertyStart > 0 && isVarIdentChar(text.charAt(propertyStart - 1))) {
+			propertyStart--;
+		}
+		if (propertyStart <= 0 || text.charAt(propertyStart - 1) != ':') {
+			return false;
+		}
+
+		int classEnd = propertyStart - 1;
+		int classStart = classEnd;
+		while (classStart > 0 && isVarIdentChar(text.charAt(classStart - 1))) {
+			classStart--;
+		}
+		return isBuiltinStaticPropertyReceiver(text, classStart, classEnd);
+	}
+
+	private static boolean isBuiltinStaticPropertyReceiver(
+			@NotNull CharSequence text,
+			int classStart,
+			int classEnd
+	) {
+		if (classStart >= classEnd || classStart <= 0) return false;
+		int receiverStart = classStart - 1;
+		char receiverChar = text.charAt(receiverStart);
+		boolean validReceiver = receiverChar == '$' || receiverChar == '^';
+		if (!validReceiver && receiverChar == '{' && receiverStart > 0) {
+			validReceiver = text.charAt(receiverStart - 1) == '$';
+		}
+		if (!validReceiver) return false;
+
+		String className = text.subSequence(classStart, classEnd).toString();
+		return ru.artlebedev.parser3.lang.Parser3BuiltinMethods.isBuiltinClass(className)
+				&& ru.artlebedev.parser3.lang.Parser3BuiltinMethods.supportsStaticPropertyAccess(className);
+	}
+
+	/**
 	 * Проверяет тот же контекст до вставки символа.
 	 * Используется только для безопасного планирования штатного auto-popup, без прямого запуска completion.
 	 */
@@ -289,6 +362,36 @@ public final class P3CompletionUtils {
 			}
 			if (ch == '{' && i > 0 && text.charAt(i - 1) == '$') {
 				return i <= 1 || text.charAt(i - 2) != '^';
+			}
+			return false;
+		}
+		return false;
+	}
+
+	/**
+	 * Проверяет быстрый набор имени метода после ^ до или сразу после вставки typedChar.
+	 * Нужен как fallback к CompletionContributor.invokeAutoPopup(): на больших файлах popup после ^
+	 * может быть отменён до следующей буквы, и тогда обычный набор должен сам запланировать completion.
+	 */
+	public static boolean shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert(@NotNull CharSequence text, int offset, char typedChar) {
+		if (!isVarIdentChar(typedChar)) return false;
+		int safeOffset = Math.max(0, Math.min(offset, text.length()));
+		if (safeOffset == 0) return false;
+
+		int searchStart = Math.max(0, safeOffset - 100);
+		for (int i = safeOffset - 1; i >= searchStart; i--) {
+			char ch = text.charAt(i);
+			if (isVarIdentChar(ch) || ch == '.' || ch == ':') {
+				continue;
+			}
+			if (ch == '^') {
+				if (isEscapedByCaret(text, i)) {
+					return false;
+				}
+				return true;
+			}
+			if (ch == '\n' || ch == '\r') {
+				return false;
 			}
 			return false;
 		}
@@ -955,7 +1058,9 @@ public final class P3CompletionUtils {
 			@NotNull VirtualFile currentFile,
 			int cursorOffset
 	) {
-		return new P3ScopeContext(project, currentFile, cursorOffset).getClassSearchFiles();
+		return P3VariableIndex.getInstance(project)
+				.getScopeContextForCompletion(currentFile, cursorOffset)
+				.getClassSearchFiles();
 	}
 
 	public static @NotNull java.util.List<VirtualFile> getVisibleFilesForMethods(
@@ -963,6 +1068,8 @@ public final class P3CompletionUtils {
 			@NotNull VirtualFile currentFile,
 			int cursorOffset
 	) {
-		return new P3ScopeContext(project, currentFile, cursorOffset).getMethodSearchFiles();
+		return P3VariableIndex.getInstance(project)
+				.getScopeContextForCompletion(currentFile, cursorOffset)
+				.getMethodSearchFiles();
 	}
 }

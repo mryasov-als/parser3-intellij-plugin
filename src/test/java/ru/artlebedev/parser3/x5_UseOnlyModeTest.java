@@ -1,8 +1,14 @@
 package ru.artlebedev.parser3;
 
+import com.intellij.codeInsight.completion.CompletionType;
+import com.intellij.codeInsight.lookup.LookupElement;
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Тест режима "Только через USE" с document_root.
@@ -270,6 +276,71 @@ public class x5_UseOnlyModeTest extends Parser3TestCase {
 						"# НЕ ДОЛЖНЫ резолвиться (Isolated2 НЕ подключен)\n" +
 						"$obj2[^Isolated2::create[]]\n" +
 						"^obj2.doSomething[]\n"
+		);
+
+		createParser3FileInDir("www/dir1/auto.p",
+				"# www/dir1/auto.p\n" +
+						"@dir1AutoMethod[]\n" +
+						"$result[dir1]\n"
+		);
+
+		createParser3FileInDir("www/dir1/dir2/auto.p",
+				"# www/dir1/dir2/auto.p\n" +
+						"@dir2AutoMethod[]\n" +
+						"$result[dir2]\n"
+		);
+
+		createParser3FileInDir("www/dir1/dir2/file.p",
+				"# www/dir1/dir2/file.p\n" +
+						"@targetMethod[]\n" +
+						"$result[target]\n"
+		);
+
+		createParser3FileInDir("www/useMainOptionPage.p",
+				"@main[]\n" +
+						"^use[/dir1/dir2/file.p;$.main(true)]\n" +
+						"^dir1AutoMethod[]\n" +
+						"^dir2AutoMethod[]\n" +
+						"^targetMethod[]\n"
+		);
+
+		createParser3FileInDir("www/useMainOptionNumericPage.p",
+				"@main[]\n" +
+						"^use[/dir1/dir2/file.p;$.main(1)]\n" +
+						"^dir1AutoMethod[]\n" +
+						"^dir2AutoMethod[]\n" +
+						"^targetMethod[]\n"
+		);
+
+		createParser3FileInDir("www/useMainOptionPositiveNumberPage.p",
+				"@main[]\n" +
+						"^use[/dir1/dir2/file.p;$.main(25)]\n" +
+						"^dir1AutoMethod[]\n" +
+						"^dir2AutoMethod[]\n" +
+						"^targetMethod[]\n"
+		);
+
+		createParser3FileInDir("www/useMainOptionZeroPage.p",
+				"@main[]\n" +
+						"^use[/dir1/dir2/file.p;$.main(0)]\n" +
+						"^dir1AutoMethod[]\n" +
+						"^dir2AutoMethod[]\n" +
+						"^targetMethod[]\n"
+		);
+
+		createParser3FileInDir("www/useWithoutMainOptionPage.p",
+				"@main[]\n" +
+						"^use[/dir1/dir2/file.p]\n" +
+						"^dir1AutoMethod[]\n" +
+						"^dir2AutoMethod[]\n" +
+						"^targetMethod[]\n"
+		);
+
+		createParser3FileInDir("www/useMainOptionBelowCursorPage.p",
+				"@main[]\n" +
+						"^dir1AutoMethod[]\n" +
+						"^dir2AutoMethod[]\n" +
+						"^use[/dir1/dir2/file.p;$.main(true)]\n"
 		);
 	}
 
@@ -794,7 +865,88 @@ public class x5_UseOnlyModeTest extends Parser3TestCase {
 		assertVariableNavigationWorks("www/past_vars_page.p", "$sharedPast", "www/past_vars.p");
 	}
 
+	/**
+	 * Опция $.main(true) у ^use[] должна подключать auto.p-цепочку целевого файла.
+	 */
+	public void testUseMainOptionExposesTargetAutoChainMethods() {
+		assertNavigationWorks("www/useMainOptionPage.p", "^dir1AutoMethod[]", "www/dir1/auto.p");
+		assertNavigationWorks("www/useMainOptionPage.p", "^dir2AutoMethod[]", "www/dir1/dir2/auto.p");
+		assertNavigationWorks("www/useMainOptionPage.p", "^targetMethod[]", "www/dir1/dir2/file.p");
+	}
+
+	/**
+	 * Числовое положительное значение $.main(1) должно работать как true.
+	 */
+	public void testUseMainOptionNumericOneExposesTargetAutoChainMethods() {
+		assertNavigationWorks("www/useMainOptionNumericPage.p", "^dir1AutoMethod[]", "www/dir1/auto.p");
+		assertNavigationWorks("www/useMainOptionNumericPage.p", "^dir2AutoMethod[]", "www/dir1/dir2/auto.p");
+		assertNavigationWorks("www/useMainOptionNumericPage.p", "^targetMethod[]", "www/dir1/dir2/file.p");
+	}
+
+	/**
+	 * Любое положительное число в $.main(...) должно работать как true.
+	 */
+	public void testUseMainOptionPositiveNumberExposesTargetAutoChainMethods() {
+		assertNavigationWorks("www/useMainOptionPositiveNumberPage.p", "^dir1AutoMethod[]", "www/dir1/auto.p");
+		assertNavigationWorks("www/useMainOptionPositiveNumberPage.p", "^dir2AutoMethod[]", "www/dir1/dir2/auto.p");
+		assertNavigationWorks("www/useMainOptionPositiveNumberPage.p", "^targetMethod[]", "www/dir1/dir2/file.p");
+	}
+
+	/**
+	 * Ноль в $.main(0) должен работать как false.
+	 */
+	public void testUseMainOptionZeroDoesNotExposeTargetAutoChainMethods() {
+		assertNavigationFails("www/useMainOptionZeroPage.p", "^dir1AutoMethod[]");
+		assertNavigationFails("www/useMainOptionZeroPage.p", "^dir2AutoMethod[]");
+		assertNavigationWorks("www/useMainOptionZeroPage.p", "^targetMethod[]", "www/dir1/dir2/file.p");
+	}
+
+	/**
+	 * Без $.main(true) обычный ^use[] не должен подключать auto.p-цепочку целевого файла.
+	 */
+	public void testUseWithoutMainOptionDoesNotExposeTargetAutoChainMethods() {
+		assertNavigationFails("www/useWithoutMainOptionPage.p", "^dir1AutoMethod[]");
+		assertNavigationFails("www/useWithoutMainOptionPage.p", "^dir2AutoMethod[]");
+		assertNavigationWorks("www/useWithoutMainOptionPage.p", "^targetMethod[]", "www/dir1/dir2/file.p");
+	}
+
+	/**
+	 * auto.p-цепочка из $.main(true) должна соблюдать позиционный offset самого ^use[].
+	 */
+	public void testUseMainOptionBelowCursorDoesNotExposeTargetAutoChainMethods() {
+		assertNavigationFails("www/useMainOptionBelowCursorPage.p", "^dir1AutoMethod[]");
+		assertNavigationFails("www/useMainOptionBelowCursorPage.p", "^dir2AutoMethod[]");
+	}
+
+	/**
+	 * Автокомплит после ^ должен видеть методы из auto.p-цепочки целевого файла при $.main(true).
+	 */
+	public void testUseMainOptionCompletionExposesTargetAutoChainMethods() {
+		List<String> completions = getCompletionStrings(
+				"@main[]\n" +
+						"^use[/dir1/dir2/file.p;$.main(true)]\n" +
+						"^<caret>\n"
+		);
+
+		assertTrue("Должен быть метод из www/dir1/auto.p: " + completions,
+				completions.contains("dir1AutoMethod"));
+		assertTrue("Должен быть метод из www/dir1/dir2/auto.p: " + completions,
+				completions.contains("dir2AutoMethod"));
+		assertTrue("Должен быть метод из целевого файла: " + completions,
+				completions.contains("targetMethod"));
+	}
+
 	// ==================== Helper методы ====================
+
+	private List<String> getCompletionStrings(String content) {
+		createParser3FileWithCaret("www/useMainOptionCompletion.p", content);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Completion должен вернуть элементы", elements);
+		return Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+	}
 
 	/**
 	 * Проверяет что навигация работает: клик на вызове ведёт к ожидаемому файлу.

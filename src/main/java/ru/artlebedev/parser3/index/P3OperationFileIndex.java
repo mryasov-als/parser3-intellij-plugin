@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.index;
 
+import com.intellij.openapi.util.Key;
 import com.intellij.util.indexing.DataIndexer;
 import com.intellij.util.indexing.FileBasedIndex;
 import com.intellij.util.indexing.FileBasedIndexExtension;
@@ -10,6 +11,7 @@ import com.intellij.util.io.EnumeratorStringDescriptor;
 import com.intellij.util.io.KeyDescriptor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
 
 import java.io.DataInput;
@@ -28,6 +30,8 @@ import java.util.Objects;
  */
 public final class P3OperationFileIndex extends FileBasedIndexExtension<String, List<P3OperationFileIndex.OperationInfo>> {
 	public static final ID<String, List<OperationInfo>> NAME = ID.create("parser3.operations");
+	private static final Key<Map<String, List<OperationInfo>>> FILE_CONTENT_DATA_KEY =
+			Key.create("parser3.operationFileContentData");
 
 	public enum OperationKind {
 		ACCESS,
@@ -51,7 +55,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 		public final int startOffset;
 		public final int endOffset;
 		public final @Nullable String ownerClass;
+		public final @Nullable String ownerBaseClass;
+		public final boolean ownerClassPartial;
 		public final @Nullable String ownerMethod;
+		public final boolean ownerMethodHasLocals;
 		public final @NotNull P3LookupMode lookupMode;
 		public final @NotNull P3OperationEffect effect;
 		public final @Nullable String sourceExpression;
@@ -64,6 +71,9 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 		public final @Nullable String iteratorReceiverExpression;
 		public final @NotNull List<String> iteratorReceiverSegments;
 		public final boolean iteratorOwnerMethodHasLocals;
+		public final @NotNull P3BindingKind bindingKind;
+		public final int bindingStartOffset;
+		public final int bindingEndOffset;
 
 		public OperationInfo(
 				@NotNull OperationKind kind,
@@ -76,7 +86,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 				int startOffset,
 				int endOffset,
 				@Nullable String ownerClass,
+				@Nullable String ownerBaseClass,
+				boolean ownerClassPartial,
 				@Nullable String ownerMethod,
+				boolean ownerMethodHasLocals,
 				@NotNull P3LookupMode lookupMode,
 				@NotNull P3OperationEffect effect,
 				@Nullable String sourceExpression,
@@ -88,7 +101,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 				int iteratorValueParameterOffset,
 				@Nullable String iteratorReceiverExpression,
 				@NotNull List<String> iteratorReceiverSegments,
-				boolean iteratorOwnerMethodHasLocals
+				boolean iteratorOwnerMethodHasLocals,
+				@NotNull P3BindingKind bindingKind,
+				int bindingStartOffset,
+				int bindingEndOffset
 		) {
 			this.kind = kind;
 			this.expression = expression;
@@ -100,7 +116,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 			this.startOffset = startOffset;
 			this.endOffset = endOffset;
 			this.ownerClass = ownerClass;
+			this.ownerBaseClass = ownerBaseClass;
+			this.ownerClassPartial = ownerClassPartial;
 			this.ownerMethod = ownerMethod;
+			this.ownerMethodHasLocals = ownerMethodHasLocals;
 			this.lookupMode = lookupMode;
 			this.effect = effect;
 			this.sourceExpression = sourceExpression;
@@ -113,9 +132,16 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 			this.iteratorReceiverExpression = iteratorReceiverExpression;
 			this.iteratorReceiverSegments = List.copyOf(iteratorReceiverSegments);
 			this.iteratorOwnerMethodHasLocals = iteratorOwnerMethodHasLocals;
+			this.bindingKind = bindingKind;
+			this.bindingStartOffset = bindingStartOffset;
+			this.bindingEndOffset = bindingEndOffset;
 		}
 
-		static @NotNull OperationInfo fromOperation(@NotNull P3ParserOperation operation) {
+		static @NotNull OperationInfo fromOperation(
+				@NotNull P3ParserOperation operation,
+				@NotNull OwnerClassMetadata ownerMetadata,
+				boolean ownerMethodHasLocals
+		) {
 			String sourceExpression = null;
 			String rightHandExpression = null;
 			String iteratorKeyParameterName = null;
@@ -125,6 +151,9 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 			String iteratorReceiverExpression = null;
 			List<String> iteratorReceiverSegments = List.of();
 			boolean iteratorOwnerMethodHasLocals = false;
+			P3BindingKind bindingKind = P3BindingKind.COLLECTION_ITERATOR;
+			int bindingStartOffset = -1;
+			int bindingEndOffset = -1;
 			if (operation instanceof P3AliasOperation aliasOperation) {
 				sourceExpression = aliasOperation.sourceExpression;
 			} else if (operation instanceof P3CopyOperation copyOperation) {
@@ -139,6 +168,9 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 				iteratorReceiverExpression = iteratorOperation.receiverExpression;
 				iteratorReceiverSegments = iteratorOperation.receiverSegments;
 				iteratorOwnerMethodHasLocals = iteratorOperation.ownerMethodHasLocals;
+				bindingKind = iteratorOperation.bindingKind;
+				bindingStartOffset = iteratorOperation.bindingStartOffset;
+				bindingEndOffset = iteratorOperation.bindingEndOffset;
 			}
 			return new OperationInfo(
 					kindOf(operation),
@@ -151,7 +183,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					operation.startOffset,
 					operation.endOffset,
 					operation.ownerClass,
+					ownerMetadata.baseClassName,
+					ownerMetadata.partial,
 					operation.ownerMethod,
+					ownerMethodHasLocals,
 					operation.lookupMode,
 					operation.effect,
 					sourceExpression,
@@ -163,7 +198,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					iteratorValueParameterOffset,
 					iteratorReceiverExpression,
 					iteratorReceiverSegments,
-					iteratorOwnerMethodHasLocals
+					iteratorOwnerMethodHasLocals,
+					bindingKind,
+					bindingStartOffset,
+					bindingEndOffset
 			);
 		}
 
@@ -193,7 +231,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					&& segmentEndOffsets.equals(that.segmentEndOffsets)
 					&& segmentAccessKinds.equals(that.segmentAccessKinds)
 					&& Objects.equals(ownerClass, that.ownerClass)
+					&& Objects.equals(ownerBaseClass, that.ownerBaseClass)
+					&& ownerClassPartial == that.ownerClassPartial
 					&& Objects.equals(ownerMethod, that.ownerMethod)
+					&& ownerMethodHasLocals == that.ownerMethodHasLocals
 					&& lookupMode == that.lookupMode
 					&& effect == that.effect
 					&& Objects.equals(sourceExpression, that.sourceExpression)
@@ -205,7 +246,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					&& iteratorValueParameterOffset == that.iteratorValueParameterOffset
 					&& Objects.equals(iteratorReceiverExpression, that.iteratorReceiverExpression)
 					&& iteratorReceiverSegments.equals(that.iteratorReceiverSegments)
-					&& iteratorOwnerMethodHasLocals == that.iteratorOwnerMethodHasLocals;
+					&& iteratorOwnerMethodHasLocals == that.iteratorOwnerMethodHasLocals
+					&& bindingKind == that.bindingKind
+					&& bindingStartOffset == that.bindingStartOffset
+					&& bindingEndOffset == that.bindingEndOffset;
 		}
 
 		@Override
@@ -221,7 +265,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					startOffset,
 					endOffset,
 					ownerClass,
+					ownerBaseClass,
+					ownerClassPartial,
 					ownerMethod,
+					ownerMethodHasLocals,
 					lookupMode,
 					effect,
 					sourceExpression,
@@ -233,7 +280,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					iteratorValueParameterOffset,
 					iteratorReceiverExpression,
 					iteratorReceiverSegments,
-					iteratorOwnerMethodHasLocals
+					iteratorOwnerMethodHasLocals,
+					bindingKind,
+					bindingStartOffset,
+					bindingEndOffset
 			);
 		}
 	}
@@ -241,11 +291,70 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 	public static @NotNull Map<String, List<OperationInfo>> buildOperationDataFromText(@NotNull String text) {
 		Map<String, List<OperationInfo>> result = new HashMap<>();
 		if (P3VariableFileIndex.isBinaryContent(text)) return result;
-		for (P3ParserOperation operation : P3VariableFileIndex.parseOperationsFromText(text)) {
+		Map<String, List<P3ClassFileIndex.ClassInfo>> classData =
+				P3ClassFileIndex.indexText(text);
+		List<Parser3ClassUtils.ClassBoundary> classBoundaries =
+				Parser3ClassUtils.findClassBoundaries(text);
+		List<Parser3ClassUtils.MethodBoundary> methodBoundaries =
+				Parser3ClassUtils.findMethodBoundaries(text, classBoundaries);
+		for (P3ParserOperation operation : P3VariableFileIndex.parseCompletedOperationsFromText(text)) {
+			Parser3ClassUtils.MethodBoundary ownerMethod =
+					Parser3ClassUtils.findOwnerMethod(
+							operation.startOffset,
+							methodBoundaries
+					);
+			OperationInfo operationInfo = OperationInfo.fromOperation(
+					operation,
+					findOwnerClassMetadata(operation, classData),
+					ownerMethod != null && ownerMethod.hasLocals
+			);
 			result.computeIfAbsent(operation.root, ignored -> new ArrayList<>())
-					.add(OperationInfo.fromOperation(operation));
+					.add(operationInfo);
 		}
 		return result;
+	}
+
+	static @NotNull Map<String, List<OperationInfo>> buildOperationData(
+			@NotNull FileContent inputData
+	) {
+		Map<String, List<OperationInfo>> cached =
+				inputData.getUserData(FILE_CONTENT_DATA_KEY);
+		if (cached != null) {
+			return cached;
+		}
+		synchronized (inputData) {
+			cached = inputData.getUserData(FILE_CONTENT_DATA_KEY);
+			if (cached == null) {
+				cached = buildOperationDataFromText(
+						inputData.getContentAsText().toString()
+				);
+				inputData.putUserData(FILE_CONTENT_DATA_KEY, cached);
+			}
+			return cached;
+		}
+	}
+
+	private static @NotNull OwnerClassMetadata findOwnerClassMetadata(
+			@NotNull P3ParserOperation operation,
+			@NotNull Map<String, List<P3ClassFileIndex.ClassInfo>> classData
+	) {
+		if (operation.ownerClass == null) {
+			return OwnerClassMetadata.EMPTY;
+		}
+		List<P3ClassFileIndex.ClassInfo> infos = classData.get(operation.ownerClass);
+		if (infos == null) {
+			return OwnerClassMetadata.EMPTY;
+		}
+		for (P3ClassFileIndex.ClassInfo info : infos) {
+			if (operation.startOffset < info.startOffset
+					|| operation.startOffset >= info.endOffset) {
+				continue;
+			}
+			boolean partial = info.options.stream()
+					.anyMatch(option -> "partial".equalsIgnoreCase(option));
+			return new OwnerClassMetadata(info.baseClassName, partial);
+		}
+		return OwnerClassMetadata.EMPTY;
 	}
 
 	@Override
@@ -255,7 +364,7 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 
 	@Override
 	public @NotNull DataIndexer<String, List<OperationInfo>, FileContent> getIndexer() {
-		return inputData -> buildOperationDataFromText(inputData.getContentAsText().toString());
+		return P3OperationFileIndex::buildOperationData;
 	}
 
 	@Override
@@ -280,7 +389,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					out.writeInt(info.startOffset);
 					out.writeInt(info.endOffset);
 					writeNullableString(out, info.ownerClass);
+					writeNullableString(out, info.ownerBaseClass);
+					out.writeBoolean(info.ownerClassPartial);
 					writeNullableString(out, info.ownerMethod);
+					out.writeBoolean(info.ownerMethodHasLocals);
 					out.writeUTF(info.lookupMode.name());
 					out.writeUTF(info.effect.name());
 					writeNullableString(out, info.sourceExpression);
@@ -293,6 +405,9 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 					writeNullableString(out, info.iteratorReceiverExpression);
 					writeStringList(out, info.iteratorReceiverSegments);
 					out.writeBoolean(info.iteratorOwnerMethodHasLocals);
+					out.writeUTF(info.bindingKind.name());
+					out.writeInt(info.bindingStartOffset);
+					out.writeInt(info.bindingEndOffset);
 				}
 			}
 
@@ -313,6 +428,9 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 							in.readInt(),
 							readNullableString(in),
 							readNullableString(in),
+							in.readBoolean(),
+							readNullableString(in),
+							in.readBoolean(),
 							P3LookupMode.valueOf(in.readUTF()),
 							P3OperationEffect.valueOf(in.readUTF()),
 							readNullableString(in),
@@ -324,7 +442,10 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 							in.readInt(),
 							readNullableString(in),
 							readStringList(in),
-							in.readBoolean()
+							in.readBoolean(),
+							P3BindingKind.valueOf(in.readUTF()),
+							in.readInt(),
+							in.readInt()
 					));
 				}
 				return result;
@@ -334,7 +455,7 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 
 	@Override
 	public int getVersion() {
-		return 10; // v10: valueShape хранит provenance для method/source/receiver shape
+		return 19; // v19: индексируются вид и границы implicit binding
 	}
 
 	@Override
@@ -459,6 +580,14 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 			result.add(P3SegmentAccessKind.valueOf(in.readUTF()));
 		}
 		return result;
+	}
+
+	private record OwnerClassMetadata(
+			@Nullable String baseClassName,
+			boolean partial
+	) {
+		private static final @NotNull OwnerClassMetadata EMPTY =
+				new OwnerClassMetadata(null, false);
 	}
 
 }

@@ -619,7 +619,10 @@ public class Parser3EnterHandler extends EnterHandlerDelegateAdapter {
 					int lt = pos - 1;
 					while (lt >= lineStart && txt.charAt(lt) != '<' && txt.charAt(lt) != '\n') lt--;
 					if (lt >= lineStart && txt.charAt(lt) == '<') {
-						if (offset < text.length() - 1 && text.charAt(offset) == '<' && text.charAt(offset + 1) == '/') {
+						boolean previousTagIsClosing = lt + 1 < offset && txt.charAt(lt + 1) == '/';
+						if (previousTagIsClosing) {
+							// После закрывающего тега нужен обычный перенос с текущим отступом.
+						} else if (offset < text.length() - 1 && text.charAt(offset) == '<' && text.charAt(offset + 1) == '/') {
 							// caret before a closing tag like </div>, skip TAG CASE
 						} else if (lt >= lineStart && txt.charAt(lt) == '<') {
 							boolean hasContentAfter = false;

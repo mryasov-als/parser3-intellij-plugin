@@ -122,6 +122,30 @@ public final class P3VariableAccessExpression {
 		return parentChain != null;
 	}
 
+	public static @NotNull String buildChain(
+			@NotNull List<String> segments,
+			@NotNull List<P3SegmentAccessKind> accessKinds,
+			int segmentCount
+	) {
+		int count = Math.min(
+				Math.max(0, segmentCount),
+				Math.min(segments.size(), accessKinds.size())
+		);
+		if (count == 0) {
+			return "";
+		}
+		StringBuilder result = new StringBuilder(segments.get(0));
+		for (int i = 1; i < count; i++) {
+			result.append('.');
+			if (accessKinds.get(i) == P3SegmentAccessKind.STATIC_KEY) {
+				result.append('[').append(segments.get(i)).append(']');
+			} else {
+				result.append(segments.get(i));
+			}
+		}
+		return result.toString();
+	}
+
 	private static @NotNull List<ParsedSegment> parseRawSegments(@NotNull String chain, int baseOffset) {
 		ArrayList<ParsedSegment> result = new ArrayList<>();
 		int segmentStart = 0;

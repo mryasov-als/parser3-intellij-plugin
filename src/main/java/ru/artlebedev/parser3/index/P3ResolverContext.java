@@ -36,9 +36,11 @@ public final class P3ResolverContext {
 	public final boolean completionItemsRequired;
 	public final boolean rootCompletionShapeFastPath;
 	public final boolean finalReadSegmentShapeRequired;
+	public final @NotNull String completionPrefix;
 	final @NotNull Map<String, P3ResolveResult> resolveCache;
 	final @NotNull Set<String> unresolvedCache;
 	final @NotNull Map<String, P3VariableIndex.VisibleVariable> knownRootVariables;
+	private final @NotNull KnownRootHashCache knownRootHashCache;
 	final @NotNull Set<String> visitedValues;
 	final @NotNull Set<String> resolvingVarKeys;
 
@@ -72,9 +74,11 @@ public final class P3ResolverContext {
 				completionItemsRequired,
 				false,
 				false,
+				"",
 				new ConcurrentHashMap<>(),
 				ConcurrentHashMap.newKeySet(),
 				new ConcurrentHashMap<>(),
+				new KnownRootHashCache(),
 				ConcurrentHashMap.newKeySet(),
 				ConcurrentHashMap.newKeySet()
 		);
@@ -90,9 +94,11 @@ public final class P3ResolverContext {
 			boolean completionItemsRequired,
 			boolean rootCompletionShapeFastPath,
 			boolean finalReadSegmentShapeRequired,
+			@NotNull String completionPrefix,
 			@NotNull Map<String, P3ResolveResult> resolveCache,
 			@NotNull Set<String> unresolvedCache,
 			@NotNull Map<String, P3VariableIndex.VisibleVariable> knownRootVariables,
+			@NotNull KnownRootHashCache knownRootHashCache,
 			@NotNull Set<String> visitedValues,
 			@NotNull Set<String> resolvingVarKeys
 	) {
@@ -105,9 +111,11 @@ public final class P3ResolverContext {
 		this.completionItemsRequired = completionItemsRequired;
 		this.rootCompletionShapeFastPath = rootCompletionShapeFastPath;
 		this.finalReadSegmentShapeRequired = finalReadSegmentShapeRequired;
+		this.completionPrefix = completionPrefix;
 		this.resolveCache = resolveCache;
 		this.unresolvedCache = unresolvedCache;
 		this.knownRootVariables = knownRootVariables;
+		this.knownRootHashCache = knownRootHashCache;
 		this.visitedValues = visitedValues;
 		this.resolvingVarKeys = resolvingVarKeys;
 	}
@@ -116,35 +124,42 @@ public final class P3ResolverContext {
 		if (completionItemsRequired == required) {
 			return this;
 		}
-		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, required, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, resolveCache, unresolvedCache, knownRootVariables, visitedValues, resolvingVarKeys);
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, required, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, completionPrefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
 	}
 
 	public @NotNull P3ResolverContext withLookupMode(@NotNull LookupMode mode) {
 		if (lookupMode == mode) {
 			return this;
 		}
-		return new P3ResolverContext(project, currentFile, offset, visibleFiles, this.mode, mode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, resolveCache, unresolvedCache, knownRootVariables, visitedValues, resolvingVarKeys);
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, this.mode, mode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, completionPrefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
 	}
 
 	public @NotNull P3ResolverContext withOffset(int offset) {
 		if (this.offset == offset) {
 			return this;
 		}
-		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, resolveCache, unresolvedCache, knownRootVariables, visitedValues, resolvingVarKeys);
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, completionPrefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
 	}
 
 	public @NotNull P3ResolverContext withRootCompletionShapeFastPath(boolean enabled) {
 		if (rootCompletionShapeFastPath == enabled) {
 			return this;
 		}
-		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, enabled, finalReadSegmentShapeRequired, resolveCache, unresolvedCache, knownRootVariables, visitedValues, resolvingVarKeys);
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, enabled, finalReadSegmentShapeRequired, completionPrefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
 	}
 
 	public @NotNull P3ResolverContext withFinalReadSegmentShapeRequired(boolean required) {
 		if (finalReadSegmentShapeRequired == required) {
 			return this;
 		}
-		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, required, resolveCache, unresolvedCache, knownRootVariables, visitedValues, resolvingVarKeys);
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, required, completionPrefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
+	}
+
+	public @NotNull P3ResolverContext withCompletionPrefix(@NotNull String prefix) {
+		if (completionPrefix.equals(prefix)) {
+			return this;
+		}
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, prefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
 	}
 
 	@NotNull P3ResolverContext withResolutionState(
@@ -154,23 +169,74 @@ public final class P3ResolverContext {
 		if (this.visitedValues == visitedValues && this.resolvingVarKeys == resolvingVarKeys) {
 			return this;
 		}
-		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, resolveCache, unresolvedCache, knownRootVariables, visitedValues, resolvingVarKeys);
+		return new P3ResolverContext(project, currentFile, offset, visibleFiles, mode, lookupMode, completionItemsRequired, rootCompletionShapeFastPath, finalReadSegmentShapeRequired, completionPrefix, resolveCache, unresolvedCache, knownRootVariables, knownRootHashCache, visitedValues, resolvingVarKeys);
 	}
 
 	void rememberKnownRootVariable(@NotNull P3VariableIndex.VisibleVariable variable) {
-		knownRootVariables.put(variable.varKey, variable);
-		knownRootVariables.put(variable.cleanName, variable);
+		putKnownRootVariable(variable.varKey, variable);
+		putKnownRootVariable(variable.cleanName, variable);
 		if (variable.ownerClass == null) {
-			knownRootVariables.put("MAIN:" + variable.cleanName, variable);
+			putKnownRootVariable("MAIN:" + variable.cleanName, variable);
 		} else {
-			knownRootVariables.put("self." + variable.cleanName, variable);
+			putKnownRootVariable("self." + variable.cleanName, variable);
 		}
 	}
 
-	long knownRootVariablesHash() {
-		if (knownRootVariables.isEmpty()) {
-			return 0L;
+	public void rememberExactKnownRootVariables(
+			@NotNull Iterable<P3VariableIndex.VisibleVariable> variables
+	) {
+		for (P3VariableIndex.VisibleVariable variable : variables) {
+			putKnownRootVariable(variable.varKey, variable);
 		}
+	}
+
+	public void rememberExactKnownRootVariables(
+			@NotNull Iterable<P3VariableIndex.VisibleVariable> variables,
+			@NotNull Object identityToken
+	) {
+		rememberExactKnownRootVariables(variables);
+		knownRootHashCache.identityToken = identityToken;
+		knownRootHashCache.identityRevision = 0L;
+	}
+
+	private void putKnownRootVariable(
+			@NotNull String key,
+			@NotNull P3VariableIndex.VisibleVariable variable
+	) {
+		P3VariableIndex.VisibleVariable previous = knownRootVariables.put(key, variable);
+		if (previous != variable) {
+			knownRootHashCache.valid = false;
+			if (knownRootHashCache.identityToken != null) {
+				knownRootHashCache.identityRevision++;
+			}
+		}
+	}
+
+	Object knownRootVariablesIdentityToken() {
+		return knownRootHashCache.identityToken;
+	}
+
+	long knownRootVariablesIdentityRevision() {
+		return knownRootHashCache.identityRevision;
+	}
+
+	long knownRootVariablesHash() {
+		if (knownRootHashCache.valid) {
+			return knownRootHashCache.hash;
+		}
+		synchronized (knownRootHashCache) {
+			if (knownRootHashCache.valid) {
+				return knownRootHashCache.hash;
+			}
+			long hash = computeKnownRootVariablesHash();
+			knownRootHashCache.hash = hash;
+			knownRootHashCache.valid = true;
+			return hash;
+		}
+	}
+
+	private long computeKnownRootVariablesHash() {
+		if (knownRootVariables.isEmpty()) return 0L;
 		long hash = 1469598103934665603L;
 		java.util.ArrayList<String> keys = new java.util.ArrayList<>(knownRootVariables.keySet());
 		java.util.Collections.sort(keys);
@@ -195,6 +261,13 @@ public final class P3ResolverContext {
 			hash = appendHash(hash, stringListHash(variable.columns));
 		}
 		return hash;
+	}
+
+	private static final class KnownRootHashCache {
+		volatile boolean valid;
+		volatile long hash;
+		volatile Object identityToken;
+		volatile long identityRevision;
 	}
 
 	private static long hashKeysHash(java.util.Map<String, P3HashEntry> hashKeys) {
@@ -249,6 +322,7 @@ public final class P3ResolverContext {
 				+ "\noffset:" + offset
 				+ "\nrootCompletionShapeFastPath:" + rootCompletionShapeFastPath
 				+ "\nfinalReadSegmentShapeRequired:" + finalReadSegmentShapeRequired
+				+ "\ncompletionPrefix:" + completionPrefix
 				+ "\nknownRootVariables:" + knownRootVariablesHash()
 				+ "\nvisibleFiles:" + visibleFiles.size() + ":" + System.identityHashCode(visibleFiles);
 	}

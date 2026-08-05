@@ -28,41 +28,51 @@ public class Parser3PostProcessorHtml {
 		}
 
 		List<Parser3LexerCore.CoreToken> result = new ArrayList<>(tokens.size());
-
-		// Индексы начала каждого метода (включая неявный MAIN в начале)
-		List<Integer> methodBoundaries = findMethodBoundaries(tokens);
-
-		int currentMethodIdx = 0;
-		int nextMethodStart = methodBoundaries.size() > 1 ? methodBoundaries.get(1) : tokens.size();
-
 		boolean htmlModeActive = false;
-		int firstHtmlTagIdx = findFirstHtmlTagInMethod(tokens, text, 0, nextMethodStart);
+		String previousSignificantType = null;
+		java.util.ArrayDeque<Boolean> variableBraceScopes = new java.util.ArrayDeque<>();
+		java.util.ArrayDeque<Boolean> braceKinds = new java.util.ArrayDeque<>();
 
-		for (int i = 0; i < tokens.size(); i++) {
-			Parser3LexerCore.CoreToken token = tokens.get(i);
-
-			// Проверяем переход к следующему методу
-			if (currentMethodIdx + 1 < methodBoundaries.size() && i >= methodBoundaries.get(currentMethodIdx + 1)) {
-				currentMethodIdx++;
-				nextMethodStart = currentMethodIdx + 1 < methodBoundaries.size()
-						? methodBoundaries.get(currentMethodIdx + 1)
-						: tokens.size();
+		for (Parser3LexerCore.CoreToken token : tokens) {
+			if (P3MethodDeclarationUtils.isMethodDeclarationToken(token.type)) {
 				htmlModeActive = false;
-				firstHtmlTagIdx = findFirstHtmlTagInMethod(tokens, text, i, nextMethodStart);
+				previousSignificantType = null;
+				variableBraceScopes.clear();
+				braceKinds.clear();
 			}
 
-			// Активируем HTML режим если дошли до первого тега
-			if (!htmlModeActive && firstHtmlTagIdx >= 0 && i >= firstHtmlTagIdx) {
+			if ("LBRACE".equals(token.type)) {
+				boolean variableBrace = "VARIABLE".equals(previousSignificantType);
+				braceKinds.push(variableBrace);
+				if (variableBrace) {
+					variableBraceScopes.push(htmlModeActive);
+					htmlModeActive = false;
+				}
+			}
+
+			if (!htmlModeActive
+					&& ("TEMPLATE_DATA".equals(token.type) || "HTML_DATA".equals(token.type))
+					&& hasHtmlTag(token.debugText)) {
 				htmlModeActive = true;
 			}
 
-			// Преобразуем TEMPLATE_DATA в HTML_DATA если режим активен
 			if (htmlModeActive && "TEMPLATE_DATA".equals(token.type)) {
 				result.add(new Parser3LexerCore.CoreToken(
 						token.start, token.end, "HTML_DATA", token.debugText
 				));
 			} else {
 				result.add(token);
+			}
+
+			if ("RBRACE".equals(token.type) && !braceKinds.isEmpty()) {
+				boolean variableBrace = braceKinds.pop();
+				if (variableBrace && !variableBraceScopes.isEmpty()) {
+					htmlModeActive = variableBraceScopes.pop();
+				}
+			}
+
+			if (!"WHITE_SPACE".equals(token.type)) {
+				previousSignificantType = token.type;
 			}
 		}
 

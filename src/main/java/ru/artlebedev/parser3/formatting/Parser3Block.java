@@ -48,6 +48,8 @@ final class Parser3Block extends AbstractBlock {
 		List<IElementType> tokens = new ArrayList<>();
 		boolean hashComment;
 		boolean levelSet = false; // Флаг что level уже установлен (для REM блоков)
+		boolean variableBraceOpen;
+		IElementType lastSignificantToken;
 
 		static void setLevels(@NotNull List<LineInfo> lines) {
 
@@ -101,56 +103,59 @@ final class Parser3Block extends AbstractBlock {
 					}
 				}
 
-				// HTML tag-based indent logic
-				int firstNonWs = -1;
-				for (int ii=0; ii<txt.length(); ii++) {
-					char c = txt.charAt(ii);
-					if (c!=' ' && c!='\t') { firstNonWs = ii; break; }
-				}
-				int tagOpen = 0;
-				int tagCloseLeading = 0;
-				int tagCloseNormal = 0;
-				java.util.Set<String> voids = java.util.Set.of("br","img","hr","input","meta","link","area","base","col","embed","param","source","track","wbr");
-				for (int i2=0;i2<txt.length();i2++){
-					if (txt.charAt(i2)=='<'){
-						int j=i2+1; boolean closing=false;
-						if (j<txt.length() && txt.charAt(j)=='/'){ closing=true; j++; }
-						if (j<txt.length() && Character.isLetter(txt.charAt(j))){
-							int k=j+1;
-							while(k<txt.length() && Character.isLetterOrDigit(txt.charAt(k))) k++;
-							String name=txt.substring(j,k).toLowerCase();
+				// HTML внутри $var{...} является отдельным junction и не меняет стек внешнего метода.
+				boolean insideVariableBrace = li.variableBraceOpen || stackKinds.contains('J');
+				if (!insideVariableBrace) {
+					int firstNonWs = -1;
+					for (int ii=0; ii<txt.length(); ii++) {
+						char c = txt.charAt(ii);
+						if (c!=' ' && c!='\t') { firstNonWs = ii; break; }
+					}
+					int tagOpen = 0;
+					int tagCloseLeading = 0;
+					int tagCloseNormal = 0;
+					java.util.Set<String> voids = java.util.Set.of("br","img","hr","input","meta","link","area","base","col","embed","param","source","track","wbr");
+					for (int i2=0;i2<txt.length();i2++){
+						if (txt.charAt(i2)=='<'){
+							int j=i2+1; boolean closing=false;
+							if (j<txt.length() && txt.charAt(j)=='/'){ closing=true; j++; }
+							if (j<txt.length() && Character.isLetter(txt.charAt(j))){
+								int k=j+1;
+								while(k<txt.length() && Character.isLetterOrDigit(txt.charAt(k))) k++;
+								String name=txt.substring(j,k).toLowerCase();
 
-							boolean self=false; int x=k;
-							while (x<txt.length() && txt.charAt(x)!='>') x++;
-							if (x<txt.length()){
-								int y=x-1;
-								while (y>k && Character.isWhitespace(txt.charAt(y))) y--;
-								if (y>=k && txt.charAt(y)=='/') self=true;
+								boolean self=false; int x=k;
+								while (x<txt.length() && txt.charAt(x)!='>') x++;
+								if (x<txt.length()){
+									int y=x-1;
+									while (y>k && Character.isWhitespace(txt.charAt(y))) y--;
+									if (y>=k && txt.charAt(y)=='/') self=true;
+								}
+
+								if (!voids.contains(name) && !self){
+									if (closing){
+										if (i2==firstNonWs) tagCloseLeading++; else tagCloseNormal++;
+									} else tagOpen++;
+								}
+
 							}
-
-							if (!voids.contains(name) && !self){
-								if (closing){
-									if (i2==firstNonWs) tagCloseLeading++; else tagCloseNormal++;
-								} else tagOpen++;
-							}
-
 						}
 					}
-				}
-				for(int n=0;n<tagCloseLeading;n++){
-					if (!stack.isEmpty()){
-						int open = popIndentFrame(stack, stackKinds);
-						if (open < lineLevel) lineLevel = open;
+					for(int n=0;n<tagCloseLeading;n++){
+						if (!stack.isEmpty()){
+							int open = popIndentFrame(stack, stackKinds);
+							if (open < lineLevel) lineLevel = open;
+						}
+						indentLevel = stack.size();
 					}
-					indentLevel = stack.size();
-				}
-				for(int n=0;n<tagOpen;n++){
-					pushIndentFrame(stack, stackKinds, lineLevel, '<');
-					indentLevel = stack.size();
-				}
-				for(int n=0;n<tagCloseNormal;n++){
-					if (!stack.isEmpty()) {
-						popIndentFrame(stack, stackKinds);
+					for(int n=0;n<tagOpen;n++){
+						pushIndentFrame(stack, stackKinds, lineLevel, '<');
+						indentLevel = stack.size();
+					}
+					for(int n=0;n<tagCloseNormal;n++){
+						if (!stack.isEmpty()) {
+							popIndentFrame(stack, stackKinds);
+						}
 					}
 				}
 
@@ -331,7 +336,11 @@ final class Parser3Block extends AbstractBlock {
 
 					// Применяем к стеку
 					if (balance > 0) {
-						pushIndentFrame(stack, stackKinds, currentLevel, openingKind == 0 ? '?' : openingKind);
+						char frameKind = openingKind == 0 ? '?' : openingKind;
+						if (frameKind == '{' && li.variableBraceOpen) {
+							frameKind = 'J';
+						}
+						pushIndentFrame(stack, stackKinds, currentLevel, frameKind);
 						currentLevel = currentLevel + 1;
 					} else if (balance < 0) {
 						if (!stack.isEmpty()) {
@@ -955,6 +964,13 @@ final class Parser3Block extends AbstractBlock {
 				if (listIndex >= 0 && listIndex < lines.size()) {
 					LineInfo li = lines.get(listIndex);
 					li.tokens.add(type);
+					if (type == Parser3TokenTypes.LBRACE
+							&& li.lastSignificantToken == Parser3TokenTypes.VARIABLE) {
+						li.variableBraceOpen = true;
+					}
+					if (type != Parser3TokenTypes.WHITE_SPACE && type != TokenType.WHITE_SPACE) {
+						li.lastSignificantToken = type;
+					}
 				}
 
 				child = child.getTreeNext();

@@ -63,10 +63,12 @@ public final class Parser3PathFormatter {
 		}
 
 		// Случай 2: Файл выше document_root - считаем сколько уровней вверх
-		if (fileFullPath.startsWith(projectRoot.getPath() + "/")) {
+		String projectRootPath = projectRoot.getPath();
+		if (fileFullPath.startsWith(projectRootPath + "/")
+				&& documentRootFullPath.startsWith(projectRootPath + "/")) {
 			// Оба пути от корня проекта, можем вычислить относительный путь
-			String relativeFromProject = fileFullPath.substring(projectRoot.getPath().length() + 1);
-			String documentRootFromProject = documentRootFullPath.substring(projectRoot.getPath().length() + 1);
+			String relativeFromProject = fileFullPath.substring(projectRootPath.length() + 1);
+			String documentRootFromProject = documentRootFullPath.substring(projectRootPath.length() + 1);
 
 			// Формируем путь с ../
 			String[] fileParts = relativeFromProject.split("/");

@@ -15,7 +15,7 @@ import static org.junit.Assert.*;
  */
 public class CssClassExtractionTest {
 
-	// Тот же паттерн что в Parser3CssClassScope
+	// Тот же паттерн что в P3CssClassFileIndex
 	private static final Pattern CSS_CLASS_PATTERN = Pattern.compile("\\.([a-zA-Z_][a-zA-Z0-9_-]*)");
 
 	@Test

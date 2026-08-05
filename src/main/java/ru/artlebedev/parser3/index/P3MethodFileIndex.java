@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.index;
 
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.util.indexing.DataIndexer;
 import com.intellij.util.indexing.FileBasedIndex;
 import com.intellij.util.indexing.FileBasedIndexExtension;
@@ -10,6 +11,7 @@ import com.intellij.util.io.EnumeratorStringDescriptor;
 import com.intellij.util.io.KeyDescriptor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
 import ru.artlebedev.parser3.model.P3MethodCallType;
 import ru.artlebedev.parser3.model.P3MethodDoc;
@@ -22,9 +24,11 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,11 +42,6 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 	private static final Pattern METHOD_PATTERN = Pattern.compile(
 			"(?:^|(?<=\\{))\\^?@(?:(static|dynamic):)?(" + Parser3IdentifierUtils.METHOD_NAME_REGEX + ")(?:\\s*\\[([^\\]]*?)\\]|\\s*$|\\s+)",
 			Pattern.MULTILINE
-	);
-
-	private static final Pattern OPTIONS_PATTERN = Pattern.compile(
-			"@OPTIONS\\s*[\\r\\n]+([^@]*?)(?=@|$)",
-			Pattern.MULTILINE | Pattern.DOTALL
 	);
 
 	private static final java.util.Set<String> RESERVED_DIRECTIVES = java.util.Set.of(
@@ -115,9 +114,26 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(offset, ownerClass, parameterNames, docText, docParams, docResult, inferredResult, isGetter, callType);
+			return Objects.hash(offset, ownerClass, parameterNames, docText, docParams, docResult,
+					inferredResult, isGetter, callType);
 		}
 	}
+
+	public record WriteRange(int startOffset, int endOffset) {
+		public WriteRange {
+			if (startOffset < 0 || endOffset < startOffset) {
+				throw new IllegalArgumentException("Некорректный диапазон WRITE-операции");
+			}
+		}
+	}
+
+	static record CompletionAnalysis(
+			@NotNull Map<String, List<MethodInfo>> methods,
+			@NotNull List<WriteRange> semanticWriteRanges,
+			@NotNull Set<String> variableKeys
+	) {}
+
+	static record CompletionName(@NotNull String name, boolean getter) {}
 
 	public static final class DocParam {
 		public final @NotNull String name;
@@ -158,86 +174,8 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 	public @NotNull DataIndexer<String, List<MethodInfo>, FileContent> getIndexer() {
 		return inputData -> {
 			Map<String, List<MethodInfo>> result = new HashMap<>();
-
 			try {
-				String text = inputData.getContentAsText().toString();
-				if (P3VariableFileIndex.isBinaryContent(text)) return result;
-
-				List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
-				List<Parser3ClassUtils.MethodBoundary> methods = Parser3ClassUtils.findMethodBoundaries(text, classes);
-				java.util.concurrent.atomic.AtomicReference<Map<String, List<P3VariableFileIndex.VariableRecord>>> parsedVariablesRef =
-						new java.util.concurrent.atomic.AtomicReference<>();
-				java.util.function.Supplier<Map<String, List<P3VariableFileIndex.VariableRecord>>> parsedVariablesSupplier = () -> {
-					Map<String, List<P3VariableFileIndex.VariableRecord>> parsedVariables = parsedVariablesRef.get();
-					if (parsedVariables != null) {
-						return parsedVariables;
-					}
-
-					Map<String, List<P3VariableFileIndex.VariableRecord>> parsed = P3VariableFileIndex.parseVariablesFromText(text);
-					parsedVariablesRef.compareAndSet(null, parsed);
-					return parsedVariablesRef.get();
-				};
-				java.util.concurrent.atomic.AtomicReference<List<P3ParserOperation>> operationsRef =
-						new java.util.concurrent.atomic.AtomicReference<>();
-				java.util.function.Supplier<List<P3ParserOperation>> operationsSupplier = () -> {
-					List<P3ParserOperation> operations = operationsRef.get();
-					if (operations != null) {
-						return operations;
-					}
-
-					List<P3ParserOperation> parsed = P3VariableParser.parseOperations(text, classes, methods);
-					operationsRef.compareAndSet(null, parsed);
-					return operationsRef.get();
-				};
-
-				Matcher matcher = METHOD_PATTERN.matcher(text);
-				while (matcher.find()) {
-					P3MethodCallType explicitCallType = P3MethodCallType.fromDirective(matcher.group(1));
-					String methodName = matcher.group(2);
-					String boundaryMethodName = methodName;
-
-					if (RESERVED_DIRECTIVES.contains(methodName)) continue;
-					if (methodName.equals("GET") || methodName.equals("SET") || methodName.startsWith("SET_")) continue;
-					if (methodName.equals("GET_DEFAULT")) continue;
-
-					boolean isGetter = false;
-					if (methodName.startsWith("GET_")) {
-						methodName = methodName.substring(4);
-						isGetter = true;
-					}
-
-					int offset = text.charAt(matcher.start()) == '^' ? matcher.start() + 1 : matcher.start();
-					String paramsStr = matcher.group(3);
-					List<String> parameterNames = parseParameterNames(paramsStr);
-					String ownerClass = Parser3ClassUtils.findOwnerClass(offset, classes);
-					P3MethodCallType callType = explicitCallType != P3MethodCallType.ANY
-							? explicitCallType
-							: findDefaultCallType(text, offset, ownerClass, classes);
-					P3MethodDoc doc = P3MethodDoc.parseFromText(text, offset);
-					Parser3ClassUtils.MethodBoundary boundary =
-							findMethodBoundary(boundaryMethodName, offset, ownerClass, methods);
-					P3MethodResultEffect resultEffect = boundary != null
-							? P3MethodResultResolver.inferResultEffectFromOperations(text, operationsSupplier.get(), boundary)
-							: null;
-					P3ResolvedValue compatibilityResult = boundary != null
-							? P3MethodResultResolver.inferCompatibilityResult(text, boundary, parsedVariablesSupplier)
-							: null;
-					P3ResolvedValue operationResult = resultEffect != null ? resultEffect.valueRef.shape.toResolvedValue() : null;
-					P3ResolvedValue inferredResult =
-							P3MethodResultResolver.combineResultEffectWithCompatibility(resultEffect, operationResult, compatibilityResult);
-
-					MethodInfo methodInfo = createMethodInfo(
-							offset,
-							ownerClass,
-							parameterNames,
-							doc,
-							inferredResult,
-							isGetter,
-							callType
-					);
-
-					result.computeIfAbsent(methodName, k -> new ArrayList<>()).add(methodInfo);
-				}
+				indexText(inputData.getContentAsText().toString(), result, null, null);
 			} catch (Exception e) {
 				P3IndexExceptionUtil.rethrowIfControlFlow(e);
 				LOG.error("[Parser3Index] Error indexing methods in file: " + inputData.getFileName(), e);
@@ -245,6 +183,148 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 			return result;
 		};
+	}
+
+	static @NotNull Map<String, List<MethodInfo>> indexText(@NotNull String text) {
+		Map<String, List<MethodInfo>> result = new HashMap<>();
+		indexText(text, result, null, null);
+		return result;
+	}
+
+	static @NotNull CompletionAnalysis indexTextForCompletion(@NotNull String text) {
+		Map<String, List<MethodInfo>> result = new HashMap<>();
+		ArrayList<WriteRange> semanticWriteRanges = new ArrayList<>();
+		LinkedHashSet<String> variableKeys = new LinkedHashSet<>();
+		indexText(text, result, semanticWriteRanges, variableKeys);
+		return new CompletionAnalysis(
+				result, List.copyOf(semanticWriteRanges), Set.copyOf(variableKeys));
+	}
+
+	static @NotNull List<CompletionName> collectCompletionNames(@NotNull String text) {
+		if (P3VariableFileIndex.isBinaryContent(text)) return List.of();
+		LinkedHashSet<CompletionName> result = new LinkedHashSet<>();
+		Matcher matcher = METHOD_PATTERN.matcher(text);
+		int declarationIndex = 0;
+		while (matcher.find()) {
+			if ((declarationIndex++ & 127) == 0) ProgressManager.checkCanceled();
+			String methodName = matcher.group(2);
+			if (!isIndexableMethodName(methodName)) continue;
+			boolean getter = methodName.startsWith("GET_");
+			if (getter) methodName = methodName.substring(4);
+			if (!methodName.isEmpty()) result.add(new CompletionName(methodName, getter));
+		}
+		return result.isEmpty() ? List.of() : List.copyOf(result);
+	}
+
+	static @NotNull List<WriteRange> parseSemanticWriteRanges(@NotNull String text) {
+		if (P3VariableFileIndex.isBinaryContent(text)) return List.of();
+		List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
+		List<Parser3ClassUtils.MethodBoundary> methods =
+				Parser3ClassUtils.findMethodBoundaries(text, classes);
+		List<P3ParserOperation> operations = P3VariableParser.parseOperations(text, classes, methods);
+		ArrayList<WriteRange> ranges = new ArrayList<>();
+		for (int i = 0; i < operations.size(); i++) {
+			if ((i & 127) == 0) ProgressManager.checkCanceled();
+			P3ParserOperation operation = operations.get(i);
+			if (operation.lookupMode == P3LookupMode.WRITE) {
+				ranges.add(new WriteRange(operation.startOffset, operation.endOffset));
+			}
+		}
+		P3CompletionPerfLog.recordParsedChars("methodSemanticWriteRanges", text.length());
+		return ranges.isEmpty() ? List.of() : List.copyOf(ranges);
+	}
+
+	private static void indexText(
+			@NotNull String text,
+			@NotNull Map<String, List<MethodInfo>> result,
+			@Nullable List<WriteRange> semanticWriteRanges,
+			@Nullable Set<String> variableKeys
+	) {
+		if (P3VariableFileIndex.isBinaryContent(text)) return;
+		Matcher matcher = METHOD_PATTERN.matcher(text);
+		int declarationIndex = 0;
+		boolean hasIndexableMethod = false;
+		while (matcher.find()) {
+			if ((declarationIndex++ & 127) == 0) ProgressManager.checkCanceled();
+			if (isIndexableMethodName(matcher.group(2))) {
+				hasIndexableMethod = true;
+				break;
+			}
+		}
+		if (!hasIndexableMethod) {
+			if (variableKeys != null) {
+				variableKeys.addAll(P3VariableFileIndex.parseVariablesFromText(text).keySet());
+			}
+			return;
+		}
+		matcher.reset();
+
+		long analysisStart = P3CompletionPerfLog.now();
+		P3MethodFileAnalysisContext analysisContext = P3MethodFileAnalysisContext.create(text);
+		P3CompletionPerfLog.recordStage("P3MethodFileIndex", "stage=createAnalysis",
+				P3CompletionPerfLog.now() - analysisStart);
+		List<Parser3ClassUtils.ClassBoundary> classes = analysisContext.classes();
+		List<Parser3ClassUtils.MethodBoundary> methods = analysisContext.methods();
+
+		long methodLoopStart = P3CompletionPerfLog.now();
+		P3MethodResultResolver.withFileAnalysisContext(analysisContext, () -> {
+			int methodIndex = 0;
+			while (matcher.find()) {
+				if ((methodIndex++ & 127) == 0) ProgressManager.checkCanceled();
+				P3MethodCallType explicitCallType = P3MethodCallType.fromDirective(matcher.group(1));
+				String methodName = matcher.group(2);
+				String boundaryMethodName = methodName;
+
+				if (!isIndexableMethodName(methodName)) continue;
+
+				boolean isGetter = false;
+				if (methodName.startsWith("GET_")) {
+					methodName = methodName.substring(4);
+					isGetter = true;
+				}
+
+				int offset = text.charAt(matcher.start()) == '^' ? matcher.start() + 1 : matcher.start();
+				String paramsStr = matcher.group(3);
+				List<String> parameterNames = parseParameterNames(paramsStr);
+				String ownerClass = Parser3ClassUtils.findOwnerClass(offset, classes);
+				P3MethodCallType callType = explicitCallType != P3MethodCallType.ANY
+						? explicitCallType
+						: analysisContext.defaultCallType(offset, ownerClass);
+				P3MethodDoc doc = P3MethodDoc.parseFromText(text, offset);
+				Parser3ClassUtils.MethodBoundary boundary =
+						analysisContext.findMethodBoundary(boundaryMethodName, offset, ownerClass);
+				if (boundary == null) {
+					boundary = findMethodBoundary(boundaryMethodName, offset, ownerClass, methods);
+				}
+				P3ResolvedValue inferredResult = boundary != null
+						? analysisContext.inferResult(boundary)
+						: null;
+				if (semanticWriteRanges != null && boundary != null && inferredResult != null) {
+					semanticWriteRanges.addAll(analysisContext.semanticWriteRanges(boundary));
+				}
+
+				MethodInfo methodInfo = createMethodInfo(
+						offset,
+						ownerClass,
+						parameterNames,
+						doc,
+						inferredResult,
+						isGetter,
+						callType
+				);
+				result.computeIfAbsent(methodName, k -> new ArrayList<>()).add(methodInfo);
+			}
+			return null;
+		});
+		P3CompletionPerfLog.recordStage("P3MethodFileIndex", "stage=methodLoop",
+				P3CompletionPerfLog.now() - methodLoopStart);
+		if (variableKeys != null) variableKeys.addAll(analysisContext.parsedVariableKeys());
+	}
+
+	private static boolean isIndexableMethodName(@NotNull String methodName) {
+		if (RESERVED_DIRECTIVES.contains(methodName)) return false;
+		if (methodName.equals("GET") || methodName.equals("SET") || methodName.startsWith("SET_")) return false;
+		return !methodName.equals("GET_DEFAULT");
 	}
 
 	private static @Nullable Parser3ClassUtils.MethodBoundary findMethodBoundary(
@@ -276,7 +356,8 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 			@NotNull P3MethodCallType callType
 	) {
 		if (doc == null) {
-			return new MethodInfo(offset, ownerClass, parameterNames, null, List.of(), null, inferredResult, isGetter, callType);
+			return new MethodInfo(offset, ownerClass, parameterNames, null, List.of(), null,
+					inferredResult, isGetter, callType);
 		}
 
 		List<DocParam> docParams = new ArrayList<>();
@@ -290,42 +371,8 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 			docResult = new DocParam(result.getName(), result.getType(), result.getDescription());
 		}
 
-		return new MethodInfo(offset, ownerClass, parameterNames, doc.getRawText(), docParams, docResult, inferredResult, isGetter, callType);
-	}
-
-	private static @NotNull P3MethodCallType findDefaultCallType(
-			@NotNull String text,
-			int offset,
-			@Nullable String ownerClass,
-			@NotNull List<Parser3ClassUtils.ClassBoundary> classes
-	) {
-		int start = 0;
-		int end = text.length();
-		if (ownerClass == null) {
-			if (!classes.isEmpty()) {
-				end = Math.min(end, classes.get(0).start);
-			}
-		} else {
-			for (Parser3ClassUtils.ClassBoundary cls : classes) {
-				if (cls.name.equals(ownerClass) && offset >= cls.start && offset < cls.end) {
-					start = cls.start;
-					end = Math.min(text.length(), cls.end);
-					break;
-				}
-			}
-		}
-
-		String scopeText = text.substring(start, end);
-		Matcher matcher = OPTIONS_PATTERN.matcher(scopeText);
-		while (matcher.find()) {
-			String optionsText = matcher.group(1).trim();
-			for (String option : optionsText.split("[\\s\\r\\n]+")) {
-				String trimmed = option.trim();
-				if ("static".equals(trimmed)) return P3MethodCallType.STATIC;
-				if ("dynamic".equals(trimmed)) return P3MethodCallType.DYNAMIC;
-			}
-		}
-		return P3MethodCallType.ANY;
+		return new MethodInfo(offset, ownerClass, parameterNames, doc.getRawText(), docParams,
+				docResult, inferredResult, isGetter, callType);
 	}
 
 	@Override
@@ -411,7 +458,8 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 					boolean isGetter = in.readBoolean();
 					P3MethodCallType callType = P3MethodCallType.valueOf(in.readUTF());
-					result.add(new MethodInfo(offset, ownerClass, parameterNames, docText, docParams, docResult, inferredResult, isGetter, callType));
+					result.add(new MethodInfo(offset, ownerClass, parameterNames, docText,
+							docParams, docResult, inferredResult, isGetter, callType));
 				}
 				return result;
 			}
@@ -491,7 +539,7 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 	@Override
 	public int getVersion() {
-		return 33; // v33: параметры методов сохраняются с unescape для ^;
+		return 45; // v45: result-effect использует нормализованные iterator-операции
 	}
 
 	@Override

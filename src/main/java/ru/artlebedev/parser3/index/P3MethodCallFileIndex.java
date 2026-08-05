@@ -8,6 +8,7 @@ import com.intellij.util.io.EnumeratorStringDescriptor;
 import com.intellij.util.io.KeyDescriptor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import ru.artlebedev.parser3.lexer.Parser3LexerUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 
 import java.io.DataInput;
@@ -51,15 +52,21 @@ public final class P3MethodCallFileIndex extends FileBasedIndexExtension<String,
 	);
 
 	// Паттерн для вызовов методов объекта:
-	// ^var.method[], ^self.var.method[], ^MAIN:var.method[]
+	// ^var.method[], ^var.child.method[], ^self.var.method[],
+	// ^MAIN:var.child.method[]
+	private static final String OBJECT_RECEIVER_CHAIN_REGEX =
+			Parser3IdentifierUtils.METHOD_NAME_REGEX
+					+ "(?:\\."
+					+ Parser3IdentifierUtils.METHOD_NAME_REGEX
+					+ ")*";
 	private static final Pattern OBJECT_METHOD_CALL_PATTERN = Pattern.compile(
 			"\\^" +
 					"(?:" +
-					"(MAIN:)(" + Parser3IdentifierUtils.NAME_REGEX + ")" +
+					"(MAIN:)(" + OBJECT_RECEIVER_CHAIN_REGEX + ")" +
 					"|" +
-					"(self\\.)(" + Parser3IdentifierUtils.NAME_REGEX + ")" +
+					"(self\\.)(" + OBJECT_RECEIVER_CHAIN_REGEX + ")" +
 					"|" +
-					"(" + Parser3IdentifierUtils.NAME_REGEX + ")" +
+					"((?!self\\.)" + OBJECT_RECEIVER_CHAIN_REGEX + ")" +
 					")" +
 					"\\." +
 					"(" + Parser3IdentifierUtils.METHOD_NAME_REGEX + ")" +
@@ -201,12 +208,10 @@ public final class P3MethodCallFileIndex extends FileBasedIndexExtension<String,
 					String methodName = matcher.group(5);  // имя метода
 					String bracket = matcher.group(6);     // открывающая скобка
 
-					// Пропускаем встроенные методы
-					if (BUILTIN_METHODS.contains(methodName)) {
+					int offset = matcher.start();
+					if (Parser3LexerUtils.isEscapedByCaret(text, offset)) {
 						continue;
 					}
-
-					int offset = matcher.start();
 
 					// Проверяем находится ли вызов в комментарии
 					boolean isInComment = ru.artlebedev.parser3.utils.Parser3ClassUtils.isOffsetInComment(text, offset);
@@ -238,6 +243,14 @@ public final class P3MethodCallFileIndex extends FileBasedIndexExtension<String,
 						callType = CallType.SIMPLE;
 					}
 
+					// Без префикса это встроенный оператор Parser3.
+					// У self/MAIN/CLASS такое же имя может принадлежать
+					// пользовательскому методу и должно попасть в индекс.
+					if (callType == CallType.SIMPLE
+							&& BUILTIN_METHODS.contains(methodName)) {
+						continue;
+					}
+
 					// Определяем тип скобки
 					BracketType bracketType = BracketType.fromChar(bracket.charAt(0));
 
@@ -261,11 +274,10 @@ public final class P3MethodCallFileIndex extends FileBasedIndexExtension<String,
 					String methodName = objectMatcher.group(6);
 					String bracket = objectMatcher.group(7);
 
-					if (BUILTIN_METHODS.contains(methodName)) {
+					int offset = objectMatcher.start();
+					if (Parser3LexerUtils.isEscapedByCaret(text, offset)) {
 						continue;
 					}
-
-					int offset = objectMatcher.start();
 					boolean isInComment = ru.artlebedev.parser3.utils.Parser3ClassUtils.isOffsetInComment(text, offset);
 					String callerClassName = findOwnerClass(offset, classes);
 					BracketType bracketType = BracketType.fromChar(bracket.charAt(0));
@@ -411,7 +423,7 @@ public final class P3MethodCallFileIndex extends FileBasedIndexExtension<String,
 
 	@Override
 	public int getVersion() {
-		return 9; // v9: принудительный bootstrap перестройки после установки плагина
+		return 12; // v12: вложенные цепочки получателя, дефисы и экранирование
 	}
 
 	@Override

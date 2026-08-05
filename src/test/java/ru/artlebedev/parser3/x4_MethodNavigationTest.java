@@ -1,8 +1,10 @@
 package ru.artlebedev.parser3;
 
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
+import com.intellij.psi.PsiReference;
 
 /**
  * Тест навигации по методам: вызовы и объявления.
@@ -406,6 +408,57 @@ public class x4_MethodNavigationTest extends Parser3TestCase {
 	}
 
 	/**
+	 * Проверяет прямой PsiReference.resolve(), который используется underline/Ctrl-click путём IDE.
+	 */
+	private void assertReferenceResolvesToDeclaration(String sourceFile, String callPattern, String expectedFile) {
+		VirtualFile vFile = myFixture.findFileInTempDir(sourceFile);
+		assertNotNull("File not found: " + sourceFile, vFile);
+
+		String content;
+		try {
+			content = new String(vFile.contentsToByteArray(), vFile.getCharset());
+		} catch (Exception e) {
+			fail("Cannot read file: " + sourceFile);
+			return;
+		}
+
+		int caretPos = content.indexOf(callPattern);
+		assertTrue("Pattern '" + callPattern + "' not found in " + sourceFile, caretPos >= 0);
+
+		int methodNameStart = caretPos + 1;
+		String patternContent = callPattern.substring(1);
+		if (patternContent.startsWith("MAIN:")) {
+			methodNameStart += 5;
+		} else if (patternContent.startsWith("BASE:")) {
+			methodNameStart += 5;
+		} else if (patternContent.startsWith("self.")) {
+			methodNameStart += 5;
+		} else if (patternContent.contains("::")) {
+			methodNameStart += patternContent.indexOf("::") + 2;
+		} else if (patternContent.contains(":")) {
+			methodNameStart += patternContent.indexOf(":") + 1;
+		}
+		int offset = methodNameStart + 2;
+
+		myFixture.configureFromExistingVirtualFile(vFile);
+		PsiElement element = myFixture.getFile().findElementAt(offset);
+		assertNotNull("Element should exist for " + callPattern, element);
+
+		PsiReference reference = element.getReference();
+		if (reference == null && element.getParent() != null) {
+			reference = element.getParent().getReference();
+		}
+		assertNotNull("Reference should exist for " + callPattern, reference);
+
+		PsiElement target = reference.resolve();
+		assertNotNull("Reference target should exist for " + callPattern, target);
+		PsiFile targetFile = target.getContainingFile();
+		assertNotNull("Reference target file should not be null", targetFile);
+		assertTrue("Reference should resolve to " + expectedFile + ", got " + targetFile.getVirtualFile().getPath(),
+				targetFile.getVirtualFile().getPath().endsWith(expectedFile));
+	}
+
+	/**
 	 * Получает содержимое файла.
 	 */
 	private String getFileContent(String path) {
@@ -506,6 +559,11 @@ public class x4_MethodNavigationTest extends Parser3TestCase {
 	public void testBaseCall_inAdmin() {
 		assertCallToDeclaration("www/classes/Admin.p", "^BASE:create[$name;$email]",
 				"www/classes/User.p", "create");
+	}
+
+	public void testBaseCallReferenceResolve_usesBaseClassWhenChildOverridesMethod() {
+		assertReferenceResolvesToDeclaration("www/classes/Admin.p", "^BASE:create[$name;$email]",
+				"www/classes/User.p");
 	}
 
 	public void testSelfCall_inheritedMethod() {

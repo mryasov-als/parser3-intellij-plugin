@@ -18,6 +18,7 @@ import com.intellij.testFramework.TestModeFlags;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.completion.P3ClassCompletionContributor;
 import ru.artlebedev.parser3.completion.P3CompletionUtils;
+import ru.artlebedev.parser3.completion.P3VariableMethodCompletionContributor;
 import ru.artlebedev.parser3.templates.Parser3UserTemplate;
 import ru.artlebedev.parser3.templates.Parser3UserTemplatesService;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
@@ -27,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1266,6 +1268,192 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.contains("create"));
 		assertTrue("Completion после ^DocDynamic: с пустым префиксом должен показывать method1: " + names,
 				names.contains("method1"));
+	}
+
+	public void testMethodCompletion_autoPopupAfterBaseColon() {
+		String textBeforeTypedColon = "@CLASS\n" +
+				"Events\n" +
+				"\n" +
+				"@BASE\n" +
+				"Data\n" +
+				"\n" +
+				"@create[]\n" +
+				"^BASE";
+		assertTrue("Набор ':' после ^BASE должен стартовать popup методов базового класса",
+				P3ClassCompletionContributor.shouldAutoPopupBeforeClassMethodSeparator(
+						textBeforeTypedColon,
+						textBeforeTypedColon.length(),
+						':'
+				));
+
+		String textAfterTypedColon = textBeforeTypedColon + ":";
+		assertTrue("После ^BASE: должен стартовать popup методов базового класса",
+				P3ClassCompletionContributor.shouldAutoPopupAfterClassMethodSeparator(
+						textAfterTypedColon,
+						textAfterTypedColon.length(),
+						':'
+				));
+	}
+
+	public void testMethodCompletion_baseReceiverShowsBaseMethodsAndSelectsFirstItem() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		createParser3FileInDir("base-receiver/Data.p",
+				"@CLASS\n" +
+						"Data\n" +
+						"\n" +
+						"@create[]\n" +
+						"\n" +
+						"@method[]\n"
+		);
+		createParser3FileInDir("base-receiver/Events.p",
+				"@CLASS\n" +
+						"Events\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@USE\n" +
+						"Data.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Data\n" +
+						"\n" +
+						"@create[]\n" +
+						"^BASE:<caret>\n" +
+						"\n" +
+						"@childOnly[]\n"
+		);
+
+		List<String> names = getCompletionsFromExistingFile("base-receiver/Events.p");
+		assertTrue("Completion после ^BASE: должен содержать create базового класса, есть: " + names,
+				names.contains("create"));
+		assertTrue("Completion после ^BASE: должен содержать method базового класса, есть: " + names,
+				names.contains("method"));
+		assertFalse("Completion после ^BASE: не должен показывать метод дочернего класса, есть: " + names,
+				names.contains("childOnly"));
+		Lookup lookup = myFixture.getLookup();
+		assertNotNull("Popup после ^BASE: должен быть открыт", lookup);
+		assertTrue("Popup после ^BASE: должен быть LookupImpl", lookup instanceof LookupImpl);
+		assertActiveLookupFirstItemSelected("Popup после ^BASE:", (LookupImpl) lookup);
+	}
+
+	public void testMethodCompletion_baseReceiverNavigationUsesSamePartialSourceAsCompletion() {
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		String dataContent =
+				"@CLASS\n" +
+						"Data\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"partial\n" +
+						"\n" +
+						"@create[options]\n" +
+						"^use[Data_reference.p]\n" +
+						"$self.options[$options]\n" +
+						"\n" +
+						"@baseOnly[]\n";
+		VirtualFile dataFile = createParser3FileInDir("base-receiver-partial/Data.p", dataContent);
+		createParser3FileInDir("base-receiver-partial/Data_reference.p",
+				"@CLASS\n" +
+						"Data\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"partial\n" +
+						"\n" +
+						"@GET_timezones[]\n" +
+						"$result[$.UTC[]]\n"
+		);
+		createParser3FileInDir("base-receiver-partial/ClientsCompletion.p",
+				"@CLASS\n" +
+						"Clients\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@USE\n" +
+						"Data.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Data\n" +
+						"\n" +
+						"@create[options]\n" +
+						"^BASE:cre<caret>[$options]\n"
+		);
+		String navigationContent =
+				"@CLASS\n" +
+						"Clients\n" +
+						"\n" +
+						"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@USE\n" +
+						"Data.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Data\n" +
+						"\n" +
+						"@create[options]\n" +
+						"^BASE:create[$options]\n";
+		VirtualFile navigationFile = createParser3FileInDir(
+				"base-receiver-partial/ClientsNavigation.p",
+				navigationContent
+		);
+
+		List<String> names = getCompletionsFromExistingFile("base-receiver-partial/ClientsCompletion.p");
+		assertTrue("Completion после ^BASE: должен содержать create из Data.p, есть: " + names,
+				names.contains("create"));
+		LookupManager.getInstance(getProject()).hideActiveLookup();
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+		int clickOffset = navigationContent.indexOf("^BASE:create") + "^BASE:".length();
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), navigationFile, clickOffset);
+		String methodSearchFiles = scopeContext.getMethodSearchFiles().stream()
+				.map(VirtualFile::getPath)
+				.collect(Collectors.joining("; "));
+		String classSearchFiles = scopeContext.getClassSearchFilesForClass("Data").stream()
+				.map(VirtualFile::getPath)
+				.collect(Collectors.joining("; "));
+		ru.artlebedev.parser3.model.P3ClassDeclaration currentClass =
+				ru.artlebedev.parser3.index.P3ClassIndex.getInstance(getProject())
+						.findClassAtOffset(navigationFile, clickOffset);
+		assertNotNull("Клик ^BASE:create должен находиться внутри класса Clients", currentClass);
+		assertEquals("Класс Clients должен сохранить @BASE Data", "Data", currentClass.getBaseClassName());
+		List<ru.artlebedev.parser3.model.P3ClassDeclaration> dataDeclarations =
+				ru.artlebedev.parser3.index.P3ClassIndex.getInstance(getProject())
+						.findInFiles("Data", scopeContext.getClassSearchFilesForClass("Data"));
+		String dataDeclarationsDebug = dataDeclarations.stream()
+				.map(decl -> decl.getFile().getPath() + " partial=" + decl.isPartial()
+						+ " methods=" + decl.getMethods().stream()
+						.map(ru.artlebedev.parser3.model.P3MethodDeclaration::getName)
+						.collect(Collectors.joining(",")))
+				.collect(Collectors.joining("; "));
+		List<ru.artlebedev.parser3.model.P3MethodDeclaration> resolvedBaseMethods =
+				ru.artlebedev.parser3.utils.P3MethodCallResolver.resolveBaseMethodDeclarations(
+						getProject(),
+						navigationFile,
+						clickOffset,
+						"create",
+						scopeContext.getClassSearchFilesForClass("Data")
+				);
+		assertFalse("Общий resolver ^BASE:create должен найти create; methodFiles="
+						+ methodSearchFiles + "; classFiles=" + classSearchFiles
+						+ "; dataDeclarations=" + dataDeclarationsDebug,
+				resolvedBaseMethods.isEmpty());
+		assertEquals("Resolver ^BASE:create должен вернуть create из Data.p",
+				dataFile, resolvedBaseMethods.get(0).getFile());
+		com.intellij.psi.PsiElement[] targets =
+				com.intellij.codeInsight.navigation.actions.GotoDeclarationAction.findAllTargetElements(
+						getProject(), myFixture.getEditor(), clickOffset);
+
+		assertNotNull("Клик по ^BASE:create должен вернуть targets", targets);
+		assertTrue("Клик по ^BASE:create должен вернуть хотя бы один target", targets.length > 0);
+		assertEquals("Navigation ^BASE:create должна вести в тот же Data.p, откуда completion взял create",
+				dataFile, targets[0].getContainingFile().getVirtualFile());
+		assertEquals("Navigation ^BASE:create должна вести к @create базового partial-класса",
+				dataContent.indexOf("@create"),
+				targets[0].getTextOffset());
 	}
 
 	public void testBuiltinTypedSqlStaticMethodCompletion() {
@@ -2611,6 +2799,35 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertTrue("^222: должен содержать method, есть: " + names, names.contains("method"));
 	}
 
+	public void testClassCompletion_classNamePrefixFilterContract() {
+		assertTrue("Пустой class prefix должен пропускать все классы",
+				P3ClassCompletionContributor.shouldAddClassNameForPrefix("User", ""));
+		assertTrue("Class prefix должен сравниваться без учёта регистра",
+				P3ClassCompletionContributor.shouldAddClassNameForPrefix("User", "us"));
+		assertTrue("Numeric class prefix должен сохраняться",
+				P3ClassCompletionContributor.shouldAddClassNameForPrefix("222", "2"));
+		assertFalse("Несовпадающий class prefix должен отсекать класс до создания lookup",
+				P3ClassCompletionContributor.shouldAddClassNameForPrefix("User", "ds"));
+	}
+
+	public void testClassCompletion_userPrefixAndClassMethodsStillWorkWithPrefixFilter() {
+		List<String> classNames = getCompletions("www/test_class_prefix_completion.p",
+				"@main[]\n" +
+						"^Us<caret>");
+		assertTrue("^Us должен показывать класс User, есть: " + classNames,
+				classNames.contains("User"));
+		assertFalse("^Us не должен показывать класс Admin с несовпадающим prefix, есть: " + classNames,
+				classNames.contains("Admin"));
+
+		List<String> methodNames = getCompletions("www/test_class_prefix_methods_completion.p",
+				"@main[]\n" +
+						"^User:<caret>");
+		assertTrue("^User: должен продолжать показывать create, есть: " + methodNames,
+				methodNames.contains("create"));
+		assertTrue("^User: должен продолжать показывать validate, есть: " + methodNames,
+				methodNames.contains("validate"));
+	}
+
 	public void testObjectPropertyFromNumericClassMethodResult_hasHashKeysCompletion() {
 		createParser3FileInDir("numeric-object-prop/www/auto.p",
 				"@auto[]\n" +
@@ -3495,6 +3712,81 @@ public class x9_CompletionTest extends Parser3TestCase {
 		List<String> methodNames = getCompletionsFromExistingFile("scope-autouse-after/page_method.p");
 		assertFalse("@autouse не должен расширять MAIN-методы проекта, есть: " + methodNames,
 				methodNames.contains("ghost_helper"));
+	}
+
+	public void testScopeContext_autoChainAutouseNotHiddenBySameFileUseBelowCursor() throws Exception {
+		String root = "scope-autouse-auto-chain-duplicate-use";
+		setDocumentRoot(root + "/www");
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		createParser3FileInDir(root + "/cgi/auto.p",
+				"@auto[]\n"
+		);
+		setMainAuto(root + "/cgi/auto.p");
+
+		createParser3FileInDir(root + "/_data/tests/parser3/auto.p",
+				"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"^use[/api/auto.p]\n"
+		);
+		createParser3FileInDir(root + "/www/api/auto.p",
+				"@OPTIONS\n" +
+						"locals\n" +
+						"\n" +
+						"@auto[]\n" +
+						"^use[functions.p]\n"
+		);
+		createParser3FileInDir(root + "/www/api/functions.p",
+				"@autouse[className][locals]\n" +
+						"$fname[/api/_lib/${className}.p]\n" +
+						"^if(!-f $fname){$fname[/api/_lib/data/${className}.p]}\n" +
+						"^use[$fname]\n"
+		);
+		createParser3FileInDir(root + "/www/api/_lib/data/Services.p",
+				"@CLASS\n" +
+						"Services\n" +
+						"\n" +
+						"@create[]\n" +
+						"$result[^hash::create[]]\n"
+		);
+		createParser3FileInDir(root + "/www/widget-api/auto.p",
+				"@auto[]\n" +
+						"^use[/api/functions.p]\n" +
+						"^use[functions.p]\n"
+		);
+		createParser3FileInDir(root + "/www/widget-api/functions.p",
+				"@widget_helper[]\n" +
+						"$result[ok]\n"
+		);
+		VirtualFile pageFile = createParser3FileInDir(root + "/_data/tests/parser3/widget_event.p",
+				"@main[]\n" +
+						"# @autouse должен прийти из auto-chain выше, а не из ^use[] ниже курсора.\n" +
+						"^Serv<caret>\n" +
+						"^use[/widget-api/auto.p]\n"
+		);
+
+		myFixture.configureFromExistingVirtualFile(pageFile);
+		com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), pageFile, myFixture.getCaretOffset());
+		assertTrue("@autouse из auto-chain не должен скрываться поздним повторным ^use[] того же файла",
+				scopeContext.hasAutouse());
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		List<String> names = elements == null
+				? List.of()
+				: Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
+		assertTrue("^Services должен быть доступен через @autouse из auto-chain, есть: " + names,
+				names.contains("Services"));
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Popup completion должен остаться открытым", lookup);
+		assertNotNull("В popup ^Services должен быть выбран первый item", lookup.getCurrentItem());
+		assertEquals("Выбранный item ^Services должен совпадать с первым элементом списка",
+				names.get(0), lookup.getCurrentItem().getLookupString());
 	}
 
 	public void testScopeContext_partialClassMethodsFromParser182VisibleWhenBothPartsUsed() {
@@ -4869,6 +5161,43 @@ public class x9_CompletionTest extends Parser3TestCase {
 				myFixture.getLookupElements());
 	}
 
+	public void testCaretMethodPrefixAutoPopupHelperDetectsFastTypedPrefix() {
+		assertTrue("Быстрый ввод буквы после уже набранного ^dst должен планировать method popup",
+				P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert("^dst", "^dst".length(), 'o'));
+		assertTrue("Быстрый ввод первой буквы после ^ должен планировать method popup",
+				P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert("^", "^".length(), 'd'));
+		assertFalse("Escaped ^^ не должен открывать method popup",
+				P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert("^^dst", "^^dst".length(), 'o'));
+		assertFalse("Внутри ^use[...] method popup не нужен",
+				P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert("^use[dst", "^use[dst".length(), 'o'));
+		assertFalse("Внутри аргументов метода method-name popup не нужен",
+				P3CompletionUtils.shouldScheduleCaretMethodPrefixAutoPopupBeforeInsert("^method[dst", "^method[dst".length(), 'o'));
+	}
+
+	public void testCaretMethodPrefixAutoPopupAfterFastTyping() throws Throwable {
+		configureParser3TextFile("caret_method_prefix_autopopup.p",
+				"@main[]\n" +
+						"<caret>\n" +
+						"\n" +
+						"@dstop[work]\n" +
+						"$result[$work]\n");
+
+		typeWithAutoPopup("^dsto", "Не дождались popup методов после быстрого ввода ^dsto");
+
+		Lookup activeLookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("После быстрого ввода ^dsto должен открыться popup методов", activeLookup);
+		assertTrue("Popup после ^dsto должен быть LookupImpl", activeLookup instanceof LookupImpl);
+		waitForDefaultLookupSelection((LookupImpl) activeLookup);
+		List<String> names = activeLookup.getItems().stream()
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		assertTrue("Popup после ^dsto должен содержать dstop, есть: " + names,
+				names.contains("dstop"));
+		LookupElement selected = activeLookup.getCurrentItem();
+		assertNotNull("После открытия popup первый пункт должен быть выбран", selected);
+		assertEquals("Выбранным должен быть первый пункт popup", names.get(0), selected.getLookupString());
+	}
+
 	/**
 	 * ^admin.<caret> — показывает методы Admin + наследованные из User.
 	 */
@@ -6067,6 +6396,117 @@ public class x9_CompletionTest extends Parser3TestCase {
 
 		assertTrue("После чтения $item.person.email должен появиться completion 'item.', есть: " + completions,
 				completions.contains("item."));
+	}
+
+	public void testDollarCompletion_methodPseudoHashKeyKeepsSourceHashShape() {
+		String content =
+				"@main[]\n" +
+						"$client[\n" +
+						"\t$.name[test]\n" +
+						"]\n" +
+						"^method[\n" +
+						"\t$.title[]\n" +
+						"\t$.client[$client]\n" +
+						"]\n" +
+						"\n" +
+						"@method[data]\n" +
+						"$data.client.<caret>\n";
+		configureParser3TextFile("method_arg_hash_source_shape.p", content);
+
+		ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject());
+		P3ScopeContext scopeContext = new P3ScopeContext(
+				getProject(),
+				myFixture.getFile().getVirtualFile(),
+				myFixture.getCaretOffset());
+		List<ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable> visibleVariables =
+				variableIndex.getVisibleVariables(
+						scopeContext.getVariableSearchFiles(),
+						myFixture.getFile().getVirtualFile(),
+						myFixture.getCaretOffset());
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable dataVariable =
+				visibleVariables.stream()
+						.filter(v -> "data".equals(v.cleanName))
+						.findFirst()
+						.orElse(null);
+		assertNotNull("Параметр data должен быть видимой переменной; visible=" + visibleVariables.stream()
+				.map(v -> v.varKey + ":" + v.className + ":" + (v.hashKeys != null ? v.hashKeys.keySet() : null))
+				.collect(Collectors.toList()), dataVariable);
+		assertNotNull("Параметр data должен получить hashKeys из вызова метода", dataVariable.hashKeys);
+		assertTrue("Параметр data должен иметь ключ client, есть: " + dataVariable.hashKeys.keySet(),
+				dataVariable.hashKeys.containsKey("client"));
+		ru.artlebedev.parser3.index.P3HashEntry clientEntry = dataVariable.hashKeys.get("client");
+		assertNotNull("Ключ client должен быть сохранён в форме параметра data", clientEntry);
+		assertNotNull("Ключ client должен сохранить nested keys из исходного $client: " + clientEntry,
+				clientEntry.nestedKeys);
+		assertTrue("Ключ client должен иметь nested name из исходного $client: " + clientEntry.nestedKeys.keySet(),
+				clientEntry.nestedKeys.containsKey("name"));
+
+		ru.artlebedev.parser3.index.P3ResolverContext resolverContext =
+				new ru.artlebedev.parser3.index.P3ResolverContext(
+						getProject(),
+						myFixture.getFile().getVirtualFile(),
+						myFixture.getCaretOffset(),
+						scopeContext.getVariableSearchFiles(),
+						ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
+						ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.READ
+				);
+		ru.artlebedev.parser3.index.P3ResolveResult rootResult =
+				variableIndex.resolveChainResult("data", resolverContext);
+		assertNotNull("Общий resolver должен резолвить корень data", rootResult);
+		assertNotNull("Корень data должен сохранять hashKeys", rootResult.currentShape.hashKeys);
+		assertTrue("Корень data должен иметь ключ client, есть: " + rootResult.currentShape.hashKeys.keySet(),
+				rootResult.currentShape.hashKeys.containsKey("client"));
+
+		ru.artlebedev.parser3.index.P3ResolveResult chainWithoutItems =
+				variableIndex.resolveChainResult("data.client", resolverContext);
+		assertNotNull("Общий resolver должен резолвить data.client без completion items", chainWithoutItems);
+		assertNotNull("data.client без completion items должен раскрыть hashKeys", chainWithoutItems.currentShape.hashKeys);
+		assertTrue("data.client без completion items должен иметь ключ name, есть: "
+						+ chainWithoutItems.currentShape.hashKeys.keySet(),
+				chainWithoutItems.currentShape.hashKeys.containsKey("name"));
+
+		ru.artlebedev.parser3.index.P3ResolveResult result =
+				variableIndex.resolveChainResult(
+						"data.client",
+						resolverContext.withCompletionItemsRequired(true)
+				);
+		assertNotNull("Общий resolver должен резолвить data.client", result);
+		assertNotNull("Общий resolver должен раскрыть hashKeys у data.client", result.currentShape.hashKeys);
+		assertTrue("data.client должен иметь ключ name из sourceVarKey, есть: " + result.currentShape.hashKeys.keySet(),
+				result.currentShape.hashKeys.containsKey("name"));
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$data.client. должен открыть completion по ключам исходного $client", elements);
+		List<String> completions = Arrays.stream(elements)
+				.map(LookupElement::getLookupString)
+				.collect(Collectors.toList());
+		LookupImpl lookup = assertActiveLookupImpl("$data.client. completion");
+		assertActiveLookupFirstItemSelected("$data.client. completion", lookup);
+		assertEquals("Ключ name должен быть без дублей: " + completions,
+				1, Collections.frequency(completions, "name"));
+		assertTrue("$data.client. должен видеть ключ name из $client, есть: " + completions,
+				completions.contains("name"));
+	}
+
+	public void testDollarCompletion_methodPseudoHashEmptyKeyDoesNotLeakUnrelatedSourceHashShape() {
+		String content =
+				"@main[]\n" +
+						"$client[\n" +
+						"\t$.name[test]\n" +
+						"]\n" +
+						"^method[\n" +
+						"\t$.title[]\n" +
+						"\t$.client[]\n" +
+						"]\n" +
+						"\n" +
+						"@method[data]\n" +
+						"$data.client.<caret>\n";
+		List<String> completions = getCompletions("method_arg_empty_hash_no_source_leak.p", content);
+
+		assertFalse("Пустой $.client[] не должен подтягивать ключ name из соседнего $client: " + completions,
+				completions.contains("name"));
 	}
 
 	public void testDollarCompletion_usedClassMainVariableKeepsReadChainKeysAcrossMainAliases() {
@@ -7344,6 +7784,102 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertTrue("В модуле alias $person[$MAIN:person] должен сохранить email: "
 						+ moduleAliasCompletions,
 				moduleAliasCompletions.contains("email"));
+	}
+
+	public void testDollarMainCompletion_directAutoWinsOverReverseUseCallerContext() throws Exception {
+		setDocumentRoot("reverse_use_priority/www");
+		setMethodCompletionMode(ru.artlebedev.parser3.settings.Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+
+		createParser3FileInDir("reverse_use_priority/www/api/auto.p",
+				"@auto[]\n" +
+						"$MAIN:USER[^hash::create[]]\n" +
+						"$MAIN:USER.id[1]\n" +
+						"$MAIN:USER.directOnly[yes]\n");
+		setMainAuto("reverse_use_priority/www/api/auto.p");
+		createParser3FileInDir("reverse_use_priority/www/api/_mod/account.p",
+				"@handler[][locals]\n" +
+						"$user_id($MAIN:USER.id)\n" +
+						"$fallback_id($MAIN:FALLBACK.id)\n");
+		createParser3FileInDir("reverse_use_priority/_data/tests/parser3/auto.p",
+				"@auto[]\n" +
+						"^use[Helper.p]\n");
+		createParser3FileInDir("reverse_use_priority/_data/tests/parser3/Helper.p",
+				"@auto[]\n" +
+						"$MAIN:USER[^hash::create[]]\n" +
+						"$MAIN:USER.id[2]\n" +
+						"$MAIN:USER.testOnly[yes]\n" +
+						"$MAIN:FALLBACK[^hash::create[]]\n" +
+						"$MAIN:FALLBACK.id[3]\n" +
+						"$MAIN:FALLBACK.reverseOnly[yes]\n");
+		createParser3FileInDir("reverse_use_priority/_data/tests/parser3/caller_case.p",
+				"@handler[][locals]\n" +
+						"^use[/api/_mod/account.p]\n");
+
+		VirtualFile accountFile = myFixture.findFileInTempDir("reverse_use_priority/www/api/_mod/account.p");
+		VirtualFile directAutoFile = myFixture.findFileInTempDir("reverse_use_priority/www/api/auto.p");
+		VirtualFile reverseHelperFile = myFixture.findFileInTempDir("reverse_use_priority/_data/tests/parser3/Helper.p");
+		assertNotNull("account fixture должен существовать", accountFile);
+		assertNotNull("Прямой api/auto.p должен существовать", directAutoFile);
+		assertNotNull("Reverse-use helper должен существовать", reverseHelperFile);
+		myFixture.configureFromExistingVirtualFile(accountFile);
+		String accountText = myFixture.getFile().getText();
+		int userOffset = accountText.indexOf("$MAIN:USER.id") + "$MAIN:".length();
+		int fallbackOffset = accountText.indexOf("$MAIN:FALLBACK.id") + "$MAIN:".length();
+		assertTrue("Использование $MAIN:USER должно быть найдено", userOffset >= "$MAIN:".length());
+		assertTrue("Использование $MAIN:FALLBACK должно быть найдено", fallbackOffset >= "$MAIN:".length());
+
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), accountFile, userOffset);
+		String visibleFiles = scopeContext.getVariableSearchFiles().stream()
+				.map(VirtualFile::getPath)
+				.collect(Collectors.joining("; "));
+		assertTrue("Прямой api/auto.p должен входить в контекст account.p; visible=" + visibleFiles,
+				scopeContext.getVariableSearchFiles().contains(directAutoFile));
+		assertTrue("Reverse-use helper должен оставаться fallback-контекстом; visible=" + visibleFiles,
+				scopeContext.getVariableSearchFiles().contains(reverseHelperFile));
+
+		ru.artlebedev.parser3.index.P3VariableIndex variableIndex =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject());
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable userVariable =
+				variableIndex.findVariable(
+						"MAIN:USER",
+						scopeContext.getVariableSearchFiles(),
+						accountFile,
+						userOffset);
+		assertNotNull("Общий resolver должен найти $MAIN:USER; visible=" + visibleFiles, userVariable);
+		assertEquals("Прямой auto.p должен выигрывать у reverse-use caller-context; visible=" + visibleFiles,
+				directAutoFile, userVariable.file);
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableCompletionInfo userInfo =
+				variableIndex.analyzeVariableCompletion(
+						userVariable,
+						scopeContext.getVariableSearchFiles(),
+						accountFile,
+						userOffset);
+		assertNotNull("У $MAIN:USER должны быть hashKeys; visible=" + visibleFiles, userInfo.hashKeys);
+		assertTrue("Прямой ключ из api/auto.p должен сохраниться: " + userInfo.hashKeys.keySet(),
+				userInfo.hashKeys.containsKey("directOnly"));
+		assertFalse("Ключ из reverse-use helper не должен перебивать прямой source: "
+						+ userInfo.hashKeys.keySet(),
+				userInfo.hashKeys.containsKey("testOnly"));
+
+		ru.artlebedev.parser3.index.P3VariableIndex.VariableDefinitionLocation userLocation =
+				variableIndex.findVariableDefinitionLocation(
+						"MAIN:USER",
+						scopeContext,
+						userOffset);
+		assertNotNull("У $MAIN:USER должен быть definition location", userLocation);
+		assertEquals("Навигация $MAIN:USER должна вести в прямой api/auto.p, а не в reverse-use helper",
+				directAutoFile, userLocation.file);
+
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable fallbackVariable =
+				variableIndex.findVariable(
+						"MAIN:FALLBACK",
+						scopeContext.getVariableSearchFiles(),
+						accountFile,
+						fallbackOffset);
+		assertNotNull("Reverse-use должен оставаться fallback, если прямого source нет; visible=" + visibleFiles,
+				fallbackVariable);
+		assertEquals("Fallback-переменная должна находиться в reverse-use helper",
+				reverseHelperFile, fallbackVariable.file);
 	}
 
 	public void testDollarMainNavigation_useOnlyAutouseClassReadChainDoesNotWinOverVisibleSource() throws Throwable {
@@ -10365,6 +10901,29 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertTrue("Value-параметр должен получать точку от структуры источника, есть: " + names, names.contains("var."));
 	}
 
+	public void testForeachKeyParam_dynamicBracketReceiverVisibleInDollarCompletion() {
+		createParser3FileInDir("www/test_foreach_dynamic_bracket_receiver_key_param.p",
+				"@main[]\n" +
+						"# реальный минимальный кейс dynamic bracket receiver foreach\n" +
+						"^hash.[$v.id].[$field_name].foreach[tag_id;tag_value]{\n" +
+						"\t$tag<caret>\n" +
+						"}\n"
+		);
+		VirtualFile vf = myFixture.findFileInTempDir("www/test_foreach_dynamic_bracket_receiver_key_param.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("$tag внутри dynamic receiver foreach должен получить completion", elements);
+		List<String> names = Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
+		assertTrue("Dynamic receiver foreach должен видеть key-параметр tag_id, есть: " + names,
+				names.contains("tag_id"));
+		assertTrue("Dynamic receiver foreach должен видеть value-параметр tag_value, есть: " + names,
+				names.contains("tag_value"));
+		assertEquals("Первый lookup должен быть выбран автоматически",
+				elements[0], com.intellij.codeInsight.lookup.LookupManager.getActiveLookup(myFixture.getEditor()).getCurrentItem());
+	}
+
 	public void testForeachValueParam_parser430RealArrayValueHasNoDot() {
 		createParser3FileInDir("www/parser430_real.p",
 				"@main[]\n" +
@@ -13369,6 +13928,83 @@ public class x9_CompletionTest extends Parser3TestCase {
 				completions.contains("read_key"));
 	}
 
+	public void testCaretCompletion_aliasToMainHashAfterMethodReadKeepsAllSourceKeys() {
+		String base = "@main[]\n" +
+				"$MAIN:CONFIG[\n" +
+				"\t$.limits[\n" +
+				"\t\t$.items(1)\n" +
+				"\t]\n" +
+				"\t$.tariffs[^array::create[]]\n" +
+				"]\n" +
+				"$c[$MAIN:CONFIG]\n" +
+				"$t[^c.tariffs.select[;v]($v.id == 2)]\n" +
+				"%CARET%\n";
+		List<String> dollarCompletions = getCompletions(
+				"main_hash_alias_after_method_read_dollar.p",
+				base.replace("%CARET%", "$c.<caret>"));
+		List<String> caretCompletions = getCompletions(
+				"main_hash_alias_after_method_read_caret.p",
+				base.replace("%CARET%", "^c.<caret>"));
+
+		assertTrue("$c. должен видеть limits. из source $MAIN:CONFIG, есть: " + dollarCompletions,
+				dollarCompletions.contains("limits."));
+		assertTrue("$c. должен видеть tariffs. из source $MAIN:CONFIG, есть: " + dollarCompletions,
+				dollarCompletions.contains("tariffs."));
+		assertTrue("^c. должен видеть limits. из source $MAIN:CONFIG, есть: " + caretCompletions,
+				caretCompletions.contains("limits."));
+		assertTrue("^c. должен видеть tariffs. из source $MAIN:CONFIG, есть: " + caretCompletions,
+				caretCompletions.contains("tariffs."));
+		assertEquals("$c. не должен дублировать limits.: " + dollarCompletions,
+				1, java.util.Collections.frequency(dollarCompletions, "limits."));
+		assertEquals("^c. не должен дублировать limits.: " + caretCompletions,
+				1, java.util.Collections.frequency(caretCompletions, "limits."));
+	}
+
+	public void testDollarAndCaretCompletion_aliasToMainHashKeepsHashEntryTypeText() {
+		String base = "@main[]\n" +
+				"$MAIN:CONFIG[\n" +
+				"\t$.limits[\n" +
+				"\t\t$.items(1)\n" +
+				"\t]\n" +
+				"\t$.tariffs[^array::create[]]\n" +
+				"]\n" +
+				"$c[$MAIN:CONFIG]\n" +
+				"$t[^c.tariffs.select[;v]($v.id == 2)]\n" +
+				"%CARET%\n";
+		Map<String, String> dollarTypes = getCompletionTypeTexts(
+				"main_hash_alias_after_method_read_dollar_type.p",
+				base.replace("%CARET%", "$c.t<caret>"));
+		Map<String, String> caretTypes = getCompletionTypeTexts(
+				"main_hash_alias_after_method_read_caret_type.p",
+				base.replace("%CARET%", "^c.t<caret>"));
+
+		assertEquals("$c.t должен показывать тип tariffs. как array: " + dollarTypes,
+				"array", dollarTypes.get("tariffs."));
+		assertEquals("^c.t должен показывать тип tariffs. как array: " + caretTypes,
+				"array", caretTypes.get("tariffs."));
+	}
+
+	public void testCaretCompletion_aliasToMainHashNestedCallUsesResolvedEntryType() {
+		String base = "@main[]\n" +
+				"$MAIN:CONFIG[\n" +
+				"\t$.limits[\n" +
+				"\t\t$.items(1)\n" +
+				"\t]\n" +
+				"\t$.tariffs[^array::create[]]\n" +
+				"]\n" +
+				"$c[$MAIN:CONFIG]\n" +
+				"$t[^c.tariffs.select[;v]($v.id == 2)]\n" +
+				"%CARET%\n";
+		List<String> caretCompletions = getCompletions(
+				"main_hash_alias_nested_array_caret.p",
+				base.replace("%CARET%", "^c.tariffs.<caret>"));
+
+		assertTrue("^c.tariffs. должен видеть array method select, есть: " + caretCompletions,
+				caretCompletions.contains("select"));
+		assertFalse("^c.tariffs. не должен показывать hash method intersections, есть: " + caretCompletions,
+				caretCompletions.contains("intersections"));
+	}
+
 	public void testDollarCompletion_sqlInjectedIfReadChainBeforeWordOperatorAddsHashKey() {
 		List<String> completions = getCompletions(
 				"sql_injected_if_read_chain_before_word_operator.p",
@@ -13523,5 +14159,576 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertNotNull("У локального алиаса на $MAIN:sql должны быть методы queryService", elements);
 		List<String> names = Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
 		assertTrue("У ^oSql. должен быть метод table из queryService, есть: " + names, names.contains("table"));
+	}
+
+	public void testObjectMethodCompletionUsesBracesWhenResultCallUsesBraces() {
+		createParser3FileInDir("method_braces_completion/www/auto.p",
+				"@USE\n" +
+						"classes/Site.p\n" +
+						"classes/MySql.p\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$site[^Site::create[]]\n"
+		);
+		createParser3FileInDir("method_braces_completion/www/classes/Site.p",
+				"@CLASS\n" +
+						"Site\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.oSql[^MySql::create[]]\n" +
+						"$result[$self]\n"
+		);
+		createParser3FileInDir("method_braces_completion/www/classes/MySql.p",
+				"@CLASS\n" +
+						"MySql\n" +
+						"\n" +
+						"@create[]\n" +
+						"$result[$self]\n" +
+						"\n" +
+						"@plain[]\n" +
+						"$result[^hash::create[]]\n" +
+						"\n" +
+						"@table[query]\n" +
+						"$result[^table::sql{SELECT id, name FROM users}]\n"
+		);
+		createParser3FileInDir("method_braces_completion/www/page.p",
+				"@main[]\n" +
+						"^site.oSql.ta<caret>\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_braces_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("table");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Метод с $result[^...{...}] должен вставляться с {}: " + text, text.contains("^site.oSql.table{}"));
+		assertFalse("Метод с $result[^...{...}] не должен вставляться с []: " + text, text.contains("^site.oSql.table[]"));
+	}
+
+	public void testObjectMethodCompletionKeepsSquareBracketsWhenResultCallUsesSquareBrackets() {
+		createParser3FileInDir("method_square_completion/www/auto.p",
+				"@USE\n" +
+						"classes/Service.p\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$service[^Service::create[]]\n"
+		);
+		createParser3FileInDir("method_square_completion/www/classes/Service.p",
+				"@CLASS\n" +
+						"Service\n" +
+						"\n" +
+						"@create[]\n" +
+						"$result[$self]\n" +
+						"\n" +
+						"@plain[]\n" +
+						"$result[^hash::create[]]\n"
+		);
+		createParser3FileInDir("method_square_completion/www/page.p",
+				"@main[]\n" +
+						"^service.pla<caret>\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_square_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("plain");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Метод без $result[^...{...}] должен сохранить []: " + text, text.contains("^service.plain[]"));
+		assertFalse("Метод без $result[^...{...}] не должен вставляться с {}: " + text, text.contains("^service.plain{}"));
+	}
+
+	public void testObjectMethodCompletionUsesBracesForBaseMethodWithNestedSqlResult() {
+		createParser3FileInDir("method_base_braces_completion/www/auto.p",
+				"@USE\n" +
+						"classes/Site.p\n" +
+						"classes/MySql.p\n" +
+						"classes/Sql.p\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$site[^Site::create[]]\n"
+		);
+		createParser3FileInDir("method_base_braces_completion/www/classes/Site.p",
+				"@CLASS\n" +
+						"Site\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.oSql[^MySql::create[]]\n" +
+						"$result[$self]\n"
+		);
+		createParser3FileInDir("method_base_braces_completion/www/classes/MySql.p",
+				"@CLASS\n" +
+						"MySql\n" +
+						"\n" +
+						"@USE\n" +
+						"Sql.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Sql\n" +
+						"\n" +
+						"@create[]\n" +
+						"^BASE:create[]\n"
+		);
+		createParser3FileInDir("method_base_braces_completion/www/classes/Sql.p",
+				"@CLASS\n" +
+						"Sql\n" +
+						"\n" +
+						"@create[]\n" +
+						"$result[$self]\n" +
+						"\n" +
+						"@_getOptions[jQuery;sType;hSqlOption;hCacheOption]\n" +
+						"$result[\n" +
+						"\t$.sQuery[$jQuery]\n" +
+						"\t$.sType[$sType]\n" +
+						"]\n" +
+						"\n" +
+						"@_sql[hOption;jBody]\n" +
+						"$result[$jBody]\n" +
+						"\n" +
+						"@_measure[hOption;jBody]\n" +
+						"$result[$jBody]\n" +
+						"\n" +
+						"@table[jQuery;hSqlOption;hCacheOption][hOption]\n" +
+						"$hOption[^self._getOptions{$jQuery}[table;$hSqlOption;$hCacheOption]]\n" +
+						"^self._sql[$hOption]{^self._measure[$hOption]{$result[^table::sql{$hOption.sQuery}[$hSqlOption]]}}\n"
+		);
+		createParser3FileInDir("method_base_braces_completion/www/page.p",
+				"@main[]\n" +
+						"^site.oSql.ta<caret>\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_base_braces_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("table");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Метод базового класса с вложенным $result[^table::sql{...}] должен вставляться с {}: " + text,
+				text.contains("^site.oSql.table{}"));
+		assertFalse("Метод базового класса с вложенным $result[^table::sql{...}] не должен вставляться с []: " + text,
+				text.contains("^site.oSql.table[]"));
+	}
+
+	public void testObjectMethodCompletionKeepsBracesWhenDotTemplateHasSameName() {
+		withUserTemplates(List.of(createUserTemplate(
+				"table",
+				"Тестовый dot-шаблон с тем же именем",
+				".table[]"
+		)), () -> {
+			createParser3FileInDir("method_braces_template_collision/www/auto.p",
+					"@USE\n" +
+							"classes/Site.p\n" +
+							"classes/MySql.p\n" +
+							"classes/Sql.p\n" +
+							"\n" +
+							"@auto[]\n" +
+							"$site[^Site::create[]]\n"
+			);
+			createParser3FileInDir("method_braces_template_collision/www/classes/Site.p",
+					"@CLASS\n" +
+							"Site\n" +
+							"\n" +
+							"@create[]\n" +
+							"$self.oSql[^MySql::create[]]\n" +
+							"$result[$self]\n"
+			);
+			createParser3FileInDir("method_braces_template_collision/www/classes/MySql.p",
+					"@CLASS\n" +
+							"MySql\n" +
+							"\n" +
+							"@USE\n" +
+							"Sql.p\n" +
+							"\n" +
+							"@BASE\n" +
+							"Sql\n" +
+							"\n" +
+							"@create[]\n" +
+							"^BASE:create[]\n"
+			);
+			createParser3FileInDir("method_braces_template_collision/www/classes/Sql.p",
+					"@CLASS\n" +
+							"Sql\n" +
+							"\n" +
+							"@create[]\n" +
+							"$result[$self]\n" +
+							"\n" +
+							"@table[jQuery;hSqlOption;hCacheOption][hOption]\n" +
+							"$hOption[\n" +
+							"\t$.sQuery[$jQuery]\n" +
+							"\t$.sType[table]\n" +
+							"]\n" +
+							"^self._sql[$hOption]{^self._measure[$hOption]{$result[^table::sql{$hOption.sQuery}[$hSqlOption]]}}\n" +
+							"\n" +
+							"@_sql[hOption;jBody]\n" +
+							"$result[$jBody]\n" +
+							"\n" +
+							"@_measure[hOption;jBody]\n" +
+							"$result[$jBody]\n"
+			);
+			createParser3FileInDir("method_braces_template_collision/www/page.p",
+					"@main[]\n" +
+							"^site.oSql.ta<caret>\n"
+			);
+
+			VirtualFile vf = myFixture.findFileInTempDir("method_braces_template_collision/www/page.p");
+			myFixture.configureFromExistingVirtualFile(vf);
+
+			myFixture.complete(CompletionType.BASIC);
+			LookupElement[] elements = myFixture.getLookupElements();
+			assertNotNull("Должны быть варианты completion", elements);
+			List<String> names = Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList());
+			assertTrue("В completion должен быть метод/template table, есть: " + names, names.contains("table"));
+
+			selectCompletionByEnter("table");
+
+			String text = myFixture.getFile().getText();
+			assertTrue("Метод должен иметь приоритет над одноимённым dot-шаблоном и вставляться с {}: " + text,
+					text.contains("^site.oSql.table{}"));
+			assertFalse("Одноимённый dot-шаблон не должен подменять метод на []: " + text,
+					text.contains("^site.oSql.table[]"));
+		});
+	}
+
+	public void testObjectMethodCompletionCurrentItemInsertsBracesForBaseSqlTable() {
+		createParser3FileInDir("method_base_braces_current_item/www/auto.p",
+				"@USE\n" +
+						"classes/Site.p\n" +
+						"classes/MySql.p\n" +
+						"classes/Sql.p\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$site[^Site::create[]]\n"
+		);
+		createParser3FileInDir("method_base_braces_current_item/www/classes/Site.p",
+				"@CLASS\n" +
+						"Site\n" +
+						"\n" +
+						"@create[]\n" +
+						"$self.oSql[^MySql::create[]]\n" +
+						"$result[$self]\n"
+		);
+		createParser3FileInDir("method_base_braces_current_item/www/classes/MySql.p",
+				"@CLASS\n" +
+						"MySql\n" +
+						"\n" +
+						"@USE\n" +
+						"Sql.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Sql\n" +
+						"\n" +
+						"@create[]\n" +
+						"^BASE:create[]\n"
+		);
+		createParser3FileInDir("method_base_braces_current_item/www/classes/Sql.p",
+				"@CLASS\n" +
+						"Sql\n" +
+						"\n" +
+						"@create[]\n" +
+						"$result[$self]\n" +
+						"#end @create[]\n" +
+						"\n" +
+						"@table[jQuery;hSqlOption;hCacheOption][hOption]\n" +
+						"$hOption[^self._getOptions{$jQuery}[table;$hSqlOption;$hCacheOption]]\n" +
+						"^self._sql[$hOption]{^self._measure[$hOption]{$result[^table::sql{$hOption.sQuery}[$hSqlOption]]}}\n" +
+						"#end @table[]\n" +
+						"\n" +
+						"@hash[jQuery;hSqlOption;hCacheOption][hOption]\n" +
+						"$hOption[^self._getOptions{$jQuery}[hash;$hSqlOption;$hCacheOption]]\n" +
+						"^self._sql[$hOption]{^self._measure[$hOption]{$result[^hash::sql{$hOption.sQuery}[$hSqlOption]]}}\n" +
+						"#end @hash[]\n"
+		);
+		createParser3FileInDir("method_base_braces_current_item/www/page.p",
+				"@main[]\n" +
+						"^site.oSql.ta<caret>\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_base_braces_current_item/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть варианты completion", elements);
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Текущий lookup item должен быть первым элементом списка",
+				elements[0], myFixture.getLookup().getCurrentItem());
+		assertEquals("Первым должен быть метод table", "table", elements[0].getLookupString());
+		myFixture.finishLookup('\n');
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Enter по первому table должен вставить {}: " + text,
+				text.contains("^site.oSql.table{}"));
+		assertFalse("Enter по первому table не должен вставлять []: " + text,
+				text.contains("^site.oSql.table[]"));
+	}
+
+	public void testObjectMethodCompletionUsesBracesForBaseSqlTableThroughClassPropertyAlias() {
+		createParser3FileInDir("method_base_braces_property_alias/www/auto.p",
+				"@USE\n" +
+						"classes/site.p\n" +
+						"classes/MySql.p\n" +
+						"classes/Sql.p\n" +
+						"\n" +
+						"@auto[]\n" +
+						"$site[^site::create[]]\n"
+		);
+		createParser3FileInDir("method_base_braces_property_alias/www/classes/site.p",
+				"@CLASS\n" +
+						"site\n" +
+						"\n" +
+						"@create[setting][locals]\n" +
+						"$self.dbSQL[^MySql::create[$setting.connectString]]\n" +
+						"$self.db[$self.dbSQL]\n" +
+						"$result[$self]\n"
+		);
+		createParser3FileInDir("method_base_braces_property_alias/www/classes/MySql.p",
+				"@CLASS\n" +
+						"MySql\n" +
+						"\n" +
+						"@USE\n" +
+						"Sql.p\n" +
+						"\n" +
+						"@BASE\n" +
+						"Sql\n" +
+						"\n" +
+						"@create[connectString;options]\n" +
+						"^BASE:create[$connectString;$options]\n"
+		);
+		createParser3FileInDir("method_base_braces_property_alias/www/classes/Sql.p",
+				"@CLASS\n" +
+						"Sql\n" +
+						"\n" +
+						"@create[connectString;options]\n" +
+						"$result[$self]\n" +
+						"#end @create[]\n" +
+						"\n" +
+						"@table[query;sqlOptions;cacheOptions][options]\n" +
+						"$options[^self._getOptions{$query}[table;$sqlOptions;$cacheOptions]]\n" +
+						"^self._sql[$options]{^self._measure[$options]{$result[^table::sql{$options.query}[$sqlOptions]]}}\n" +
+						"#end @table[]\n" +
+						"\n" +
+						"@hash[query;sqlOptions;cacheOptions][options]\n" +
+						"$options[^self._getOptions{$query}[hash;$sqlOptions;$cacheOptions]]\n" +
+						"^self._sql[$options]{^self._measure[$options]{$result[^hash::sql{$options.query}[$sqlOptions]]}}\n" +
+						"#end @hash[]\n" +
+						"\n" +
+						"@_getOptions[query;type;sqlOptions;cacheOptions]\n" +
+						"$result[$.query[$query] $.type[$type]]\n" +
+						"\n" +
+						"@_sql[options;body]\n" +
+						"$result[$body]\n" +
+						"\n" +
+						"@_measure[options;body]\n" +
+						"$result[$body]\n"
+		);
+		createParser3FileInDir("method_base_braces_property_alias/www/page.p",
+				"@main[]\n" +
+						"^site.db.table[]\n" +
+						"^site.db.ta<caret>\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_base_braces_property_alias/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), vf, myFixture.getCaretOffset());
+		ru.artlebedev.parser3.index.P3ResolverContext resolverContext =
+				new ru.artlebedev.parser3.index.P3ResolverContext(
+						getProject(),
+						vf,
+						myFixture.getCaretOffset(),
+						scopeContext.getVariableSearchFiles(),
+						ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
+						ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.CALL
+				)
+						.withCompletionPrefix("ta")
+						.withRootCompletionShapeFastPath(true);
+		ru.artlebedev.parser3.index.P3ResolveResult resolvedSite =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).resolveChainResult(
+						"site",
+						resolverContext.withCompletionPrefix(""),
+						scopeContext.getClassSearchFiles(),
+						scopeContext.hasAutouse()
+				);
+		List<String> siteDebug = resolvedSite != null
+				? resolvedSite.completionItems.stream()
+				.map(element -> element.lookupName
+						+ ":"
+						+ element.kind
+						+ "/"
+						+ element.provenance.kind
+						+ "/"
+						+ element.shape.className)
+				.collect(Collectors.toList())
+				: Collections.emptyList();
+		assertNotNull("Resolver должен определить site перед nested completion", resolvedSite);
+		assertTrue("Resolver должен видеть class property db у site, class="
+						+ resolvedSite.currentShape.className
+						+ " provenance=" + resolvedSite.provenance.kind
+						+ "/" + resolvedSite.provenance.sourceExpression
+						+ " items=" + siteDebug,
+				siteDebug.stream().anyMatch(item -> item.startsWith("db:CLASS_PROPERTY/")));
+		ru.artlebedev.parser3.index.P3ResolveResult resolvedDb =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).resolveChainResult(
+						"site.db",
+						resolverContext,
+						scopeContext.getClassSearchFiles(),
+						scopeContext.hasAutouse()
+				);
+		List<String> resolverDebug = resolvedDb != null
+				? resolvedDb.completionItems.stream()
+				.map(element -> element.lookupName
+						+ ":"
+						+ element.kind
+						+ "/"
+						+ element.provenance.kind
+						+ "/"
+						+ element.provenance.sourceExpression)
+				.collect(Collectors.toList())
+				: Collections.emptyList();
+		List<String> resolverDiagnostics = resolvedDb != null
+				? resolvedDb.diagnostics.stream()
+				.map(diagnostic -> diagnostic.kind
+						+ ":"
+						+ diagnostic.message
+						+ ":"
+						+ (diagnostic.element != null
+						? diagnostic.element.kind + "/" + diagnostic.element.provenance.kind + "/" + diagnostic.element.shape.className
+						: diagnostic.segment != null
+						? diagnostic.segment.kind + "/" + diagnostic.segment.provenance.kind + "/" + diagnostic.segment.shape.className
+						: "null"))
+				.collect(Collectors.toList())
+				: Collections.emptyList();
+		assertNotNull("Resolver должен определить site.db перед UI completion", resolvedDb);
+		assertTrue("Resolver должен оставить method table через alias свойства класса, class="
+						+ resolvedDb.currentShape.className
+						+ " provenance=" + resolvedDb.provenance.kind
+						+ "/" + resolvedDb.provenance.sourceExpression
+						+ " items=" + resolverDebug
+						+ " diagnostics=" + resolverDiagnostics,
+				resolverDebug.stream().anyMatch(item -> item.startsWith("table:METHOD/")));
+
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Должны быть варианты completion", elements);
+		List<String> completionDebug = Arrays.stream(elements)
+				.map(element -> {
+					ru.artlebedev.parser3.index.P3ResolvedElement resolvedElement =
+							element.getUserData(P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY);
+					return element.getLookupString()
+							+ ":"
+							+ (resolvedElement != null
+							? resolvedElement.kind + "/" + resolvedElement.provenance.kind + "/"
+							+ resolvedElement.provenance.sourceExpression
+							: "no-source");
+				})
+				.collect(Collectors.toList());
+		if (myFixture.getLookup() != null) {
+			assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+			assertEquals("Текущий lookup item должен быть первым элементом списка",
+					elements[0], myFixture.getLookup().getCurrentItem());
+			assertEquals("Первым должен быть метод table", "table", elements[0].getLookupString());
+			myFixture.finishLookup('\n');
+		}
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Enter по table через alias свойства класса должен вставить {}, elements=" + completionDebug + ": " + text,
+				text.contains("^site.db.table[]\n^site.db.table{}"));
+		assertFalse("Enter по table через alias свойства класса не должен вставлять [] во второй вызов, elements=" + completionDebug + ": " + text,
+				text.contains("^site.db.table[]\n^site.db.table[]"));
+	}
+
+	public void testMainMethodCompletionUsesBracesWhenResultCallUsesBraces() {
+		createParser3FileInDir("method_main_braces_completion/www/page.p",
+				"@main[]\n" +
+						"^ren<caret>\n" +
+						"\n" +
+						"@render[]\n" +
+						"$result[^format{text}]\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_main_braces_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("render");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("MAIN-метод с $result[^method{...}] должен вставляться с {}: " + text, text.contains("^render{}"));
+		assertFalse("MAIN-метод с $result[^method{...}] не должен вставляться с []: " + text, text.contains("^render[]"));
+	}
+
+	public void testMainMethodCompletionUsesBracesWhenResultCallHasArgumentsBeforeBody() {
+		createParser3FileInDir("method_connect_braces_completion/www/page.p",
+				"@main[]\n" +
+						"^ser<caret>\n" +
+						"\n" +
+						"@server[commands]\n" +
+						"$result[^connect[$MAIN:SQL_CONNECTSTR]{^void:sql{set charset utf8} $commands}]\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_connect_braces_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("server");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("MAIN-метод с $result[^connect[...]{...}] должен вставляться с {}: " + text,
+				text.contains("^server{}"));
+		assertFalse("MAIN-метод с $result[^connect[...]{...}] не должен вставляться с []: " + text,
+				text.contains("^server[]"));
+	}
+
+	public void testMainMethodCompletionKeepsSquareBracketsWhenResultHashContainsNestedCurlySqlCall() {
+		createParser3FileInDir("method_nested_curly_result_hash_completion/www/api/mod.p",
+				"@mod_code_tags[]\n" +
+						"$result[\n" +
+						"\t$.ok(true)\n" +
+						"\t$.data[\n" +
+						"\t\t$.items[^array::sql{SELECT id, name FROM items ORDER BY id}]\n" +
+						"\t]\n" +
+						"]\n"
+		);
+		createParser3FileInDir("method_nested_curly_result_hash_completion/www/page.p",
+				"@main[]\n" +
+						"^use[api/mod.p]\n" +
+						"^mod_code_ta<caret>\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_nested_curly_result_hash_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("mod_code_tags");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Метод с hash-результатом и вложенным ^array::sql{...} должен вставляться с []: " + text,
+				text.contains("^mod_code_tags[]"));
+		assertFalse("Вложенный ^array::sql{...} внутри hash-результата не должен переключать метод на {}: " + text,
+				text.contains("^mod_code_tags{}"));
+	}
+
+	public void testMethodCompletionDoesNotUseParenthesesFromResultCall() {
+		createParser3FileInDir("method_parentheses_completion/www/page.p",
+				"@main[]\n" +
+						"^ren<caret>\n" +
+						"\n" +
+						"@render[]\n" +
+						"$result[^format(text)]\n"
+		);
+
+		VirtualFile vf = myFixture.findFileInTempDir("method_parentheses_completion/www/page.p");
+		myFixture.configureFromExistingVirtualFile(vf);
+
+		myFixture.complete(CompletionType.BASIC);
+		selectCompletionByEnter("render");
+
+		String text = myFixture.getFile().getText();
+		assertTrue("Метод с $result[^method(...)] должен остаться на []: " + text, text.contains("^render[]"));
+		assertFalse("Метод с $result[^method(...)] не должен вставляться с (): " + text, text.contains("^render()"));
 	}
 }

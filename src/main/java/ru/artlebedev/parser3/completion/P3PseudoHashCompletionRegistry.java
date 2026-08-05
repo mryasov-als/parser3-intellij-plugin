@@ -21,7 +21,6 @@ import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.settings.Parser3PseudoHashCompletionService;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.utils.Parser3ChainUtils;
-import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -47,9 +46,16 @@ public final class P3PseudoHashCompletionRegistry {
 	private static final boolean DEBUG_PERF = false;
 	private static final String CONFIG_RESOURCE_PATH = "ru/artlebedev/parser3/completion/pseudo-hash-completion.json";
 	private static final String ANY_CLASS = "*";
+	private static final int USER_DATA_CACHE_LIMIT = 1;
 
 	private static volatile RegistryData cachedBuiltinData;
-	private static final Map<String, RegistryData> userDataCache = new LinkedHashMap<>();
+	private static final Map<String, RegistryData> userDataCache =
+			new LinkedHashMap<>(USER_DATA_CACHE_LIMIT, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, RegistryData> eldest) {
+					return size() > USER_DATA_CACHE_LIMIT;
+				}
+			};
 
 	private P3PseudoHashCompletionRegistry() {
 	}
@@ -475,7 +481,9 @@ public final class P3PseudoHashCompletionRegistry {
 			@NotNull VirtualFile currentFile,
 			int cursorOffset
 	) {
-		return new P3ScopeContext(project, currentFile, cursorOffset).getVariableSearchFiles();
+		return P3VariableIndex.getInstance(project)
+				.getScopeContextForCompletion(currentFile, cursorOffset)
+				.getVariableSearchFiles();
 	}
 
 	private static @NotNull List<String> splitPath(@NotNull String path) {

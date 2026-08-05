@@ -6,6 +6,11 @@ import ru.artlebedev.parser3.Parser3FileType;
 import ru.artlebedev.parser3.Parser3Language;
 
 public class Parser3PsiUtils {
+	public static boolean isParser3ContextElement(PsiElement element) {
+		if (element == null) return false;
+		return isParser3File(element.getContainingFile());
+	}
+
 	public static boolean isParser3File(PsiFile file) {
 		if (file == null) return false;
 		if (file.getFileType() instanceof Parser3FileType) return true;

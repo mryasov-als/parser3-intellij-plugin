@@ -6,8 +6,6 @@ import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.fileEditor.OpenFileDescriptor;
 import com.intellij.openapi.vfs.VirtualFile;
-import com.intellij.platform.backend.navigation.NavigationRequest;
-import com.intellij.platform.backend.navigation.NavigationRequests;
 import com.intellij.pom.Navigatable;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
@@ -348,11 +346,6 @@ final class P3NavigationTargets {
 				return;
 			}
 			new OpenFileDescriptor(target.getProject(), file, offset).navigate(requestFocus);
-		}
-
-		@Override
-		public NavigationRequest navigationRequest() {
-			return NavigationRequests.getInstance().rawNavigationRequest(this);
 		}
 
 		private boolean tryNavigateWithoutScrollJumpOnEdt() {
