@@ -195,6 +195,9 @@ public final class P3VariableMethodCompletionContributor {
 			typedPrefix = delayedTypedPrefix;
 			result = result.withPrefixMatcher(delayedTypedPrefix);
 		}
+		if (typedPrefix.isEmpty()) {
+			result.restartCompletionOnPrefixChange(com.intellij.patterns.StandardPatterns.string().withLength(1));
+		}
 		varIndex.registerChainCompletionPrefix(currentFile, resolveOffset, cursorOffset);
 
 		String className = null;
@@ -217,7 +220,8 @@ public final class P3VariableMethodCompletionContributor {
 				normalizedVarKey,
 				currentFile,
 				resolveOffset,
-				lookupMode
+				lookupMode,
+				typedPrefix
 		);
 		P3CompletionPerfLog.logSlow("P3VariableDotStage", fastPathStart,
 				"stage=fastPath varKey=" + varKey
@@ -379,17 +383,15 @@ public final class P3VariableMethodCompletionContributor {
 							+ " file=" + currentFile.getName()
 							+ " offset=" + resolveOffset);
 
-			if ("table".equals(className)) {
+			if (!tableColumnElements.isEmpty()) {
 				if (DEBUG) System.out.println("[completeVariableDot] table columns for varKey=" + varKey + ": " + cols);
-				if (!tableColumnElements.isEmpty()) {
-					long tableColumnsStart = P3CompletionPerfLog.now();
-					addResolvedTableColumns(tableColumnElements, columnShape, result, caretDot, closingSuffix);
-					P3CompletionPerfLog.logSlow("P3VariableDotStage", tableColumnsStart,
-							"stage=addTableColumns varKey=" + varKey
-									+ " columns=" + tableColumnElements.size()
-									+ " file=" + currentFile.getName()
-									+ " offset=" + resolveOffset);
-				}
+				long tableColumnsStart = P3CompletionPerfLog.now();
+				addResolvedTableColumns(tableColumnElements, columnShape, result, caretDot, closingSuffix);
+				P3CompletionPerfLog.logSlow("P3VariableDotStage", tableColumnsStart,
+						"stage=addTableColumns varKey=" + varKey
+								+ " columns=" + tableColumnElements.size()
+								+ " file=" + currentFile.getName()
+								+ " offset=" + resolveOffset);
 			}
 
 			if (!hashElements.isEmpty()) {
@@ -492,7 +494,8 @@ public final class P3VariableMethodCompletionContributor {
 			@NotNull String normalizedVarKey,
 			@NotNull VirtualFile currentFile,
 			int resolveOffset,
-			@NotNull ru.artlebedev.parser3.index.P3ResolverContext.LookupMode lookupMode
+			@NotNull ru.artlebedev.parser3.index.P3ResolverContext.LookupMode lookupMode,
+			@NotNull String typedPrefix
 	) {
 		long fastStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		ru.artlebedev.parser3.index.P3ResolverContext fastContext =
@@ -504,8 +507,8 @@ public final class P3VariableMethodCompletionContributor {
 						ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
 						lookupMode,
 						false
-				).withRootCompletionShapeFastPath(true);
-		P3ResolveResult shapeResult = varIndex.resolveChainResult(normalizedVarKey, fastContext);
+				).withRootCompletionShapeFastPath(true).withCompletionPrefix(typedPrefix);
+		P3ResolveResult shapeResult = varIndex.resolveChainResult(normalizedVarKey, fastContext.withClassOnly(true));
 		if (!canTryBuiltinVariableDotFastPath(shapeResult)) {
 			if (DEBUG_PERF) {
 				System.out.println("[VarMethodCompl.PERF] completeVariableDot builtinFastPath skip: "
@@ -2271,12 +2274,11 @@ public final class P3VariableMethodCompletionContributor {
 	}
 
 	private static boolean hasNestedCompletionKeysForDot(@NotNull ru.artlebedev.parser3.index.P3HashEntry info) {
-		return hasNestedCompletionKeysForDot(info.nestedKeys, info.syntheticReadChain);
+		return hasNestedCompletionKeysForDot(info.nestedKeys);
 	}
 
 	private static boolean hasNestedCompletionKeysForDot(
-			@Nullable java.util.Map<String, ru.artlebedev.parser3.index.P3HashEntry> nestedKeys,
-			boolean parentSyntheticReadChain
+			@Nullable java.util.Map<String, ru.artlebedev.parser3.index.P3HashEntry> nestedKeys
 	) {
 		if (nestedKeys == null || nestedKeys.isEmpty()) return false;
 		for (java.util.Map.Entry<String, ru.artlebedev.parser3.index.P3HashEntry> entry : nestedKeys.entrySet()) {
@@ -2284,9 +2286,6 @@ public final class P3VariableMethodCompletionContributor {
 				continue;
 			}
 			if (!"*".equals(entry.getKey())) {
-				return true;
-			}
-			if (parentSyntheticReadChain && nestedKeys.size() == 1 && entry.getValue().syntheticReadChain) {
 				return true;
 			}
 			if (isStructuredWildcardEntryForDot(entry.getValue())) {
@@ -2299,7 +2298,7 @@ public final class P3VariableMethodCompletionContributor {
 	private static boolean isStructuredWildcardEntryForDot(@NotNull ru.artlebedev.parser3.index.P3HashEntry entry) {
 		if (entry.columns != null && !entry.columns.isEmpty()) return true;
 		if (entry.columnShape != null && !entry.columnShape.isEmpty()) return true;
-		if (hasNestedCompletionKeysForDot(entry.nestedKeys, entry.syntheticReadChain)) return true;
+		if (hasNestedCompletionKeysForDot(entry.nestedKeys)) return true;
 		if ("table".equals(entry.className)) return true;
 		return !"hash".equals(entry.className)
 				&& !ru.artlebedev.parser3.index.P3VariableFileIndex.UNKNOWN_TYPE.equals(entry.className)

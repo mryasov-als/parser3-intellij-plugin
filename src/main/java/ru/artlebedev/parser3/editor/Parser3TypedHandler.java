@@ -32,8 +32,6 @@ import java.util.Collections;
 
 public final class Parser3TypedHandler extends TypedHandlerDelegate {
 
-	private static final int MAX_HTML_CSS_AUTO_POPUP_LOOKBACK = 65536;
-
 	private static final Key<HtmlIndentRestoreContext> HTML_INDENT_RESTORE_CONTEXT_KEY = Key.create("parser3.html.indent.restore.context");
 
 	private static final class HtmlIndentRestoreContext {
@@ -303,11 +301,10 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 			}
 			String languageId = injectedFile.getLanguage().getID();
 			if ("CSS".equalsIgnoreCase(languageId)) {
-				return isFirstCssIdentifierCharacter(injectedText, injectedOffset);
+				return P3CompletionUtils.isFirstCssIdentifierCharacter(injectedText, injectedOffset);
 			}
 			if ("HTML".equalsIgnoreCase(languageId)) {
-				return isFirstHtmlIdentifierCharacter(injectedText, injectedOffset)
-						&& isInsideHtmlTag(injectedText, injectedOffset);
+				return P3CompletionUtils.isHtmlAutoPopupContext(injectedText, injectedOffset);
 			}
 			return false;
 		}
@@ -317,88 +314,10 @@ public final class Parser3TypedHandler extends TypedHandlerDelegate {
 		CharSequence hostText = document.getCharsSequence();
 		int hostOffset = clampOffset(hostText, editor.getCaretModel().getOffset());
 
-		if (isFirstHtmlIdentifierCharacter(hostText, hostOffset)
-				&& isInsideHtmlTag(hostText, hostOffset)) {
+		if (P3CompletionUtils.isHtmlAutoPopupContext(hostText, hostOffset)) {
 			return true;
 		}
-		return isFirstCssIdentifierCharacter(hostText, hostOffset)
-				&& isInsideStyleBlock(hostText, hostOffset);
-	}
-
-	private static boolean isFirstHtmlIdentifierCharacter(@NotNull CharSequence text, int offset) {
-		int typedOffset = offset - 1;
-		if (typedOffset < 0 || typedOffset >= text.length()) {
-			return false;
-		}
-		return typedOffset == 0 || !isHtmlTagNameCharacter(text.charAt(typedOffset - 1));
-	}
-
-	private static boolean isInsideHtmlTag(@NotNull CharSequence text, int offset) {
-		int start = Math.max(0, offset - MAX_HTML_CSS_AUTO_POPUP_LOOKBACK);
-		char quote = 0;
-		for (int i = Math.min(offset - 2, text.length() - 1); i >= start; i--) {
-			char c = text.charAt(i);
-			if (quote != 0) {
-				if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) {
-					quote = 0;
-				}
-			} else if (c == '\'' || c == '"') {
-				quote = c;
-			} else if (c == '>') {
-				return false;
-			} else if (c == '<') {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private static boolean isHtmlTagNameCharacter(char c) {
-		return Character.isLetterOrDigit(c) || c == '-' || c == ':';
-	}
-
-	private static boolean isFirstCssIdentifierCharacter(@NotNull CharSequence text, int offset) {
-		int typedOffset = offset - 1;
-		if (typedOffset < 0 || typedOffset >= text.length()) {
-			return false;
-		}
-		if (typedOffset == 0) {
-			return true;
-		}
-		char previous = text.charAt(typedOffset - 1);
-		return !Character.isLetterOrDigit(previous) && previous != '_' && previous != '-';
-	}
-
-	private static boolean isInsideStyleBlock(@NotNull CharSequence text, int offset) {
-		int start = Math.max(0, offset - MAX_HTML_CSS_AUTO_POPUP_LOOKBACK);
-		for (int i = Math.min(offset - 1, text.length() - 1); i >= start; i--) {
-			if (text.charAt(i) != '<') {
-				continue;
-			}
-			if (regionMatchesIgnoreCase(text, i, "</style")) {
-				return false;
-			}
-			if (regionMatchesIgnoreCase(text, i, "<style")) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private static boolean regionMatchesIgnoreCase(
-			@NotNull CharSequence text,
-			int offset,
-			@NotNull String expected
-	) {
-		if (offset < 0 || offset + expected.length() > text.length()) {
-			return false;
-		}
-		for (int i = 0; i < expected.length(); i++) {
-			if (Character.toLowerCase(text.charAt(offset + i)) != expected.charAt(i)) {
-				return false;
-			}
-		}
-		return true;
+		return P3CompletionUtils.isCssAutoPopupContext(hostText, hostOffset);
 	}
 
 	private static boolean shouldScheduleSqlInjectedAutoPopup(char typedChar, @NotNull Editor editor, @NotNull PsiFile file) {

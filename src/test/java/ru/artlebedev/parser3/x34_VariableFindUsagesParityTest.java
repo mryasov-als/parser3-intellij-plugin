@@ -6,6 +6,7 @@ import com.intellij.find.findUsages.FindUsagesOptions;
 import com.intellij.find.actions.ResolverKt;
 import com.intellij.find.actions.TargetVariant;
 import com.intellij.ide.DataManager;
+import com.intellij.ide.util.DefaultPsiElementCellRenderer;
 import com.intellij.openapi.actionSystem.DataContext;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.command.WriteCommandAction;
@@ -970,6 +971,38 @@ public final class x34_VariableFindUsagesParityTest extends Parser3TestCase {
 		);
 	}
 
+	public void testVariableAndMethodIndexesShareOneParseInEitherOrder() {
+		String content = "@build[][locals]\n$result[$.child[$.title[value]]]\n"
+				+ "@main[][locals]\n$data[^build[]]\n$data.child.title\n";
+		VirtualFile file = createParser3FileInDir("www/shared_analysis.p", content);
+		var variables = new ru.artlebedev.parser3.index.P3VariableFileIndex();
+		var methods = new ru.artlebedev.parser3.index.P3MethodFileIndex();
+		ru.artlebedev.parser3.completion.P3CompletionPerfLog.setTestMetricsEnabled(true);
+		try {
+			for (boolean methodsFirst : new boolean[]{false, true}) {
+				CountingFileContent input = new CountingFileContent(file, content);
+				ru.artlebedev.parser3.completion.P3CompletionPerfLog.resetMetrics();
+				java.util.Map<String, java.util.List<ru.artlebedev.parser3.index.P3VariableFileIndex.VariableRecord>> variableData;
+				java.util.Map<String, java.util.List<ru.artlebedev.parser3.index.P3MethodFileIndex.MethodInfo>> methodData;
+				if (methodsFirst) {
+					methodData = methods.getIndexer().map(input);
+					variableData = variables.getIndexer().map(input);
+				} else {
+					variableData = variables.getIndexer().map(input);
+					methodData = methods.getIndexer().map(input);
+				}
+				assertTrue(variableData.containsKey("data"));
+				assertNotNull(methodData.get("build").get(0).inferredResult);
+				assertTrue(methodData.get("build").get(0).inferredResult.hashKeys.containsKey("child"));
+				assertEquals("Индексы переменных и методов должны разбирать операции один раз",
+						1L, (long) ru.artlebedev.parser3.completion.P3CompletionPerfLog.snapshotMetrics()
+								.getOrDefault("stage.P3VariableParser.parseOperations.calls", 0L));
+			}
+		} finally {
+			ru.artlebedev.parser3.completion.P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+	}
+
 	public void testOperationIndexMarksAssignmentsInsideExplicitLocalsMethod() {
 		String content =
 				"@local[][locals]\n"
@@ -1495,6 +1528,34 @@ public final class x34_VariableFindUsagesParityTest extends Parser3TestCase {
 
 		assertGotoDeclarationOffsets(firstParameterOffset, List.of(firstReadOffset));
 		assertGotoDeclarationOffsets(secondParameterOffset, List.of(secondReadOffset));
+	}
+
+	public void testCtrlClickOnAutouseParameterShowsNamesOfBracedUsages() throws Exception {
+		setDocumentRoot("www");
+		String content = """
+				@autouse[className][locals]
+				$dir[../lib]
+				^if(-f '$dir/site/${className}.p'){
+					^use[$dir/site/${className}.p]
+				}(-f '$dir/${className}.p'){
+					^use[$dir/${className}.p]
+				}(-f '$dir/shared/${className}.p'){
+					^use[$dir/shared/${className}.p]
+				}
+				""";
+		VirtualFile file = createParser3FileInDir("www/auto.p", content);
+		waitForIndexes();
+		myFixture.configureFromExistingVirtualFile(file);
+
+		assertCtrlClickPopupRows(
+				content.indexOf("className") + 5,
+				"className (auto.p:3)",
+				"className (auto.p:4)",
+				"className (auto.p:5)",
+				"className (auto.p:6)",
+				"className (auto.p:7)",
+				"className (auto.p:8)"
+		);
 	}
 
 	public void testCtrlClickOnIteratorParameterNavigatesToBoundVariableReads() {
@@ -2121,6 +2182,87 @@ public final class x34_VariableFindUsagesParityTest extends Parser3TestCase {
 						content.lastIndexOf("$var") + 1
 				)
 		);
+	}
+
+	public void testCtrlClickOnAssignmentShowsFileAndLineForUsages() throws Exception {
+		setDocumentRoot("www");
+		setMethodCompletionMode(Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		String assignment = "@main[]\n$shared[value]\n";
+		VirtualFile file = createParser3FileInDir("www/auto.p",
+				assignment + "$first[$shared]\n$shared\n");
+		createParser3FileInDir("www/pages/view.p", "@main[]\n^use[/auto.p]\n$copy[$shared]\n");
+		waitForIndexes();
+		myFixture.configureFromExistingVirtualFile(file);
+
+		Document document = myFixture.getEditor().getDocument();
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.insertString(assignment.length(), "\n\n"));
+		PsiDocumentManager.getInstance(getProject()).commitDocument(document);
+		assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document));
+
+		int offset = assignment.indexOf("$shared") + 1;
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(getProject(), myFixture.getEditor(), offset);
+		assertNotNull(targets);
+		assertEquals(3, targets.length);
+		DefaultPsiElementCellRenderer renderer = new DefaultPsiElementCellRenderer();
+		List<String> locations = new ArrayList<>(targets.length);
+		for (PsiElement target : targets) {
+			locations.add(renderer.getContainerText(target, renderer.getElementText(target)));
+		}
+		assertSameElements(locations, "auto.p:5", "auto.p:6", "pages/view.p:3");
+	}
+
+	public void testCtrlClickOnObjectAssignmentShowsMethodNamesAndLocations() throws Exception {
+		setDocumentRoot("www");
+		setMethodCompletionMode(Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		createParser3FileInDir("www/lib/catalog.p", """
+				@CLASS
+				Catalog
+
+				@create[]
+
+				@getTitle[id][locals]
+				$result[title]
+
+				@getDetails[id][locals]
+				$result[details]
+				""");
+		String content = """
+				@USE
+				/lib/catalog.p
+
+				@main[]
+				$catalog[^Catalog::create[]]
+				^catalog.getTitle[1]
+				""";
+		VirtualFile file = createParser3FileInDir("www/auto.p", content);
+		createParser3FileInDir("www/pages/view.p", """
+				@main[]
+				^use[/auto.p]
+				^catalog.getDetails[2]
+				""");
+		waitForIndexes();
+		myFixture.configureFromExistingVirtualFile(file);
+
+		assertCtrlClickPopupRows(
+				content.indexOf("$catalog[") + 1,
+				"catalog.getTitle (auto.p:6)",
+				"catalog.getDetails (pages/view.p:3)"
+		);
+	}
+
+	private void assertCtrlClickPopupRows(int offset, String... expectedRows) {
+		myFixture.getEditor().getCaretModel().moveToOffset(offset);
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), offset);
+		assertNotNull(targets);
+		assertEquals(expectedRows.length, targets.length);
+		DefaultPsiElementCellRenderer renderer = new DefaultPsiElementCellRenderer();
+		List<String> actualRows = new ArrayList<>(targets.length);
+		for (PsiElement target : targets) {
+			String name = renderer.getElementText(target);
+			actualRows.add(name + " (" + renderer.getContainerText(target, name) + ")");
+		}
+		assertSameElements(actualRows, expectedRows);
 	}
 
 	public void testCtrlClickOnAssignmentKeepsMainAliasIdentity() {

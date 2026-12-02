@@ -3,6 +3,7 @@ package ru.artlebedev.parser3.completion;
 import com.intellij.codeInsight.AutoPopupController;
 import com.intellij.codeInsight.completion.*;
 import com.intellij.codeInsight.lookup.AutoCompletionPolicy;
+import com.intellij.codeInsight.lookup.LookupElement;
 import com.intellij.codeInsight.lookup.LookupElementBuilder;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
@@ -38,7 +39,6 @@ import java.util.*;
  * restartCompletionOnPrefixChange(contains(":")) обеспечивает переход между этапами.
  */
 public final class P3ClassCompletionContributor extends CompletionContributor {
-
 	public P3ClassCompletionContributor() {
 		extend(
 				CompletionType.BASIC,
@@ -355,31 +355,55 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 				.getScopeContextForCompletion(virtualFile, offset);
 		CompletionResultSet resultWithPrefix = result.withPrefixMatcher(typedText);
 
-		// Добавляем только имена классов (без методов)
-		if (scopeContext.isAllMethodsMode() || scopeContext.hasAutouse()) {
-			addAllClassNamesOnly(
-					resultWithPrefix,
-					project,
-					typedText,
-					virtualFile,
-					scopeContext.getClassSearchFiles());
-		} else {
-			addClassNamesFromFilesOnly(resultWithPrefix, project, scopeContext.getClassSearchFiles(), virtualFile, typedText);
-		}
+		addVisibleClassNamesOnly(
+				resultWithPrefix,
+				project,
+				typedText,
+				virtualFile,
+				scopeContext,
+				false);
 
 		// Перезапуск completion при вводе ":" — переход к показу методов
 		result.restartCompletionOnPrefixChange(StandardPatterns.string().contains(":"));
 	}
 
-	/**
-	 * Добавляет только имена классов из индекса (режим ALL_METHODS / @autouse).
-	 */
-	private void addAllClassNamesOnly(
+	static void addVisibleClassNamesOnly(
 			@NotNull CompletionResultSet result,
 			@NotNull Project project,
 			@NotNull String typedText,
 			@NotNull VirtualFile currentFile,
-			@NotNull List<VirtualFile> classSearchFiles
+			@NotNull P3ScopeContext scopeContext,
+			boolean staticPropertyReceiver
+	) {
+		if (scopeContext.isAllMethodsMode() || scopeContext.hasAutouse()) {
+			addAllClassNamesOnly(
+					result,
+					project,
+					typedText,
+					currentFile,
+					scopeContext.getClassSearchFiles(),
+					staticPropertyReceiver);
+			return;
+		}
+		addClassNamesFromFilesOnly(
+				result,
+				project,
+				scopeContext.getClassSearchFiles(),
+				currentFile,
+				typedText,
+				staticPropertyReceiver);
+	}
+
+	/**
+	 * Добавляет только имена классов из индекса (режим ALL_METHODS / @autouse).
+	 */
+	private static void addAllClassNamesOnly(
+			@NotNull CompletionResultSet result,
+			@NotNull Project project,
+			@NotNull String typedText,
+			@NotNull VirtualFile currentFile,
+			@NotNull List<VirtualFile> classSearchFiles,
+			boolean staticPropertyReceiver
 	) {
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 
@@ -402,19 +426,21 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 					className,
 					classIndex.createDeclaration(descriptor),
 					project,
-					currentFile);
+					currentFile,
+					staticPropertyReceiver);
 		}
 	}
 
 	/**
 	 * Добавляет только имена классов из видимых файлов (режим USE_ONLY).
 	 */
-	private void addClassNamesFromFilesOnly(
+	private static void addClassNamesFromFilesOnly(
 			@NotNull CompletionResultSet result,
 			@NotNull Project project,
 			@NotNull List<VirtualFile> visibleFiles,
 			@org.jetbrains.annotations.Nullable VirtualFile currentFile,
-			@NotNull String typedText
+			@NotNull String typedText,
+			boolean staticPropertyReceiver
 	) {
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 		Set<String> addedClasses = new HashSet<>();
@@ -435,7 +461,8 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 					className,
 					classIndex.createDeclaration(descriptor),
 					project,
-					currentFile);
+					currentFile,
+					staticPropertyReceiver);
 		}
 	}
 
@@ -454,14 +481,15 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 
 	/**
 	 * Добавляет один элемент с именем класса.
-	 * InsertHandler: вставляет "ClassName:" и открывает popup с методами.
+	 * InsertHandler вставляет "ClassName:" и открывает popup с методами.
 	 */
-	private void addClassNameElement(
+	private static void addClassNameElement(
 			@NotNull CompletionResultSet result,
 			@NotNull String className,
 			@NotNull P3ClassDeclaration classDecl,
 			@NotNull Project project,
-			@org.jetbrains.annotations.Nullable VirtualFile currentFile
+			@org.jetbrains.annotations.Nullable VirtualFile currentFile,
+			boolean staticPropertyReceiver
 	) {
 		String formattedPath = ru.artlebedev.parser3.utils.Parser3PathFormatter.formatFilePathForUI(
 				classDecl.getFile(), project, currentFile);
@@ -482,11 +510,12 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 			}
 		}
 
-		LookupElementBuilder element = LookupElementBuilder.create(className)
+		String lookupText = staticPropertyReceiver ? className + ":" : className;
+		LookupElementBuilder element = LookupElementBuilder.create(lookupText)
 				.withLookupString(className)
-				.withIcon(Parser3Icons.FileMethod)
+				.withIcon(staticPropertyReceiver ? Parser3Icons.FileVariable : Parser3Icons.FileMethod)
 				.withTypeText(formattedPath, true)
-				.withPresentableText(className)
+				.withPresentableText(lookupText)
 				.withTailText(shown > 0 ? " " + tailText : null, true)
 				.withInsertHandler((ctx, item) -> {
 					com.intellij.openapi.editor.Document doc = ctx.getDocument();
@@ -497,15 +526,23 @@ public final class P3ClassCompletionContributor extends CompletionContributor {
 					if (endOff > tailOff) {
 						doc.deleteString(tailOff, endOff);
 					}
-					// Вставляем ":"
-					doc.insertString(tailOff, ":");
-					ctx.getEditor().getCaretModel().moveToOffset(tailOff + 1);
+					// Вставляем ":", если lookup item ещё не добавил его сам.
+					CharSequence currentText = doc.getCharsSequence();
+					if (tailOff == 0 || currentText.charAt(tailOff - 1) != ':') {
+						doc.insertString(tailOff, ":");
+						tailOff++;
+					}
+					ctx.getEditor().getCaretModel().moveToOffset(tailOff);
 					// Открываем popup с методами
 					AutoPopupController.getInstance(ctx.getProject())
 							.scheduleAutoPopup(ctx.getEditor());
 				});
 
-		result.addElement(element.withAutoCompletionPolicy(AutoCompletionPolicy.NEVER_AUTOCOMPLETE));
+		LookupElement completionElement = element.withAutoCompletionPolicy(
+				AutoCompletionPolicy.NEVER_AUTOCOMPLETE);
+		result.addElement(staticPropertyReceiver
+				? PrioritizedLookupElement.withPriority(completionElement, 75)
+				: completionElement);
 	}
 
 	/**

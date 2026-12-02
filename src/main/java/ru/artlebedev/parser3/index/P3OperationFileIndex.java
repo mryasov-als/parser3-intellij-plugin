@@ -455,7 +455,7 @@ public final class P3OperationFileIndex extends FileBasedIndexExtension<String, 
 
 	@Override
 	public int getVersion() {
-		return 19; // v19: индексируются вид и границы implicit binding
+		return 21; // v21: value-shape не считает вложенный ; после сырой закрывающей скобки массивом
 	}
 
 	@Override

@@ -19,6 +19,7 @@ import com.intellij.openapi.vfs.newvfs.events.VFileEvent;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.index.P3UseFileIndex;
+import ru.artlebedev.parser3.index.P3MethodFileIndex;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.use.P3UseResolver;
 import ru.artlebedev.parser3.utils.Parser3ClassUtils;
@@ -62,6 +63,13 @@ public final class P3ScopeSnapshotCache implements Disposable {
 	private final @NotNull Object cacheLock = new Object();
 	private final @NotNull Map<VirtualFile, FileStructureState> structures =
 			new LinkedHashMap<>(128, 0.75f, true);
+	private final @NotNull Map<VirtualFile, UseInfosSnapshot> useInfosSnapshots =
+			new LinkedHashMap<>(128, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<VirtualFile, UseInfosSnapshot> eldest) {
+					return size() > STRUCTURE_CACHE_LIMIT;
+				}
+			};
 	private final @NotNull AtomicLong structureGenerationSequence = new AtomicLong();
 	private final @NotNull Map<VirtualFile, Long> reverseDependencyGenerations = new LinkedHashMap<>();
 	private final @NotNull Map<VirtualFile, Set<VirtualFile>> reverseTargetsByCaller = new LinkedHashMap<>();
@@ -121,6 +129,7 @@ public final class P3ScopeSnapshotCache implements Disposable {
 	public void dispose() {
 		synchronized (cacheLock) {
 			structures.clear();
+			useInfosSnapshots.clear();
 			reverseDependencyGenerations.clear();
 			reverseTargetsByCaller.clear();
 			reverseCallersByTarget.clear();
@@ -286,6 +295,77 @@ public final class P3ScopeSnapshotCache implements Disposable {
 				stableKey,
 				structure.segmentAt(cursorOffset),
 				getReverseDependencyGeneration(file));
+	}
+
+	@NotNull List<ClassMethodCall> getClassMethodCalls(@NotNull VirtualFile file) {
+		long visibilityGeneration = P3VisibilityService.getInstance(project).getVisibilityGeneration(file);
+		FileStructureState structure = ensureStructure(file, visibilityGeneration);
+		synchronized (cacheLock) {
+			if (structures.get(file) != structure || documentChangesInProgress.containsKey(file)) {
+				throw new ProcessCanceledException();
+			}
+			P3CompletionPerfLog.recordCache("scopeClassMethodCalls", "hit");
+			if (structure.offsetTracker.getRevision() == 0L) return structure.classMethodCalls;
+			List<ClassMethodCall> result = new ArrayList<>(structure.classMethodCalls.size());
+			for (ClassMethodCall call : structure.classMethodCalls) {
+				result.add(new ClassMethodCall(call.className(), structure.offsetTracker.toCurrentOffset(call.offset(), 0L)));
+			}
+			return List.copyOf(result);
+		}
+	}
+
+	record ClassMethodCall(@NotNull String className, int offset) {
+	}
+
+	/** Переиспользует готовую структуру или разбирает только USE, без остальных фактов файла. */
+	public @NotNull List<P3UseFileIndex.UseInfo> getActiveUseInfos(@NotNull VirtualFile file) {
+		long visibilityGeneration = P3VisibilityService.getInstance(project).getVisibilityGeneration(file);
+		synchronized (cacheLock) {
+			if (documentChangesInProgress.containsKey(file)) throw new ProcessCanceledException();
+			FileStructureState structure = structures.get(file);
+			if (structure != null && structure.visibilityGeneration == visibilityGeneration) {
+				P3CompletionPerfLog.recordCache("scopeUseInfos", "structureHit");
+				if (structure.offsetTracker.getRevision() == 0L) return structure.activeUseInfos;
+				return structure.activeUseInfos.stream().map(info -> new P3UseFileIndex.UseInfo(
+						info.fullPath, structure.offsetTracker.toCurrentOffset(info.offset, 0L),
+						info.inComment, info.replace, info.main)).toList();
+			}
+			UseInfosSnapshot cached = useInfosSnapshots.get(file);
+			if (cached != null && cached.isCurrent(file)) {
+				P3CompletionPerfLog.recordCache("scopeUseInfos", "hit");
+				return cached.infos;
+			}
+		}
+		FileContentSnapshot content = captureFileContent(file);
+		List<P3UseFileIndex.UseInfo> infos = List.copyOf(P3UseFileIndex.parseUseInfosFromText(content.text, true));
+		P3CompletionPerfLog.recordParsedChars("scopeUseInfos", content.text.length());
+		synchronized (cacheLock) {
+			if (documentChangesInProgress.containsKey(file) || !content.isCurrent(file)) {
+				throw new ProcessCanceledException();
+			}
+			useInfosSnapshots.put(file, new UseInfosSnapshot(
+					content.fromDocument, content.documentStamp, content.fileStamp, infos));
+		}
+		P3CompletionPerfLog.recordCache("scopeUseInfos", "miss");
+		return infos;
+	}
+
+	private record UseInfosSnapshot(boolean fromDocument, long documentStamp, long fileStamp,
+			@NotNull List<P3UseFileIndex.UseInfo> infos) {
+		private boolean isCurrent(@NotNull VirtualFile file) {
+			return isFileContentCurrent(file, fromDocument, documentStamp, fileStamp);
+		}
+	}
+
+	public @NotNull Set<String> getTopLevelMethodNames(@NotNull VirtualFile file) {
+		long visibilityGeneration = P3VisibilityService.getInstance(project).getVisibilityGeneration(file);
+		FileStructureState structure = ensureStructure(file, visibilityGeneration);
+		synchronized (cacheLock) {
+			if (structures.get(file) != structure || documentChangesInProgress.containsKey(file)) {
+				throw new ProcessCanceledException();
+			}
+			return structure.topLevelMethodNames;
+		}
 	}
 
 	public static final class GenerationToken {
@@ -477,12 +557,12 @@ public final class P3ScopeSnapshotCache implements Disposable {
 	}
 
 	private boolean shouldTrackDocumentChange(@NotNull VirtualFile file) {
-		if (!Parser3FileUtils.isParser3File(file)) return false;
 		synchronized (cacheLock) {
 			if (structures.containsKey(file) || reverseTargetsByCaller.containsKey(file)) {
 				return true;
 			}
 		}
+		if (!Parser3FileUtils.isParser3File(file)) return false;
 		return P3VisibilityService.getInstance(project).hasDocumentScopeDependency(file);
 	}
 
@@ -509,6 +589,12 @@ public final class P3ScopeSnapshotCache implements Disposable {
 			FileStructureState state = structures.get(file);
 			if (state == null) {
 				structuralChange = FileStructureState.isUntrackedStructuralChange(event);
+				UseInfosSnapshot useSnapshot = useInfosSnapshots.get(file);
+				if (!structuralChange && useSnapshot != null && !useSnapshot.infos.isEmpty()) {
+					List<P3UseFileIndex.UseInfo> currentUses = P3UseFileIndex.parseUseInfosFromText(
+							event.getDocument().getText(), true);
+					structuralChange = !sameUseStructure(useSnapshot.infos, currentUses);
+				}
 				affectedUsePaths = structuralChange
 						? FileStructureState.changedUsePaths(event)
 						: Set.of();
@@ -562,6 +648,18 @@ public final class P3ScopeSnapshotCache implements Disposable {
 		return documentMutationGenerations.getOrDefault(file, 0L);
 	}
 
+	private static boolean sameUseStructure(
+			@NotNull List<P3UseFileIndex.UseInfo> before, @NotNull List<P3UseFileIndex.UseInfo> after
+	) {
+		if (before.size() != after.size()) return false;
+		for (int i = 0; i < before.size(); i++) {
+			P3UseFileIndex.UseInfo first = before.get(i);
+			P3UseFileIndex.UseInfo second = after.get(i);
+			if (!first.fullPath.equals(second.fullPath) || first.main != second.main || first.replace != second.replace) return false;
+		}
+		return true;
+	}
+
 	private void handleVfsEvents(@NotNull List<? extends VFileEvent> events) {
 		boolean topologyChanged = false;
 		for (VFileEvent event : events) {
@@ -571,7 +669,7 @@ public final class P3ScopeSnapshotCache implements Disposable {
 						.isRelevantParser3TopologyEvent(event)) topologyChanged = true;
 				continue;
 			}
-			if (file == null || !P3VisibilityService.getInstance(project)
+			if (file == null || !isTracked(file) && !P3VisibilityService.getInstance(project)
 					.isRelevantParser3FileOrDependency(event.getPath(), file)) continue;
 			invalidateReverseDependants(file);
 
@@ -806,17 +904,23 @@ public final class P3ScopeSnapshotCache implements Disposable {
 		}
 
 		private boolean isCurrent(@NotNull VirtualFile file) {
-			FileDocumentManager documentManager = FileDocumentManager.getInstance();
-			Document document = documentManager.getCachedDocument(file);
-			if (fromDocument) {
-				return document != null
-						&& documentManager.isDocumentUnsaved(document)
-						&& document.getModificationStamp() == documentStamp
-						&& file.getModificationStamp() == fileStamp;
-			}
-			return file.getModificationStamp() == fileStamp
-					&& (document == null || !documentManager.isDocumentUnsaved(document));
+			return isFileContentCurrent(file, fromDocument, documentStamp, fileStamp);
 		}
+	}
+
+	private static boolean isFileContentCurrent(
+			@NotNull VirtualFile file, boolean fromDocument, long documentStamp, long fileStamp
+	) {
+		FileDocumentManager documentManager = FileDocumentManager.getInstance();
+		Document document = documentManager.getCachedDocument(file);
+		if (fromDocument) {
+			return document != null
+					&& documentManager.isDocumentUnsaved(document)
+					&& document.getModificationStamp() == documentStamp
+					&& file.getModificationStamp() == fileStamp;
+		}
+		return file.getModificationStamp() == fileStamp
+				&& (document == null || !documentManager.isDocumentUnsaved(document));
 	}
 
 	static final class StructuralFingerprint {
@@ -853,6 +957,9 @@ public final class P3ScopeSnapshotCache implements Disposable {
 		private final @NotNull StructuralFingerprint dependencyFingerprint;
 		private final @NotNull StructuralFingerprint useFingerprint;
 		private final @NotNull Set<String> usePaths;
+		private final @NotNull List<P3UseFileIndex.UseInfo> activeUseInfos;
+		private final @NotNull Set<String> topLevelMethodNames;
+		private final @NotNull List<ClassMethodCall> classMethodCalls;
 		private int @NotNull [] boundaries;
 		private int @NotNull [][] structuralRanges;
 		private final int @NotNull [] structuralRangePrefixMaxEnds;
@@ -865,6 +972,9 @@ public final class P3ScopeSnapshotCache implements Disposable {
 				@NotNull StructuralFingerprint dependencyFingerprint,
 				@NotNull StructuralFingerprint useFingerprint,
 				@NotNull Set<String> usePaths,
+				@NotNull List<P3UseFileIndex.UseInfo> activeUseInfos,
+				@NotNull Set<String> topLevelMethodNames,
+				@NotNull List<ClassMethodCall> classMethodCalls,
 				int @NotNull [] boundaries,
 				int @NotNull [][] structuralRanges
 		) {
@@ -874,6 +984,9 @@ public final class P3ScopeSnapshotCache implements Disposable {
 			this.dependencyFingerprint = dependencyFingerprint;
 			this.useFingerprint = useFingerprint;
 			this.usePaths = usePaths;
+			this.activeUseInfos = activeUseInfos;
+			this.topLevelMethodNames = topLevelMethodNames;
+			this.classMethodCalls = classMethodCalls;
 			this.boundaries = boundaries;
 			this.structuralRanges = structuralRanges;
 			this.structuralRangePrefixMaxEnds = buildStructuralRangePrefixMaxEnds(structuralRanges);
@@ -904,12 +1017,22 @@ public final class P3ScopeSnapshotCache implements Disposable {
 			List<StructuralFact> dependencyFacts = new ArrayList<>();
 			List<StructuralFact> useFacts = new ArrayList<>();
 			LinkedHashSet<String> usePaths = new LinkedHashSet<>();
+			List<P3UseFileIndex.UseInfo> activeUseInfos = new ArrayList<>();
+			List<ClassMethodCall> classMethodCalls = new ArrayList<>();
+			Set<String> topLevelMethodNames = P3MethodFileIndex.collectTopLevelMethodNames(text);
+			for (String methodName : topLevelMethodNames) {
+				StructuralFact fact = new StructuralFact("main-method", methodName, 0);
+				semanticFacts.add(fact);
+				dependencyFacts.add(fact);
+			}
+			Parser3ClassUtils.CommentOffsetIndex commentOffsets = Parser3ClassUtils.buildCommentOffsetIndex(text);
 			boundaries.add(0);
 
 			int useIndex = 0;
 			for (P3UseFileIndex.UseInfo info : P3UseFileIndex.parseUseInfosFromText(text, false)) {
 				if (cancellable && (useIndex++ & 127) == 0) ProgressManager.checkCanceled();
 				if (!info.inComment) {
+					activeUseInfos.add(info);
 					boundaries.add(Math.min(text.length(), info.offset + 1));
 					addLineRange(text, info.offset, ranges);
 					usePaths.add(info.fullPath);
@@ -922,8 +1045,9 @@ public final class P3ScopeSnapshotCache implements Disposable {
 			}
 			Matcher completeUseMatcher = COMPLETE_USE_PATTERN.matcher(text);
 			while (completeUseMatcher.find()) {
-				if (Parser3ClassUtils.isOffsetInComment(text, completeUseMatcher.start())) continue;
+				if (commentOffsets.contains(completeUseMatcher.start())) continue;
 				boundaries.add(Math.min(text.length(), completeUseMatcher.start() + 1));
+				ranges.add(new int[]{completeUseMatcher.start(), completeUseMatcher.end()});
 			}
 
 			int lineStart = 0;
@@ -939,7 +1063,8 @@ public final class P3ScopeSnapshotCache implements Disposable {
 						&& (text.charAt(nonWhitespace) == ' ' || text.charAt(nonWhitespace) == '\t')) {
 					nonWhitespace++;
 				}
-				String trimmedLine = text.substring(nonWhitespace, lineEnd).trim();
+				String currentLine = text.substring(lineStart, lineEnd);
+				String trimmedLine = currentLine.trim();
 				if (nonWhitespace < lineEnd && text.charAt(nonWhitespace) == '@') {
 					boundaries.add(nonWhitespace);
 					ranges.add(new int[]{lineStart, lineEnd});
@@ -978,10 +1103,11 @@ public final class P3ScopeSnapshotCache implements Disposable {
 						expectClassValue = false;
 					}
 				}
-				int classPathOffset = text.indexOf("CLASS_PATH", lineStart);
+				int localClassPathOffset = currentLine.indexOf("CLASS_PATH");
+				int classPathOffset = localClassPathOffset >= 0 ? lineStart + localClassPathOffset : -1;
 				if (classPathOffset >= 0
 						&& classPathOffset < lineEnd
-						&& !Parser3ClassUtils.isOffsetInComment(text, classPathOffset)) {
+						&& !commentOffsets.contains(classPathOffset)) {
 					boundaries.add(nonWhitespace);
 					ranges.add(new int[]{lineStart, lineEnd});
 					StructuralFact fact = new StructuralFact(
@@ -996,7 +1122,8 @@ public final class P3ScopeSnapshotCache implements Disposable {
 			int classCallIndex = 0;
 			while (classCallMatcher.find()) {
 				if (cancellable && (classCallIndex++ & 127) == 0) ProgressManager.checkCanceled();
-				if (Parser3ClassUtils.isOffsetInComment(text, classCallMatcher.start())) continue;
+				if (commentOffsets.contains(classCallMatcher.start())) continue;
+				classMethodCalls.add(new ClassMethodCall(classCallMatcher.group(1), classCallMatcher.start()));
 				boundaries.add(classCallMatcher.start());
 				boundaries.add(classCallMatcher.end());
 				ranges.add(new int[]{classCallMatcher.start(), classCallMatcher.end()});
@@ -1016,6 +1143,9 @@ public final class P3ScopeSnapshotCache implements Disposable {
 					new StructuralFingerprint(dependencyFacts),
 					new StructuralFingerprint(useFacts),
 					Set.copyOf(usePaths),
+					List.copyOf(activeUseInfos),
+					topLevelMethodNames,
+					List.copyOf(classMethodCalls),
 					boundaryArray,
 					rangeArray);
 		}
@@ -1030,6 +1160,11 @@ public final class P3ScopeSnapshotCache implements Disposable {
 					dependencyFingerprint,
 					useFingerprint,
 					usePaths,
+					activeUseInfos.stream().map(info -> new P3UseFileIndex.UseInfo(info.fullPath,
+							offsetTracker.toCurrentOffset(info.offset, 0L), info.inComment, info.replace, info.main)).toList(),
+					topLevelMethodNames,
+					classMethodCalls.stream().map(call -> new ClassMethodCall(
+							call.className(), offsetTracker.toCurrentOffset(call.offset(), 0L))).toList(),
 					rebased.offsets,
 					rebased.ranges);
 		}
@@ -1099,6 +1234,9 @@ public final class P3ScopeSnapshotCache implements Disposable {
 					+ currentLine.substring(currentFragmentEnd);
 			String currentTrimmed = currentLine.trim();
 			String previousTrimmed = previousLine.trim();
+			if (methodHeaderNamesChanged(currentLine, previousLine)) return true;
+			if (isPlainMethodBoundary(currentTrimmed) && isPlainMethodBoundary(previousTrimmed)
+					&& !currentTrimmed.equals(previousTrimmed)) return true;
 			if (currentTrimmed.startsWith("@") != previousTrimmed.startsWith("@")) {
 				return true;
 			}
@@ -1142,6 +1280,7 @@ public final class P3ScopeSnapshotCache implements Disposable {
 				return true;
 			}
 			LineChange lines = lineChange(event);
+			if (methodHeaderNamesChanged(lines.current, lines.previous)) return true;
 			if (lines.current.trim().startsWith("@") != lines.previous.trim().startsWith("@")) {
 				return true;
 			}
@@ -1295,6 +1434,12 @@ public final class P3ScopeSnapshotCache implements Disposable {
 
 		private static boolean isPlainMethodBoundary(@NotNull String line) {
 			return line.startsWith("@") && scopeDirectiveKind(line).isEmpty();
+		}
+
+		private static boolean methodHeaderNamesChanged(@NotNull String current, @NotNull String previous) {
+			return (current.indexOf('@') >= 0 || previous.indexOf('@') >= 0)
+					&& !P3MethodFileIndex.collectTopLevelMethodNames(current)
+							.equals(P3MethodFileIndex.collectTopLevelMethodNames(previous));
 		}
 
 		private static @NotNull List<String> useLineFacts(@NotNull String line) {

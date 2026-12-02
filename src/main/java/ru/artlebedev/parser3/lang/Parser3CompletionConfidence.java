@@ -16,6 +16,8 @@ import ru.artlebedev.parser3.completion.P3CompletionUtils;
 import ru.artlebedev.parser3.completion.P3PathCompletionSupport;
 import ru.artlebedev.parser3.completion.P3PseudoHashCompletionRegistry;
 import ru.artlebedev.parser3.completion.P3TableColumnArgumentCompletionSupport;
+import ru.artlebedev.parser3.psi.Parser3CssBlock;
+import ru.artlebedev.parser3.psi.Parser3HtmlBlock;
 import ru.artlebedev.parser3.psi.Parser3SqlBlock;
 import ru.artlebedev.parser3.utils.Parser3PsiUtils;
 
@@ -49,6 +51,9 @@ public class Parser3CompletionConfidence extends CompletionConfidence {
 		CharSequence text = document.getCharsSequence();
 		if (offset <= 0 || offset > text.length()) {
 			return logDecision(requestId, requestStart, "badOffset", psiFile, offset, ThreeState.UNSURE);
+		}
+		if (isHtmlCssHostAutoPopupContext(contextElement, text, offset)) {
+			return logDecision(requestId, requestStart, "htmlCssHost", psiFile, offset, ThreeState.NO);
 		}
 
 		// Разрешаем автопопап во всех файловых path-контекстах:
@@ -118,6 +123,24 @@ public class Parser3CompletionConfidence extends CompletionConfidence {
 		if (DEBUG_LOG) System.out.println("[P3Confidence] skip: offset=" + offset
 				+ " inQuotes=" + isInsideQuotedString(text, offset));
 		return logDecision(requestId, requestStart, "defaultSkip", psiFile, offset, ThreeState.YES);
+	}
+
+	private static boolean isHtmlCssHostAutoPopupContext(
+			@NotNull PsiElement contextElement,
+			@NotNull CharSequence text,
+			int offset
+	) {
+		PsiElement current = contextElement;
+		while (current != null && !(current instanceof PsiFile)) {
+			if (current instanceof Parser3CssBlock) {
+				return P3CompletionUtils.isCssAutoPopupPrefixContext(text, offset);
+			}
+			if (current instanceof Parser3HtmlBlock) {
+				return P3CompletionUtils.isHtmlAutoPopupPrefixContext(text, offset);
+			}
+			current = current.getParent();
+		}
+		return false;
 	}
 
 	private static @NotNull ThreeState logDecision(

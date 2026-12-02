@@ -121,6 +121,25 @@ public final class P3SourceRef {
 				&& !isOperationMarker();
 	}
 
+	/**
+	 * Возвращает имя класса только для точного объекта класса вида $Class:CLASS.
+	 */
+	public @Nullable String classObjectName() {
+		String source = expressionOrLegacy();
+		String normalizedExpression = !source.isEmpty() && source.charAt(0) == '$'
+				? source.substring(1)
+				: source;
+		if (normalizedExpression.isEmpty()) return null;
+		P3VariableAccessExpression expression =
+				P3VariableAccessExpression.parse(normalizedExpression);
+		if (expression.segments.size() != 1
+				|| !expression.hasStaticReceiver()
+				|| !"CLASS".equals(expression.lookupName)) {
+			return null;
+		}
+		return expression.staticReceiverName;
+	}
+
 	public @NotNull P3SourceRef withSnapshotOffset(int offset) {
 		if (!isPresent() || isSnapshot() || offset < 0) {
 			return this;

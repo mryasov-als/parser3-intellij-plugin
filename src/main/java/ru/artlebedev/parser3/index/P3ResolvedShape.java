@@ -191,6 +191,14 @@ public final class P3ResolvedShape {
 		);
 	}
 
+	/**
+	 * Объект класса отличается от обычного экземпляра точным source $Class:CLASS.
+	 */
+	public boolean isClassObject() {
+		String sourceClassName = sourceRef.classObjectName();
+		return sourceClassName != null && sourceClassName.equals(className);
+	}
+
 	private static boolean isConcreteClassName(@Nullable String className) {
 		return className != null
 				&& !className.isEmpty()

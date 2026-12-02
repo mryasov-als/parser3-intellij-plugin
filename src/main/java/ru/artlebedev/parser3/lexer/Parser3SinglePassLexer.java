@@ -1403,6 +1403,11 @@ final class Parser3SinglePassLexer {
 				boolean allowHtmlLiteral
 		) {
 			LiteralKind actualKind = effectiveLiteral(literalKind, allowHtmlLiteral);
+			boolean canActivateHtml = allowHtmlLiteral
+					&& literalKind == LiteralKind.TEMPLATE_DATA
+					&& !inSql
+					&& !inExpression
+					&& methodHtmlArmed;
 			int start = pos;
 			SqlQuoteState sqlState = inSql ? currentSqlQuoteState() : null;
 			boolean inSingleSqlQuote = sqlState != null && sqlState.inSingleQuote;
@@ -1492,7 +1497,7 @@ final class Parser3SinglePassLexer {
 				if (inBracket && c == ';' && !Parser3LexerUtils.isEscapedByCaret(text, pos)) {
 					break;
 				}
-				if (!inSql && !inExpression && !methodHtmlActive && methodHtmlArmed && c == '<' && looksLikeHtmlTag(pos)) {
+				if (canActivateHtml && !methodHtmlActive && c == '<' && looksLikeHtmlTag(pos)) {
 					methodHtmlActive = true;
 				}
 				pos++;

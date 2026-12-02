@@ -2013,6 +2013,72 @@ public class x9_CompletionTest extends Parser3TestCase {
 				names.contains("var"));
 	}
 
+	public void testDollarVar_parentAutoGlobalParityInsideNestedAutoMethodWithLocals() {
+		try {
+			setDocumentRoot("parent_auto_global_parity/www");
+		} catch (java.io.IOException e) {
+			throw new AssertionError("Не удалось настроить document_root", e);
+		}
+		createParser3FileInDir("parent_auto_global_parity/www/auto.p",
+				"@auto[]\n" +
+						"$TABS_USED[yes]\n");
+		VirtualFile parentAuto = createParser3FileInDir("parent_auto_global_parity/www/section/auto.p",
+				"@auto[]\n" +
+						"$AGE(42)\n" +
+						"$TABLE_NAME[items_$AGE]\n");
+		VirtualFile mainPrefixFile = createParser3FileInDir(
+				"parent_auto_global_parity/www/section/pages/detail/auto.p",
+				"@auto[]\n" +
+						"$CURRENT_VALUE[test]\n" +
+						"\n" +
+						"@handler[][locals]\n" +
+						"$MAIN:TAB<caret>\n");
+
+		myFixture.configureFromExistingVirtualFile(mainPrefixFile);
+		int cursorOffset = myFixture.getEditor().getCaretModel().getOffset();
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), mainPrefixFile, cursorOffset);
+		assertTrue("Промежуточный родительский auto.p должен входить в variable scope",
+				scopeContext.getVariableSearchFiles().contains(parentAuto));
+
+		List<String> mainNames = getCompletionsFromExistingFile(
+				"parent_auto_global_parity/www/section/pages/detail/auto.p");
+		assertTrue("$MAIN:TAB должен видеть TABLE_NAME из родительского auto.p, есть: " + mainNames,
+				mainNames.contains("TABLE_NAME"));
+		assertTrue("$MAIN:TAB должен сохранять глобальный кандидат из корневого auto.p, есть: " + mainNames,
+				mainNames.contains("TABS_USED"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup());
+		assertNotNull("У lookup должен быть текущий элемент", myFixture.getLookup().getCurrentItem());
+		assertEquals("Первый lookup item должен совпадать с первым элементом списка",
+				mainNames.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+
+		createParser3FileInDir("parent_auto_global_parity/www/section/pages/self/auto.p",
+				"@auto[]\n" +
+						"@handler[][locals]\n" +
+						"$self.TAB<caret>\n");
+		List<String> selfNames = getCompletionsFromExistingFile(
+				"parent_auto_global_parity/www/section/pages/self/auto.p");
+		assertTrue("$self.TAB в MAIN должен видеть TABLE_NAME из родительского auto.p, есть: " + selfNames,
+				selfNames.contains("TABLE_NAME"));
+
+		createParser3FileInDir("parent_auto_global_parity/www/section/pages/plain/auto.p",
+				"@auto[]\n" +
+						"@handler[]\n" +
+						"$TAB<caret>\n");
+		List<String> plainNames = getCompletionsFromExistingFile(
+				"parent_auto_global_parity/www/section/pages/plain/auto.p");
+		assertTrue("$TAB без locals должен видеть TABLE_NAME из родительского auto.p, есть: " + plainNames,
+				plainNames.contains("TABLE_NAME"));
+
+		createParser3FileInDir("parent_auto_global_parity/www/section/pages/local/auto.p",
+				"@auto[]\n" +
+						"@handler[][locals]\n" +
+						"$TAB<caret>\n");
+		List<String> localNames = getCompletionsFromExistingFile(
+				"parent_auto_global_parity/www/section/pages/local/auto.p");
+		assertTrue("$TAB с locals должен сохранять глобальный TABLE_NAME из цепочки auto.p, есть: " + localNames,
+				localNames.contains("TABLE_NAME"));
+	}
+
 	public void testDollarVar_allMethodsDoesNotLeakVarsFromFileWithInheritedAutoLocals() {
 		try {
 			setDocumentRoot("locals_case3/www");
@@ -6398,6 +6464,61 @@ public class x9_CompletionTest extends Parser3TestCase {
 				completions.contains("item."));
 	}
 
+	public void testFullParameterShapeMergesEachCallSourceAfterLazyLookup() {
+		configureParser3TextFile("method_arg_merged_sources.p", """
+				@main[]
+				$first[$.name[test]]
+				$second[$.item_id[1]]
+				^method[$.client[$first]]
+				^method[$.client[$second]]
+				@method[data]
+				$data.client.<caret>
+				""");
+		VirtualFile file = myFixture.getFile().getVirtualFile();
+		int offset = myFixture.getCaretOffset();
+		P3ScopeContext scope = new P3ScopeContext(getProject(), file, offset);
+		ru.artlebedev.parser3.index.P3VariableIndex index =
+				ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject());
+		ru.artlebedev.parser3.index.P3ResolverContext context = new ru.artlebedev.parser3.index.P3ResolverContext(
+				getProject(), file, offset, scope.getVariableSearchFiles(),
+				ru.artlebedev.parser3.index.P3ResolverContext.Mode.COMPLETION,
+				ru.artlebedev.parser3.index.P3ResolverContext.LookupMode.READ);
+		assertNotNull("Сначала заполняем ленивый кеш общего resolver-а", index.resolveChainResult("data", context));
+		ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable data = index.getVisibleVariables(
+				scope.getVariableSearchFiles(), file, offset).stream()
+				.filter(variable -> "data".equals(variable.cleanName)).findFirst().orElse(null);
+		assertNotNull(data);
+		assertNotNull(data.hashKeys);
+		ru.artlebedev.parser3.index.P3HashEntry client = data.hashKeys.get("client");
+		assertNotNull(client);
+		assertNotNull("Полный API должен раскрывать источники до объединения вызовов", client.nestedKeys);
+		assertTrue("Нельзя терять поля первого источника: " + client.nestedKeys, client.nestedKeys.containsKey("name"));
+		assertTrue("Нельзя терять поля второго источника: " + client.nestedKeys, client.nestedKeys.containsKey("item_id"));
+	}
+
+	public void testFullParameterHashSourceKeepsBuiltinColumnMetadata() {
+		configureParser3TextFile("method_arg_table_source.p", """
+				@main[]
+				$listing[^file:list[/]]
+				^method[$.items[$listing]]
+				@method[data]
+				$data.items.<caret>
+				""");
+		VirtualFile file = myFixture.getFile().getVirtualFile();
+		int offset = myFixture.getCaretOffset();
+		P3ScopeContext scope = new P3ScopeContext(getProject(), file, offset);
+		var data = ru.artlebedev.parser3.index.P3VariableIndex.getInstance(getProject()).getVisibleVariables(
+				scope.getVariableSearchFiles(), file, offset).stream()
+				.filter(variable -> "data".equals(variable.cleanName)).findFirst().orElseThrow();
+		assertNotNull(data.hashKeys);
+		var items = data.hashKeys.get("items");
+		assertNotNull(items);
+		assertEquals("table", items.className);
+		assertEquals("Источник фиксированных колонок должен сохраняться через аргумент хеша", "file:list", items.columnShape);
+		assertNotNull(items.columns);
+		assertTrue(items.columns.containsAll(List.of("name", "size", "dir")));
+	}
+
 	public void testDollarCompletion_methodPseudoHashKeyKeepsSourceHashShape() {
 		String content =
 				"@main[]\n" +
@@ -9878,6 +9999,9 @@ public class x9_CompletionTest extends Parser3TestCase {
 				1, java.util.Collections.frequency(completions, "created_at"));
 	}
 
+	/* Временно отключено: старое ожидание сброса shape внутри положительного ^if
+	 * прямо несовместимо с утверждённым правилом объединять записи внутри любого ^if.
+	 * Исходный тест и assertions сохранены без изменений, см. ignored legacy tests ledger.
 	public void testDollarCompletion_positiveIfHashOverrideDoesNotKeepOldTableColumns() {
 		String content =
 				"@main[]\n" +
@@ -9901,6 +10025,7 @@ public class x9_CompletionTest extends Parser3TestCase {
 		assertFalse("Положительный ^if($data) не должен сохранять старую table-column name, есть: " + completions,
 				completions.contains("name"));
 	}
+	*/
 
 	public void testDollarCompletion_hashCreateOverrideAfterTableSelectDoesNotKeepOldColumns() {
 		String content =

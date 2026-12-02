@@ -19,8 +19,24 @@ public final class P3AliasOperation extends P3ParserOperation {
 			@Nullable String ownerMethod,
 			@Nullable String sourceExpression
 	) {
+		this(expression, root, segments, segmentOffsets, startOffset, endOffset,
+				ownerClass, ownerMethod, sourceExpression, P3OperationEffect.REFERENCE_EXISTING_VALUE);
+	}
+
+	P3AliasOperation(
+			@NotNull String expression,
+			@NotNull String root,
+			@NotNull List<String> segments,
+			@NotNull List<Integer> segmentOffsets,
+			int startOffset,
+			int endOffset,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			@Nullable String sourceExpression,
+			@NotNull P3OperationEffect effect
+	) {
 		super(expression, root, segments, segmentOffsets, startOffset, endOffset,
-				ownerClass, ownerMethod, P3LookupMode.WRITE, P3OperationEffect.REFERENCE_EXISTING_VALUE);
+				ownerClass, ownerMethod, P3LookupMode.WRITE, effect);
 		this.sourceExpression = sourceExpression;
 	}
 }

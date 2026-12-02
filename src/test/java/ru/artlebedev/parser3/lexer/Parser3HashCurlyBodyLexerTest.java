@@ -133,6 +133,24 @@ public class Parser3HashCurlyBodyLexerTest {
 	}
 
 	@Test
+	public void ordinaryVariableSquareHtmlDoesNotLeakIntoFollowingTemplateText() {
+		String input = "@main[]\n" +
+				"$code{<div>first</div>}\n" +
+				"outside before square\n\n" +
+				"$markup[<div>second</div>]\n" +
+				"outside after square\n" +
+				"<section>actual output</section>\n";
+
+		List<Parser3LexerCore.CoreToken> tokens = tokenize(input);
+
+		assertHasToken(tokens, "STRING", "<div>second</div>");
+		assertHasToken(tokens, "TEMPLATE_DATA", "outside after square");
+		assertFalse("HTML из строкового присваивания не должен включать HTML-режим до конца метода",
+				hasToken(tokens, "HTML_DATA", "outside after square"));
+		assertHasToken(tokens, "HTML_DATA", "<section>actual output</section>");
+	}
+
+	@Test
 	public void bracedVariableReferenceKeepsItsOwnTokenStructure() {
 		String input = "@main[]\n" +
 				"$data[\n" +

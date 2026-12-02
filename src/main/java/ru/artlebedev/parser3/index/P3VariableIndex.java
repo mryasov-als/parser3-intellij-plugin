@@ -10,6 +10,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.openapi.roots.ProjectRootModificationTracker;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileManager;
@@ -24,6 +25,7 @@ import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
+import ru.artlebedev.parser3.model.P3MethodDoc;
 import ru.artlebedev.parser3.model.P3MethodCallType;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
@@ -35,6 +37,7 @@ import ru.artlebedev.parser3.utils.Parser3ChainUtils;
 import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 import ru.artlebedev.parser3.utils.Parser3FileTextUtils;
 import ru.artlebedev.parser3.utils.Parser3FileUtils;
+import ru.artlebedev.parser3.utils.P3MethodCallResolver;
 import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 
 import java.util.ArrayList;
@@ -86,6 +89,9 @@ public final class P3VariableIndex implements Disposable {
 	private static final int CHAIN_DEPENDENCY_EDGE_LIMIT = 32768;
 	private static final int CHAIN_RESOLVED_CLASS_PROPERTY_CACHE_LIMIT = 64;
 	private static final int METHOD_PARAM_CALL_SITE_SHAPE_CACHE_LIMIT = 512;
+	private static final int CALLEE_PARAM_READ_CONTRACT_CACHE_LIMIT = 512;
+	private static final int CALLEE_PARAM_READ_CONTRACT_METHOD_LIMIT = 48;
+	private static final int CALLEE_PARAM_READ_CONTRACT_FILE_LIMIT = 12;
 	private static final int SCOPE_CONTEXT_CACHE_LIMIT = 256;
 	private static final int SCOPE_CONTEXT_RETRY_LIMIT = 3;
 	private static final int MAX_BULK_STRUCTURED_CLASS_VARIABLE_RESOLVE = 32;
@@ -164,6 +170,16 @@ public final class P3VariableIndex implements Disposable {
 				@Override
 				protected boolean removeEldestEntry(Map.Entry<MethodParamCallSiteShapeKey, CachedMethodParamCallSiteShape> eldest) {
 					return size() > METHOD_PARAM_CALL_SITE_SHAPE_CACHE_LIMIT;
+				}
+			};
+	private final Object calleeParamReadContractCacheLock = new Object();
+	private final LinkedHashMap<CalleeParamReadContractKey, CachedCalleeParamReadContract> calleeParamReadContractCache =
+			new LinkedHashMap<>(128, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(
+						Map.Entry<CalleeParamReadContractKey, CachedCalleeParamReadContract> eldest
+				) {
+					return size() > CALLEE_PARAM_READ_CONTRACT_CACHE_LIMIT;
 				}
 			};
 
@@ -252,6 +268,9 @@ public final class P3VariableIndex implements Disposable {
 		}
 		synchronized (methodParamCallSiteShapeCacheLock) {
 			methodParamCallSiteShapeCache.clear();
+		}
+		synchronized (calleeParamReadContractCacheLock) {
+			calleeParamReadContractCache.clear();
 		}
 		RESOLVE_REQUEST_CACHE.remove();
 	}
@@ -398,7 +417,7 @@ public final class P3VariableIndex implements Disposable {
 			System.out.println("[P3VarIndex.CACHE] REQUEST START");
 		}
 		try {
-			return supplier.get();
+			return cache.depth == 1 ? P3ClassIndex.getInstance(project).withRequestClassCache(supplier) : supplier.get();
 		} finally {
 			cache.depth--;
 			if (cache.depth == 0) {
@@ -424,6 +443,7 @@ public final class P3VariableIndex implements Disposable {
 	private static final class ResolveRequestCache {
 		int depth = 0;
 		final @NotNull Map<ScopeFilesKey, P3ScopeContext> scopeContexts = new HashMap<>();
+		final @NotNull Map<VirtualFile, CachedFileText> fileTexts = new HashMap<>();
 		final @NotNull Map<ScopeFilesKey, CachedScopeFiles> scopeFiles = new HashMap<>();
 		final @NotNull Map<ScopeFilesKey, CursorContext> cursorContexts = new HashMap<>();
 		final @NotNull Map<P3ScopeSnapshotCache.SegmentToken, CursorContext> cursorContextsBySegment =
@@ -432,8 +452,12 @@ public final class P3VariableIndex implements Disposable {
 		final @NotNull Map<VisibleVariablesFastRequestKey, List<VisibleVariable>> visibleVariablesFast = new HashMap<>();
 		final @NotNull Map<VisibleVariablesRequestKey, List<VisibleVariable>> visibleVariables = new HashMap<>();
 		final @NotNull Map<CurrentRawVariableRequestKey, CachedVisibleVariable> currentRawVariables = new HashMap<>();
-		final @NotNull Map<ScopeFilesKey, CurrentFileParseSnapshot> parsedCurrentFiles = new HashMap<>();
-		final @NotNull Map<ScopeFilesKey, SemanticCurrentFileModel> semanticCurrentFiles = new HashMap<>();
+		final @NotNull Map<VirtualFile, CachedCurrentFileParse> parsedCurrentFiles = new HashMap<>();
+		final @NotNull Map<CurrentFileOccurrencesKey, List<P3VariableOccurrence>> currentFileOccurrences = new HashMap<>();
+		final @NotNull Map<SemanticCurrentFileKey, SemanticCurrentFileModel> semanticCurrentFiles = new HashMap<>();
+		final @NotNull Map<CurrentFileParseSnapshot, P3VariableFileIndex.OccurrenceBuilder> semanticOccurrenceBuilders = new IdentityHashMap<>();
+		final @NotNull Map<BindingDependenciesKey, P3ValueGraph> currentFileBindingDependencies = new HashMap<>();
+		final @NotNull Map<LocalValueProjectionKey, Boolean> localValueProjections = new HashMap<>();
 		final @NotNull Map<CurrentFileValueGraphKey, P3ValueGraph> currentFileValueGraphs = new HashMap<>();
 		final @NotNull Map<VirtualFile, P3ValueGraph> externalFileValueGraphs = new HashMap<>();
 		final @NotNull Map<ExternalOccurrenceKey, CachedOccurrence> externalOccurrences = new HashMap<>();
@@ -443,10 +467,18 @@ public final class P3VariableIndex implements Disposable {
 		final @NotNull Map<Object, Long> externalScopeHashes = new IdentityHashMap<>();
 		final @NotNull Map<MethodParamCallSiteShapeKey, CachedMethodParamCallSiteShape> methodParamCallSiteShapes = new HashMap<>();
 		final @NotNull Set<MethodParamCallSiteShapeKey> resolvingMethodParamCallSiteShapes = new HashSet<>();
+		final @NotNull Map<CalleeParamReadContractKey, CachedCalleeParamReadContract> calleeParamReadContracts = new HashMap<>();
+		final @NotNull Map<ApplicableCallerArgumentBindingsKey, List<ApplicableMethodArgumentBinding>>
+				applicableCallerArgumentBindings = new HashMap<>();
+		final @NotNull Map<ScopeFilesKey, List<P3MethodDeclaration>> callerArgumentDeclarations = new HashMap<>();
+		final @NotNull List<CalleeParamReadContractKey> calleeParamReadContractStack = new ArrayList<>();
+		final @NotNull Set<CalleeParamReadContractKey> incompleteCalleeParamReadContracts = new HashSet<>();
+		final @NotNull Map<VirtualFile, MethodContractFileSnapshot> methodContractFileSnapshots = new HashMap<>();
 		@Nullable RootCompletionSnapshot rootCompletionSnapshot;
 
 		void clear() {
 			scopeContexts.clear();
+			fileTexts.clear();
 			scopeFiles.clear();
 			cursorContexts.clear();
 			cursorContextsBySegment.clear();
@@ -455,7 +487,11 @@ public final class P3VariableIndex implements Disposable {
 			visibleVariables.clear();
 			currentRawVariables.clear();
 			parsedCurrentFiles.clear();
+			currentFileOccurrences.clear();
 			semanticCurrentFiles.clear();
+			semanticOccurrenceBuilders.clear();
+			currentFileBindingDependencies.clear();
+			localValueProjections.clear();
 			currentFileValueGraphs.clear();
 			externalFileValueGraphs.clear();
 			externalOccurrences.clear();
@@ -465,6 +501,12 @@ public final class P3VariableIndex implements Disposable {
 			externalScopeHashes.clear();
 			methodParamCallSiteShapes.clear();
 			resolvingMethodParamCallSiteShapes.clear();
+			calleeParamReadContracts.clear();
+			applicableCallerArgumentBindings.clear();
+			callerArgumentDeclarations.clear();
+			calleeParamReadContractStack.clear();
+			incompleteCalleeParamReadContracts.clear();
+			methodContractFileSnapshots.clear();
 			rootCompletionSnapshot = null;
 		}
 	}
@@ -482,6 +524,9 @@ public final class P3VariableIndex implements Disposable {
 		}
 	}
 
+	private record CachedFileText(long stamp, @Nullable String text) {
+	}
+
 	private static final class CachedOccurrence {
 		final @Nullable P3VariableOccurrence value;
 
@@ -490,6 +535,8 @@ public final class P3VariableIndex implements Disposable {
 		}
 	}
 
+	private record CachedCurrentFileParse(@NotNull String text, @NotNull CurrentFileParseSnapshot snapshot) {}
+
 	private static final class CurrentFileParseSnapshot {
 		final @NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> variables;
 		final @NotNull List<P3VariableOccurrence> occurrences;
@@ -497,6 +544,9 @@ public final class P3VariableIndex implements Disposable {
 		final @NotNull List<P3IteratorBindingOperation> bindingOperations;
 		final @NotNull Set<Integer> bindingParameterOffsets;
 		final @NotNull List<UsageDeclaration> usageDeclarations;
+		private volatile @Nullable Map<String, List<P3VariableFileIndex.VariableRecord>> semanticVariables;
+		private volatile @Nullable P3ImplicitBindingSemantics.ScopeIndex bindingScopes;
+		private volatile @Nullable Map<String, List<MethodArgumentBinding>> methodArgumentBindings;
 
 		CurrentFileParseSnapshot(
 				@NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> variables,
@@ -524,6 +574,64 @@ public final class P3VariableIndex implements Disposable {
 			this.bindingOperations = List.copyOf(bindings);
 			this.bindingParameterOffsets = Set.copyOf(parameterOffsets);
 			this.usageDeclarations = buildUsageDeclarations(operations, sourceText);
+		}
+
+		private @NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> semanticVariables() {
+			Map<String, List<P3VariableFileIndex.VariableRecord>> result = semanticVariables;
+			if (result != null) return result;
+			synchronized (this) {
+				result = semanticVariables;
+				if (result == null) {
+					result = withoutBindingCompatibilityVariables(
+							variables,
+							bindingParameterOffsets
+					);
+					semanticVariables = result;
+				}
+			}
+			return result;
+		}
+
+		private @NotNull P3ImplicitBindingSemantics.ScopeIndex bindingScopes() {
+			P3ImplicitBindingSemantics.ScopeIndex result = bindingScopes;
+			if (result != null) return result;
+			synchronized (this) {
+				result = bindingScopes;
+				if (result == null) {
+					result = P3ImplicitBindingSemantics.scopeIndex(operations);
+					bindingScopes = result;
+				}
+			}
+			return result;
+		}
+
+		private @NotNull Map<String, List<MethodArgumentBinding>> methodArgumentBindings(
+				@NotNull String sourceText,
+				@Nullable List<Parser3ClassUtils.ClassBoundary> classBoundaries,
+				@Nullable List<Parser3ClassUtils.MethodBoundary> methodBoundaries
+		) {
+			Map<String, List<MethodArgumentBinding>> result = methodArgumentBindings;
+			if (result != null) return result;
+			synchronized (this) {
+				result = methodArgumentBindings;
+				if (result == null) {
+					List<Parser3ClassUtils.ClassBoundary> effectiveClassBoundaries = classBoundaries != null
+							? classBoundaries
+							: List.copyOf(Parser3ClassUtils.findClassBoundaries(sourceText));
+					List<Parser3ClassUtils.MethodBoundary> effectiveMethodBoundaries = methodBoundaries != null
+							? methodBoundaries
+							: List.copyOf(Parser3ClassUtils.findMethodBoundaries(
+									sourceText,
+									effectiveClassBoundaries));
+					result = buildMethodArgumentBindings(
+							sourceText,
+							bindingScopes(),
+							effectiveClassBoundaries,
+							effectiveMethodBoundaries);
+					methodArgumentBindings = result;
+				}
+			}
+			return result;
 		}
 	}
 
@@ -693,29 +801,34 @@ public final class P3VariableIndex implements Disposable {
 		final @NotNull VirtualFile file;
 		final int offset;
 		final @NotNull String varKey;
+		final boolean inferCallSiteShape;
 
 		CurrentRawVariableRequestKey(
 				@NotNull VirtualFile file,
 				int offset,
-				@NotNull String varKey
+				@NotNull String varKey,
+				boolean inferCallSiteShape
 		) {
 			this.file = file;
 			this.offset = offset;
 			this.varKey = varKey;
+			this.inferCallSiteShape = inferCallSiteShape;
 		}
 
 		@Override
 		public boolean equals(Object other) {
 			if (this == other) return true;
 			if (!(other instanceof CurrentRawVariableRequestKey key)) return false;
-			return offset == key.offset && file.equals(key.file) && varKey.equals(key.varKey);
+			return offset == key.offset && inferCallSiteShape == key.inferCallSiteShape
+					&& file.equals(key.file) && varKey.equals(key.varKey);
 		}
 
 		@Override
 		public int hashCode() {
 			int result = file.hashCode();
 			result = 31 * result + offset;
-			return 31 * result + varKey.hashCode();
+			result = 31 * result + varKey.hashCode();
+			return 31 * result + Boolean.hashCode(inferCallSiteShape);
 		}
 	}
 
@@ -723,15 +836,24 @@ public final class P3VariableIndex implements Disposable {
 		final @NotNull VirtualFile file;
 		final int offset;
 		final boolean hideIncompleteReadChains;
+		final boolean scopedLocalRoots;
+		final boolean localProjection;
+		final @Nullable String identityProjection;
 
 		CurrentFileValueGraphKey(
 				@NotNull VirtualFile file,
 				int offset,
-				boolean hideIncompleteReadChains
+				boolean hideIncompleteReadChains,
+				boolean scopedLocalRoots,
+				boolean localProjection,
+				@Nullable String identityProjection
 		) {
 			this.file = file;
 			this.offset = offset;
 			this.hideIncompleteReadChains = hideIncompleteReadChains;
+			this.scopedLocalRoots = scopedLocalRoots;
+			this.localProjection = localProjection;
+			this.identityProjection = identityProjection;
 		}
 
 		@Override
@@ -741,15 +863,26 @@ public final class P3VariableIndex implements Disposable {
 			CurrentFileValueGraphKey key = (CurrentFileValueGraphKey) other;
 			return offset == key.offset
 					&& hideIncompleteReadChains == key.hideIncompleteReadChains
+					&& scopedLocalRoots == key.scopedLocalRoots
+					&& localProjection == key.localProjection
+					&& Objects.equals(identityProjection, key.identityProjection)
 					&& file.equals(key.file);
 		}
 
 		@Override
 		public int hashCode() {
 			int result = 31 * file.hashCode() + offset;
-			return 31 * result + Boolean.hashCode(hideIncompleteReadChains);
+			result = 31 * result + Boolean.hashCode(hideIncompleteReadChains);
+			result = 31 * result + Boolean.hashCode(scopedLocalRoots);
+			result = 31 * result + Boolean.hashCode(localProjection);
+			return 31 * result + Objects.hashCode(identityProjection);
 		}
 	}
+
+	private record SemanticCurrentFileKey(VirtualFile file, int position, int methodStart, boolean localProjection) {}
+	private record CurrentFileOccurrencesKey(VirtualFile file, int offset, @Nullable String name, boolean prefix) {}
+	private record LocalValueProjectionKey(VirtualFile file, int offset, String root) {}
+	private record BindingDependenciesKey(VirtualFile file, int offset, boolean conservative, boolean methodOnly) {}
 
 	private static final class ScopeContextCacheKey {
 		final @NotNull P3ScopeSnapshotCache.SegmentToken segmentToken;
@@ -957,17 +1090,20 @@ public final class P3VariableIndex implements Disposable {
 		final @Nullable List<String> columns;
 		final @Nullable String columnShape;
 		final @Nullable Map<String, P3HashEntry> hashKeys;
+		final int callCount;
 
 		MethodParamCallSiteShape(
 				@NotNull String className,
 				@Nullable List<String> columns,
 				@Nullable String columnShape,
-				@Nullable Map<String, P3HashEntry> hashKeys
+				@Nullable Map<String, P3HashEntry> hashKeys,
+				int callCount
 		) {
 			this.className = className;
 			this.columns = columns != null && columns.isEmpty() ? null : columns;
 			this.columnShape = columnShape;
 			this.hashKeys = hashKeys != null && hashKeys.isEmpty() ? null : hashKeys;
+			this.callCount = callCount;
 		}
 	}
 
@@ -984,6 +1120,9 @@ public final class P3VariableIndex implements Disposable {
 		final @NotNull String methodCompletionMode;
 		final long visibleFilesHash;
 		final long scopeHash;
+		final boolean classOnly;
+		final boolean materializeHashEntries;
+		final @Nullable List<String> requestedPath;
 
 		MethodParamCallSiteShapeKey(
 				@NotNull String methodName,
@@ -997,7 +1136,10 @@ public final class P3VariableIndex implements Disposable {
 				@NotNull String mainAutoPath,
 				@NotNull String methodCompletionMode,
 				long visibleFilesHash,
-				long scopeHash
+				long scopeHash,
+				boolean classOnly,
+				boolean materializeHashEntries,
+				@Nullable List<String> requestedPath
 		) {
 			this.methodName = methodName;
 			this.ownerClassName = ownerClassName;
@@ -1011,6 +1153,9 @@ public final class P3VariableIndex implements Disposable {
 			this.methodCompletionMode = methodCompletionMode;
 			this.visibleFilesHash = visibleFilesHash;
 			this.scopeHash = scopeHash;
+			this.classOnly = classOnly;
+			this.materializeHashEntries = materializeHashEntries;
+			this.requestedPath = requestedPath != null ? List.copyOf(requestedPath) : null;
 		}
 
 		@Override
@@ -1024,6 +1169,9 @@ public final class P3VariableIndex implements Disposable {
 					&& currentFileStamp == key.currentFileStamp
 					&& visibleFilesHash == key.visibleFilesHash
 					&& scopeHash == key.scopeHash
+					&& classOnly == key.classOnly
+					&& materializeHashEntries == key.materializeHashEntries
+					&& Objects.equals(requestedPath, key.requestedPath)
 					&& methodName.equals(key.methodName)
 					&& ownerClassName.equals(key.ownerClassName)
 					&& currentFile.equals(key.currentFile)
@@ -1046,7 +1194,290 @@ public final class P3VariableIndex implements Disposable {
 			result = 31 * result + methodCompletionMode.hashCode();
 			result = 31 * result + Long.hashCode(visibleFilesHash);
 			result = 31 * result + Long.hashCode(scopeHash);
+			result = 31 * result + Boolean.hashCode(classOnly);
+			result = 31 * result + Boolean.hashCode(materializeHashEntries);
+			result = 31 * result + Objects.hashCode(requestedPath);
 			return result;
+		}
+	}
+
+	private static final class ApplicableCallerArgumentBindingsKey {
+		final @NotNull VirtualFile currentFile;
+		final int contextOffset;
+		final @NotNull String varKey;
+		final @NotNull String cleanName;
+		final @NotNull VirtualFile definitionFile;
+		final int definitionOffset;
+		final @NotNull String sourceExpression;
+		final @NotNull String requestedExpression;
+
+		ApplicableCallerArgumentBindingsKey(
+				@NotNull VisibleVariable variable,
+				@Nullable P3VariableAccessExpression requestedExpression,
+				@NotNull P3ResolverContext context
+		) {
+			this.currentFile = context.currentFile;
+			this.contextOffset = context.offset;
+			this.varKey = variable.varKey;
+			this.cleanName = variable.cleanName;
+			this.definitionFile = variable.file;
+			this.definitionOffset = variable.offset;
+			this.sourceExpression = variable.sourceRef.expressionOrLegacy();
+			this.requestedExpression = requestedExpression != null
+					? requestedExpression.text
+					: variable.varKey;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) return true;
+			if (!(other instanceof ApplicableCallerArgumentBindingsKey key)) return false;
+			return contextOffset == key.contextOffset
+					&& definitionOffset == key.definitionOffset
+					&& currentFile.equals(key.currentFile)
+					&& varKey.equals(key.varKey)
+					&& cleanName.equals(key.cleanName)
+					&& definitionFile.equals(key.definitionFile)
+					&& sourceExpression.equals(key.sourceExpression)
+					&& requestedExpression.equals(key.requestedExpression);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+					currentFile,
+					contextOffset,
+					varKey,
+					cleanName,
+					definitionFile,
+					definitionOffset,
+					sourceExpression,
+					requestedExpression);
+		}
+	}
+
+	private static final class MethodArgumentBinding {
+		final @NotNull String methodName;
+		final @NotNull P3MethodCallFileIndex.MethodCallInfo callInfo;
+		final int argumentIndex;
+		final @NotNull P3VariableAccessExpression sourceExpression;
+		final int argumentOffset;
+		final @Nullable String ownerClass;
+		final @Nullable String ownerMethodName;
+		final boolean sourceRootLocal;
+		final int ownerMethodStart;
+		final int bindingStartOffset;
+		volatile @Nullable P3ValueId callValueId;
+
+		MethodArgumentBinding(
+				@NotNull String methodName,
+				@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo,
+				int argumentIndex,
+				@NotNull P3VariableAccessExpression sourceExpression,
+				int argumentOffset,
+				@Nullable String ownerClass,
+				@Nullable String ownerMethodName,
+				boolean sourceRootLocal,
+				int ownerMethodStart,
+				int bindingStartOffset
+		) {
+			this.methodName = methodName;
+			this.callInfo = callInfo;
+			this.argumentIndex = argumentIndex;
+			this.sourceExpression = sourceExpression;
+			this.argumentOffset = argumentOffset;
+			this.ownerClass = ownerClass;
+			this.ownerMethodName = ownerMethodName;
+			this.sourceRootLocal = sourceRootLocal;
+			this.ownerMethodStart = ownerMethodStart;
+			this.bindingStartOffset = bindingStartOffset;
+		}
+	}
+
+	private static final class ApplicableMethodArgumentBinding {
+		final @NotNull MethodArgumentBinding binding;
+		final @NotNull P3VariableAccessExpression contractTargetExpression;
+		final boolean applyToRootValue;
+
+		ApplicableMethodArgumentBinding(
+				@NotNull MethodArgumentBinding binding,
+				@NotNull P3VariableAccessExpression contractTargetExpression,
+				boolean applyToRootValue
+		) {
+			this.binding = binding;
+			this.contractTargetExpression = contractTargetExpression;
+			this.applyToRootValue = applyToRootValue;
+		}
+	}
+
+	private static final class MethodContractFileSnapshot {
+		final @NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> variables;
+		final @NotNull Map<String, List<MethodArgumentBinding>> methodArgumentBindings;
+		final @NotNull List<Parser3ClassUtils.MethodBoundary> methodBoundaries;
+		final @NotNull P3ImplicitBindingSemantics.ScopeIndex bindingScopes;
+		final @NotNull List<P3ParserOperation> operations;
+		final @NotNull List<P3VariableOccurrence> occurrences;
+		private final @NotNull Map<Integer, P3ValueGraph> valueGraphsByMethodStart = new HashMap<>();
+
+		MethodContractFileSnapshot(
+				@NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> variables,
+				@NotNull Map<String, List<MethodArgumentBinding>> methodArgumentBindings,
+				@NotNull List<Parser3ClassUtils.MethodBoundary> methodBoundaries,
+				@NotNull P3ImplicitBindingSemantics.ScopeIndex bindingScopes,
+				@NotNull List<P3ParserOperation> operations,
+				@NotNull List<P3VariableOccurrence> occurrences
+		) {
+			this.variables = variables;
+			this.methodArgumentBindings = methodArgumentBindings;
+			this.methodBoundaries = methodBoundaries;
+			this.bindingScopes = bindingScopes;
+			this.operations = operations;
+			this.occurrences = occurrences;
+		}
+
+		private @NotNull P3ValueGraph valueGraph(
+				@NotNull Parser3ClassUtils.MethodBoundary method
+		) {
+			P3ValueGraph cached = valueGraphsByMethodStart.get(method.start);
+			if (cached != null) return cached;
+			List<P3ParserOperation> methodOperations = new ArrayList<>();
+			for (P3ParserOperation operation : operations) {
+				if (operation.startOffset > method.start && operation.startOffset < method.end) {
+					methodOperations.add(operation);
+				}
+			}
+			List<P3VariableOccurrence> methodOccurrences = new ArrayList<>();
+			for (P3VariableOccurrence occurrence : occurrences) {
+				if (occurrence.offset > method.start && occurrence.offset < method.end) {
+					methodOccurrences.add(occurrence);
+				}
+			}
+			P3ValueGraph result = P3ValueGraph.fromOperations(
+					methodOperations,
+					methodOccurrences,
+					Integer.MAX_VALUE,
+					List.of(method));
+			valueGraphsByMethodStart.put(method.start, result);
+			return result;
+		}
+	}
+
+	private static final class CalleeParamReadContractKey {
+		final @NotNull VirtualFile methodFile;
+		final int methodOffset;
+		final int parameterIndex;
+		final @NotNull String documentRootPath;
+		final @NotNull String mainAutoPath;
+		final @NotNull String methodCompletionMode;
+		final @NotNull P3ScopeSnapshotCache.GenerationToken scopeGeneration;
+		final long projectRootStamp;
+		final long projectFileIndexStamp;
+		final long methodIndexStamp;
+		final long classIndexStamp;
+		final long variableIndexStamp;
+		final long useIndexStamp;
+		final long operationIndexStamp;
+
+		CalleeParamReadContractKey(
+				@NotNull VirtualFile methodFile,
+				int methodOffset,
+				int parameterIndex,
+				@NotNull String documentRootPath,
+				@NotNull String mainAutoPath,
+				@NotNull String methodCompletionMode,
+				@NotNull P3ScopeSnapshotCache.GenerationToken scopeGeneration,
+				long projectRootStamp,
+				long projectFileIndexStamp,
+				long methodIndexStamp,
+				long classIndexStamp,
+				long variableIndexStamp,
+				long useIndexStamp,
+				long operationIndexStamp
+		) {
+			this.methodFile = methodFile;
+			this.methodOffset = methodOffset;
+			this.parameterIndex = parameterIndex;
+			this.documentRootPath = documentRootPath;
+			this.mainAutoPath = mainAutoPath;
+			this.methodCompletionMode = methodCompletionMode;
+			this.scopeGeneration = scopeGeneration;
+			this.projectRootStamp = projectRootStamp;
+			this.projectFileIndexStamp = projectFileIndexStamp;
+			this.methodIndexStamp = methodIndexStamp;
+			this.classIndexStamp = classIndexStamp;
+			this.variableIndexStamp = variableIndexStamp;
+			this.useIndexStamp = useIndexStamp;
+			this.operationIndexStamp = operationIndexStamp;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) return true;
+			if (!(other instanceof CalleeParamReadContractKey key)) return false;
+			return methodOffset == key.methodOffset
+					&& parameterIndex == key.parameterIndex
+					&& projectRootStamp == key.projectRootStamp
+					&& projectFileIndexStamp == key.projectFileIndexStamp
+					&& methodIndexStamp == key.methodIndexStamp
+					&& classIndexStamp == key.classIndexStamp
+					&& variableIndexStamp == key.variableIndexStamp
+					&& useIndexStamp == key.useIndexStamp
+					&& operationIndexStamp == key.operationIndexStamp
+					&& methodFile.equals(key.methodFile)
+					&& documentRootPath.equals(key.documentRootPath)
+					&& mainAutoPath.equals(key.mainAutoPath)
+					&& methodCompletionMode.equals(key.methodCompletionMode)
+					&& scopeGeneration.equals(key.scopeGeneration);
+		}
+
+		@Override
+		public int hashCode() {
+			int result = methodFile.hashCode();
+			result = 31 * result + methodOffset;
+			result = 31 * result + parameterIndex;
+			result = 31 * result + documentRootPath.hashCode();
+			result = 31 * result + mainAutoPath.hashCode();
+			result = 31 * result + methodCompletionMode.hashCode();
+			result = 31 * result + scopeGeneration.hashCode();
+			result = 31 * result + Long.hashCode(projectRootStamp);
+			result = 31 * result + Long.hashCode(projectFileIndexStamp);
+			result = 31 * result + Long.hashCode(methodIndexStamp);
+			result = 31 * result + Long.hashCode(classIndexStamp);
+			result = 31 * result + Long.hashCode(variableIndexStamp);
+			result = 31 * result + Long.hashCode(useIndexStamp);
+			return 31 * result + Long.hashCode(operationIndexStamp);
+		}
+	}
+
+	private static final class CachedCalleeParamReadContract {
+		final @Nullable Map<String, P3HashEntry> hashKeys;
+		final long contentMutationGeneration;
+
+		CachedCalleeParamReadContract(
+				@Nullable Map<String, P3HashEntry> hashKeys,
+				long contentMutationGeneration
+		) {
+			this.hashKeys = hashKeys != null && !hashKeys.isEmpty()
+					? java.util.Collections.unmodifiableMap(new LinkedHashMap<>(hashKeys))
+					: null;
+			this.contentMutationGeneration = contentMutationGeneration;
+		}
+	}
+
+	private static final class CalleeParamReadContractTraversalBudget {
+		private final @NotNull Set<CalleeParamReadContractKey> methods = new HashSet<>();
+		private final @NotNull Set<VirtualFile> files = new HashSet<>();
+
+		boolean tryEnter(@NotNull CalleeParamReadContractKey key) {
+			if (methods.contains(key)) return true;
+			if (methods.size() >= CALLEE_PARAM_READ_CONTRACT_METHOD_LIMIT) return false;
+			if (!files.contains(key.methodFile)
+					&& files.size() >= CALLEE_PARAM_READ_CONTRACT_FILE_LIMIT) {
+				return false;
+			}
+			methods.add(key);
+			files.add(key.methodFile);
+			return true;
 		}
 	}
 
@@ -1312,6 +1743,7 @@ public final class P3VariableIndex implements Disposable {
 		private final @NotNull CursorContext cursorContext;
 		private final @NotNull P3VariableScopeContext variableScopeContext;
 		private final @NotNull ExternalVisibleVariablesSnapshot externalVisibleVariables;
+		private final @Nullable String validatedPrefix;
 
 		private RootCompletionSnapshot(
 				@NotNull VirtualFile currentFile,
@@ -1323,7 +1755,8 @@ public final class P3VariableIndex implements Disposable {
 				@NotNull P3ScopeSnapshotCache.SegmentToken segmentToken,
 				@NotNull CursorContext cursorContext,
 				@NotNull P3VariableScopeContext variableScopeContext,
-				@NotNull ExternalVisibleVariablesSnapshot externalVisibleVariables
+				@NotNull ExternalVisibleVariablesSnapshot externalVisibleVariables,
+				@Nullable String validatedPrefix
 		) {
 			this.currentFile = currentFile;
 			this.visibleVariables = visibleVariables;
@@ -1335,6 +1768,7 @@ public final class P3VariableIndex implements Disposable {
 			this.cursorContext = cursorContext;
 			this.variableScopeContext = variableScopeContext;
 			this.externalVisibleVariables = externalVisibleVariables;
+			this.validatedPrefix = validatedPrefix;
 		}
 	}
 
@@ -1356,6 +1790,7 @@ public final class P3VariableIndex implements Disposable {
 		public final @Nullable java.util.Map<String, P3HashEntry> hashKeys; // Ключи хеша (для hash-литералов)
 		public final @Nullable java.util.List<String> hashSourceVars; // Переменные-источники ключей хеша
 		public final boolean isAdditive;             // true если запись только добавляет структуру и не должна затирать тип
+		public final boolean isConditional;          // true если shape объединён через ветку ^if
 		public final boolean syntheticReadChainOnly; // true если точка перехода слабая и получена только из read-chain
 		public final boolean isLocal;                // true если простая $var локальна в своём методе
 
@@ -1410,6 +1845,23 @@ public final class P3VariableIndex implements Disposable {
 								boolean isMethodParam,
 								@Nullable String receiverVarKey,
 								boolean syntheticReadChainOnly) {
+			this(varKey, cleanName, className, ownerClass, file, offset, columns, columnShape, sourceVarKey,
+					methodName, targetClassName, hashKeys, hashSourceVars, isAdditive, isLocal,
+					isMethodParam, receiverVarKey, syntheticReadChainOnly, false);
+		}
+
+		private VisibleVariable(@NotNull String varKey, @NotNull String cleanName, @NotNull String className,
+								@Nullable String ownerClass, @NotNull VirtualFile file, int offset,
+								@Nullable List<String> columns, @Nullable String columnShape, @Nullable String sourceVarKey,
+								@Nullable String methodName, @Nullable String targetClassName,
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
+								@Nullable java.util.List<String> hashSourceVars,
+								boolean isAdditive,
+								boolean isLocal,
+								boolean isMethodParam,
+								@Nullable String receiverVarKey,
+								boolean syntheticReadChainOnly,
+								boolean isConditional) {
 			this.varKey = varKey;
 			this.cleanName = cleanName;
 			this.className = className;
@@ -1426,6 +1878,7 @@ public final class P3VariableIndex implements Disposable {
 			this.hashKeys = hashKeys;
 			this.hashSourceVars = hashSourceVars;
 			this.isAdditive = isAdditive;
+			this.isConditional = isConditional;
 			this.syntheticReadChainOnly = syntheticReadChainOnly;
 			this.isLocal = isLocal;
 			this.isMethodParam = isMethodParam;
@@ -1748,16 +2201,6 @@ public final class P3VariableIndex implements Disposable {
 		}
 	}
 
-	private static final class ArgumentRange {
-		final int start;
-		final int end;
-
-		ArgumentRange(int start, int end) {
-			this.start = start;
-			this.end = end;
-		}
-	}
-
 	private @NotNull CursorContext buildCursorContext(@NotNull VirtualFile file, int offset) {
 		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
 		ScopeFilesKey key = new ScopeFilesKey(file, offset);
@@ -1815,10 +2258,9 @@ public final class P3VariableIndex implements Disposable {
 				|| (method != null && method.hasLocals);
 
 		// Собираем видимую в текущей позиции иерархию классов (@BASE цепочка).
-		P3ScopeContext inheritanceScope =
-				getScopeContextForRequest(file, offset);
-		java.util.Set<String> classHierarchy =
-				buildClassHierarchy(ownerClass, inheritanceScope);
+		java.util.Set<String> classHierarchy = ownerClass != null
+				? buildClassHierarchy(ownerClass, getScopeContextForRequest(file, offset))
+				: java.util.Collections.emptySet();
 
 		result = new CursorContext(text, cb, mb, ownerClass, method, inheritedMainLocals, hasLocals, offset, classHierarchy);
 		if (cache.depth > 0) {
@@ -1965,7 +2407,7 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
-		return buildSemanticCurrentFileModel(ctx, currentFile, currentOffset).variables;
+		return parseCurrentFileSnapshot(ctx, currentFile, currentOffset).semanticVariables();
 	}
 
 	private @NotNull List<P3VariableOccurrence> parseCurrentFileOccurrences(
@@ -1974,6 +2416,63 @@ public final class P3VariableIndex implements Disposable {
 			int currentOffset
 	) {
 		return buildSemanticCurrentFileModel(ctx, currentFile, currentOffset).occurrences;
+	}
+
+	private @NotNull List<P3VariableOccurrence> parseCurrentFileOccurrences(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean resolveAllBindings,
+			@Nullable String requestedName,
+			boolean requestedNameIsPrefix
+	) {
+		if (resolveAllBindings && requestedName == null) {
+			return parseCurrentFileOccurrences(ctx, currentFile, currentOffset);
+		}
+		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
+		CurrentFileOccurrencesKey key = new CurrentFileOccurrencesKey(currentFile, currentOffset, requestedName, requestedNameIsPrefix);
+		if (cache.depth > 0) {
+			List<P3VariableOccurrence> cached = cache.currentFileOccurrences.get(key);
+			if (cached != null) {
+				P3CompletionPerfLog.recordCache("currentFileOccurrences", "requestHit");
+				return cached;
+			}
+		}
+		CurrentFileParseSnapshot snapshot =
+				parseCurrentFileSnapshot(ctx, currentFile, currentOffset);
+		List<P3ParserOperation> operations;
+		if (requestedName == null) {
+			operations = snapshot.operations;
+		} else {
+			operations = selectSupportedCurrentFileBindings(
+					ctx,
+					currentFile,
+					currentOffset,
+					snapshot.bindingOperations,
+					requestedName,
+					requestedNameIsPrefix
+			);
+		}
+		List<P3VariableOccurrence> occurrences = new ArrayList<>(
+				P3VariableFileIndex.buildOccurrencesFromOperations(
+						operations,
+						requestedName != null
+								? selectCurrentFileDataForName(snapshot.semanticVariables(), requestedName, requestedNameIsPrefix)
+								: snapshot.semanticVariables(),
+						currentFile
+				)
+		);
+		applyIteratorBindingLocality(
+				currentFile,
+				snapshot.bindingOperations,
+				occurrences
+		);
+		List<P3VariableOccurrence> result = List.copyOf(occurrences);
+		// Не сохраняем временный результат рекурсивной проверки типа iterator-а.
+		if (cache.depth > 0 && (requestedName == null || operations.isEmpty() || cache.resolvingImplicitBindings.isEmpty())) {
+			cache.currentFileOccurrences.put(key, result);
+		}
+		return result;
 	}
 
 	private @NotNull CurrentFileParseSnapshot parseCurrentFileSnapshot(
@@ -1991,25 +2490,26 @@ public final class P3VariableIndex implements Disposable {
 		}
 
 		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
-		ScopeFilesKey key = new ScopeFilesKey(currentFile, currentOffset);
+		VirtualFile key = currentFile;
 		if (cache.depth > 0) {
-			CurrentFileParseSnapshot cached = cache.parsedCurrentFiles.get(key);
-			if (cached != null) {
+			RootCompletionSnapshot rootSnapshot = cache.rootCompletionSnapshot;
+			if (rootSnapshot != null
+					&& rootSnapshot.currentFile.equals(currentFile)
+					&& rootSnapshot.currentFileParseSnapshot != null
+					&& ctx.text.equals(rootSnapshot.cursorContext.text)) {
+				P3CompletionPerfLog.recordCache("currentFileParse", "rootSnapshotHit");
+				cache.parsedCurrentFiles.put(key, new CachedCurrentFileParse(ctx.text, rootSnapshot.currentFileParseSnapshot));
+				return rootSnapshot.currentFileParseSnapshot;
+			}
+			CachedCurrentFileParse cached = cache.parsedCurrentFiles.get(key);
+			if (cached != null && cached.text.equals(ctx.text)) {
 				P3CompletionPerfLog.recordCache("currentFileParse", "requestHit");
 				if (DEBUG_PERF) {
 					System.out.println("[P3VarIndex.CACHE] currentFileParse request HIT"
 							+ " file=" + currentFile.getName()
 							+ " offset=" + currentOffset);
 				}
-				return cached;
-			}
-			RootCompletionSnapshot rootSnapshot = cache.rootCompletionSnapshot;
-			if (rootSnapshot != null
-					&& rootSnapshot.currentFile.equals(currentFile)
-					&& rootSnapshot.currentFileParseSnapshot != null) {
-				P3CompletionPerfLog.recordCache("currentFileParse", "rootSnapshotHit");
-				cache.parsedCurrentFiles.put(key, rootSnapshot.currentFileParseSnapshot);
-				return rootSnapshot.currentFileParseSnapshot;
+				return cached.snapshot;
 			}
 		}
 
@@ -2022,7 +2522,7 @@ public final class P3VariableIndex implements Disposable {
 			if (cached != null) {
 				P3CompletionPerfLog.recordCache("currentFileParse", "crossRequestHit");
 				if (cache.depth > 0) {
-					cache.parsedCurrentFiles.put(key, cached);
+					cache.parsedCurrentFiles.put(key, new CachedCurrentFileParse(ctx.text, cached));
 				}
 				if (DEBUG_PERF) {
 					System.out.println("[P3VarIndex.CACHE] currentFileParse crossRequest HIT"
@@ -2050,7 +2550,7 @@ public final class P3VariableIndex implements Disposable {
 			currentFileVariablesCache.put(crossRequestKey, snapshot);
 		}
 		if (cache.depth > 0) {
-			cache.parsedCurrentFiles.put(key, snapshot);
+			cache.parsedCurrentFiles.put(key, new CachedCurrentFileParse(ctx.text, snapshot));
 		}
 		P3CompletionPerfLog.recordCache("currentFileParse", "miss");
 		if (DEBUG_PERF) {
@@ -2071,8 +2571,26 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
+		return buildSemanticCurrentFileModel(ctx, currentFile, currentOffset, false);
+	}
+
+	private @NotNull SemanticCurrentFileModel buildSemanticCurrentFileModel(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean localProjection
+	) {
 		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
-		ScopeFilesKey key = new ScopeFilesKey(currentFile, currentOffset);
+		CurrentFileParseSnapshot snapshot = parseCurrentFileSnapshot(ctx, currentFile, currentOffset);
+		int position = currentOffset;
+		if (localProjection) {
+			position = 0;
+			for (P3IteratorBindingOperation binding : snapshot.bindingOperations) {
+				if (binding.startOffset < currentOffset) position++;
+			}
+		}
+		SemanticCurrentFileKey key = new SemanticCurrentFileKey(currentFile, position,
+				localProjection && ctx.method != null ? ctx.method.start : -1, localProjection);
 		if (cache.depth > 0) {
 			SemanticCurrentFileModel cached = cache.semanticCurrentFiles.get(key);
 			if (cached != null) {
@@ -2080,14 +2598,14 @@ public final class P3VariableIndex implements Disposable {
 			}
 		}
 
-		CurrentFileParseSnapshot snapshot =
-				parseCurrentFileSnapshot(ctx, currentFile, currentOffset);
+		long slowStart = slowNow();
+		P3CompletionPerfLog.recordCounter("currentFile.semanticModel.build");
 		Map<String, List<P3VariableFileIndex.VariableRecord>> variables =
-				withoutBindingCompatibilityVariables(
-						snapshot.variables,
-						snapshot.bindingParameterOffsets
-				);
+				snapshot.semanticVariables();
 		List<P3ParserOperation> operations = new ArrayList<>(snapshot.operations.size());
+		P3ValueGraph bindingDependencies = null;
+		int foreignSkipped = 0;
+		int foreignResolved = 0;
 		for (P3ParserOperation operation : snapshot.operations) {
 			if (!(operation instanceof P3IteratorBindingOperation binding)) {
 				operations.add(operation);
@@ -2095,6 +2613,30 @@ public final class P3VariableIndex implements Disposable {
 			}
 			if (binding.startOffset >= currentOffset) {
 				continue;
+			}
+			if (localProjection && !isBindingRelevantToCursorContext(binding, ctx, currentOffset)) {
+				foreignSkipped++;
+				continue;
+			}
+			if (!isBindingRelevantToCursorContext(binding, ctx, currentOffset)
+					&& !binding.receiverExpression.isEmpty()) {
+				if (bindingDependencies == null) {
+					bindingDependencies = currentFileBindingDependencies(ctx, currentFile, currentOffset, snapshot);
+				}
+				P3ValueId receiverValue = bindingDependencies.knownValueIdAt(
+						binding.receiverExpression,
+						binding.ownerClass,
+						binding.ownerMethod,
+						binding.ownerMethodHasLocals,
+						binding.startOffset);
+				// Чужая локальная привязка не нужна, если её значение не связано с общими полями.
+				if (receiverValue != null
+						&& bindingDependencies.hasOnlyLocalRuntimeAliases(receiverValue)) {
+					foreignSkipped++;
+					continue;
+				}
+				foreignResolved++;
+				P3CompletionPerfLog.recordCounter("currentFile.foreignBindingReceiver.resolve");
 			}
 			if (isImplicitBindingSupported(currentFile, binding)) {
 				operations.add(binding);
@@ -2105,32 +2647,16 @@ public final class P3VariableIndex implements Disposable {
 			}
 		}
 
-		List<P3VariableOccurrence> occurrences =
-				P3VariableFileIndex.buildOccurrencesFromOperations(
-						operations,
-						variables,
-						currentFile
-				);
-		for (int i = 0; i < occurrences.size(); i++) {
-			P3VariableOccurrence occurrence = occurrences.get(i);
-			if (occurrence.kind
-					!= P3VariableOccurrence.Kind.ITERATOR_BINDING) {
-				continue;
-			}
-			P3IteratorBindingOperation binding =
-					findBindingOperationForOccurrence(
-							snapshot.bindingOperations,
-							occurrence
-					);
-			if (binding == null) {
-				continue;
-			}
-			boolean local = isImplicitBindingLocal(
-					currentFile,
-					binding
-			);
-			occurrences.set(i, occurrence.withLocal(local));
-		}
+		P3VariableFileIndex.OccurrenceBuilder occurrenceBuilder = cache.depth > 0
+				? cache.semanticOccurrenceBuilders.computeIfAbsent(snapshot,
+						ignored -> new P3VariableFileIndex.OccurrenceBuilder(variables, currentFile))
+				: new P3VariableFileIndex.OccurrenceBuilder(variables, currentFile);
+		List<P3VariableOccurrence> occurrences = occurrenceBuilder.build(operations);
+		applyIteratorBindingLocality(
+				currentFile,
+				snapshot.bindingOperations,
+				occurrences
+		);
 
 		SemanticCurrentFileModel model = new SemanticCurrentFileModel(
 				variables,
@@ -2140,7 +2666,90 @@ public final class P3VariableIndex implements Disposable {
 		if (cache.depth > 0) {
 			cache.semanticCurrentFiles.put(key, model);
 		}
+		logSlow("semanticCurrentFileModel", slowStart,
+				"file=" + currentFile.getName()
+						+ " offset=" + currentOffset
+						+ " method=" + (ctx.method != null ? ctx.method.name : "")
+						+ " operations=" + operations.size()
+						+ " foreignSkipped=" + foreignSkipped
+						+ " foreignResolved=" + foreignResolved);
 		return model;
+	}
+
+	private @NotNull P3ValueGraph currentFileBindingDependencies(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull CurrentFileParseSnapshot snapshot
+	) {
+		return currentFileBindingDependencies(ctx, file, offset, snapshot, false, false);
+	}
+
+	private @NotNull P3ValueGraph currentFileBindingDependencies(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull CurrentFileParseSnapshot snapshot,
+			boolean conservativeIdentities
+	) {
+		return currentFileBindingDependencies(ctx, file, offset, snapshot, conservativeIdentities, true);
+	}
+
+	private @NotNull P3ValueGraph currentFileBindingDependencies(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull CurrentFileParseSnapshot snapshot,
+			boolean conservativeIdentities,
+			boolean methodProof
+	) {
+		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
+		boolean methodOnly = methodProof && canUseMethodLocalProjection(ctx);
+		BindingDependenciesKey key = new BindingDependenciesKey(file, offset, conservativeIdentities, methodOnly);
+		Map<BindingDependenciesKey, P3ValueGraph> graphs = cache.currentFileBindingDependencies;
+		P3ValueGraph cached = graphs.get(key);
+		if (cached != null) return cached;
+		int methodStart = methodOnly ? ctx.method.start : 0;
+		int methodEnd = methodOnly ? ctx.method.end : Integer.MAX_VALUE;
+		List<P3ParserOperation> operations = snapshot.operations.stream()
+				.filter(op -> op.startOffset >= methodStart && op.startOffset < methodEnd
+						&& isCurrentFileOperationVisibleAtOffset(op, offset, false)).toList();
+		List<P3VariableOccurrence> occurrences = snapshot.occurrences.stream()
+				.filter(op -> op.offset >= methodStart && op.offset < methodEnd
+						&& isCurrentFileOccurrenceVisibleAtOffset(op, offset, false)).toList();
+		List<Parser3ClassUtils.MethodBoundary> methods = ctx.methodBoundaries != null ? ctx.methodBoundaries : List.of();
+		P3ValueGraph graph = conservativeIdentities
+				? P3ValueGraph.forBindingDependencies(operations, occurrences, offset, methods)
+				: P3ValueGraph.fromOperations(operations, occurrences, offset, methods);
+		graphs.put(key, graph);
+		return graph;
+	}
+
+	private void applyIteratorBindingLocality(
+			@NotNull VirtualFile currentFile,
+			@NotNull List<P3IteratorBindingOperation> bindingOperations,
+			@NotNull List<P3VariableOccurrence> occurrences
+	) {
+		for (int i = 0; i < occurrences.size(); i++) {
+			P3VariableOccurrence occurrence = occurrences.get(i);
+			if (occurrence.kind
+					!= P3VariableOccurrence.Kind.ITERATOR_BINDING) {
+				continue;
+			}
+			P3IteratorBindingOperation binding =
+					findBindingOperationForOccurrence(
+							bindingOperations,
+							occurrence
+					);
+			if (binding != null) {
+				occurrences.set(
+						i,
+						occurrence.withLocal(
+								isImplicitBindingLocal(currentFile, binding)
+						)
+				);
+			}
+		}
 	}
 
 	private static @NotNull Map<String, List<P3VariableFileIndex.VariableRecord>>
@@ -2166,6 +2775,109 @@ public final class P3VariableIndex implements Disposable {
 			}
 		}
 		return result.isEmpty() ? Map.of() : java.util.Collections.unmodifiableMap(result);
+	}
+
+	private @NotNull P3ImplicitBindingSemantics.ScopeIndex currentFileBindingScopes(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean resolveAllBindings,
+			@Nullable String requestedName,
+			boolean requestedNameIsPrefix
+	) {
+		if (resolveAllBindings && requestedName == null) {
+			return buildSemanticCurrentFileModel(
+					ctx,
+					currentFile,
+					currentOffset
+			).bindingScopes;
+		}
+		CurrentFileParseSnapshot snapshot =
+				parseCurrentFileSnapshot(ctx, currentFile, currentOffset);
+		if (requestedName == null) {
+			return snapshot.bindingScopes();
+		}
+		return P3ImplicitBindingSemantics.scopeIndex(
+				selectSupportedCurrentFileBindings(
+						ctx,
+						currentFile,
+						currentOffset,
+						snapshot.bindingOperations,
+						requestedName,
+						requestedNameIsPrefix
+				)
+		);
+	}
+
+	private @NotNull List<P3ParserOperation> selectSupportedCurrentFileBindings(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull List<P3IteratorBindingOperation> bindings,
+			@NotNull String requestedName,
+			boolean requestedNameIsPrefix
+	) {
+		List<P3ParserOperation> result = new ArrayList<>();
+		for (P3IteratorBindingOperation binding : bindings) {
+			if (!isBindingRelevantToCursorContext(binding, ctx, currentOffset)
+					|| !bindingDefinesRequestedName(
+							binding,
+							requestedName,
+							requestedNameIsPrefix
+					)) {
+				continue;
+			}
+			if (isImplicitBindingSupported(currentFile, binding)) {
+				result.add(binding);
+			}
+		}
+		return List.copyOf(result);
+	}
+
+	private static boolean isBindingRelevantToCursorContext(
+			@NotNull P3IteratorBindingOperation binding,
+			@NotNull CursorContext ctx,
+			int currentOffset
+	) {
+		String ownerMethod = ctx.method != null ? ctx.method.name : null;
+		return binding.bindingStartOffset < currentOffset
+				&& Objects.equals(binding.ownerClass, ctx.ownerClass)
+				&& Objects.equals(binding.ownerMethod, ownerMethod);
+	}
+
+	private static boolean bindingDefinesRequestedName(
+			@NotNull P3IteratorBindingOperation binding,
+			@NotNull String requestedName,
+			boolean requestedNameIsPrefix
+	) {
+		return matchesRequestedName(
+				binding.keyParameterName,
+				requestedName,
+				requestedNameIsPrefix
+		) || matchesRequestedName(
+				binding.valueParameterName,
+				requestedName,
+				requestedNameIsPrefix
+		);
+	}
+
+	private static boolean matchesRequestedName(
+			@Nullable String candidate,
+			@NotNull String requestedName,
+			boolean requestedNameIsPrefix
+	) {
+		if (candidate == null) return false;
+		if (!requestedNameIsPrefix) {
+			return candidate.equals(requestedName);
+		}
+		return candidate.length() >= requestedName.length()
+				&& candidate.regionMatches(
+						true,
+						0,
+						requestedName,
+						0,
+						requestedName.length()
+				);
 	}
 
 	private boolean isImplicitBindingSupported(
@@ -2243,7 +2955,7 @@ public final class P3VariableIndex implements Disposable {
 				P3ResolverContext.Mode.TYPE_INFERENCE,
 				P3ResolverContext.LookupMode.READ,
 				false
-		);
+		).withClassOnly(true);
 		P3ResolveResult local = resolveChainResultCached(
 				receiverChain,
 				localContext,
@@ -2255,30 +2967,25 @@ public final class P3VariableIndex implements Disposable {
 			return localClass;
 		}
 
-		P3ScopeContext scopeContext = new P3ScopeContext(
-				project,
-				file,
-				operationOffset
-		);
+		P3ScopeContext scopeContext = getScopeContextForRequest(file, operationOffset);
 		cacheScopeContextForRequest(scopeContext, operationOffset);
 		List<VirtualFile> visibleFiles = scopeContext.getVariableSearchFiles();
 		if (visibleFiles.size() == 1 && file.equals(visibleFiles.get(0))) {
-			return localClass;
+			local = resolveChainResultCached(receiverChain, localContext.withClassOnly(false), List.of(file), false);
+			return local != null ? local.currentShape.className : localClass;
 		}
+		P3ResolverContext visibleContext = new P3ResolverContext(project, file, operationOffset, visibleFiles,
+				P3ResolverContext.Mode.TYPE_INFERENCE, P3ResolverContext.LookupMode.READ, false);
 		P3ResolveResult resolved = resolveChainResultCached(
 				receiverChain,
-				new P3ResolverContext(
-						project,
-						file,
-						operationOffset,
-						visibleFiles,
-						P3ResolverContext.Mode.TYPE_INFERENCE,
-						P3ResolverContext.LookupMode.READ,
-						false
-				),
+				visibleContext.withClassOnly(true),
 				null,
 				true
 		);
+		if (resolved != null && P3ImplicitBindingSemantics.isKnownClass(resolved.currentShape.className)) {
+			return resolved.currentShape.className;
+		}
+		resolved = resolveChainResultCached(receiverChain, visibleContext, null, true);
 		return resolved != null ? resolved.currentShape.className : localClass;
 	}
 
@@ -2325,8 +3032,59 @@ public final class P3VariableIndex implements Disposable {
 			int currentOffset,
 			boolean hideIncompleteReadChains
 	) {
+		return buildCurrentFileValueGraph(
+				ctx,
+				currentFile,
+				currentOffset,
+				hideIncompleteReadChains,
+				false);
+	}
+
+	private @NotNull P3ValueGraph buildCurrentFileValueGraph(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean hideIncompleteReadChains,
+			boolean scopedLocalRoots
+	) {
+		return buildCurrentFileValueGraph(ctx, currentFile, currentOffset, hideIncompleteReadChains, scopedLocalRoots, null);
+	}
+
+	private @NotNull P3ValueGraph buildCurrentFileValueGraph(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean hideIncompleteReadChains,
+			boolean scopedLocalRoots,
+			@Nullable String requestedRoot
+	) {
+		return buildCurrentFileValueGraph(ctx, currentFile, currentOffset, hideIncompleteReadChains,
+				scopedLocalRoots, requestedRoot, List.of());
+	}
+
+	private @NotNull P3ValueGraph buildCurrentFileValueGraph(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean hideIncompleteReadChains,
+			boolean scopedLocalRoots,
+			@Nullable String requestedRoot,
+			@NotNull List<String> argumentIdentityPaths
+	) {
 		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
-		CurrentFileValueGraphKey key = new CurrentFileValueGraphKey(currentFile, currentOffset, hideIncompleteReadChains);
+		boolean localProjection = requestedRoot != null && (scopedLocalRoots
+				? canProjectLocalIdentityGraph(ctx, currentFile, currentOffset,
+						P3VariableAccessExpression.parse(requestedRoot).root)
+				: canProjectLocalValueGraph(ctx, currentFile, currentOffset, requestedRoot));
+		boolean identityProjection = scopedLocalRoots && localProjection
+				&& canSkipBindingTypesForIdentity(ctx, currentFile, currentOffset, requestedRoot, argumentIdentityPaths);
+		CurrentFileValueGraphKey key = new CurrentFileValueGraphKey(
+				currentFile,
+				currentOffset,
+				hideIncompleteReadChains,
+				scopedLocalRoots,
+				localProjection,
+				identityProjection ? requestedRoot + "\n" + String.join("\n", argumentIdentityPaths) : null);
 		if (cache.depth > 0) {
 			P3ValueGraph cached = cache.currentFileValueGraphs.get(key);
 			if (cached != null) {
@@ -2340,24 +3098,42 @@ public final class P3VariableIndex implements Disposable {
 		}
 
 		long graphStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		SemanticCurrentFileModel snapshot =
-				buildSemanticCurrentFileModel(ctx, currentFile, currentOffset);
+		SemanticCurrentFileModel snapshot;
+		if (identityProjection) {
+			CurrentFileParseSnapshot parsed = parseCurrentFileSnapshot(ctx, currentFile, currentOffset);
+			List<P3ParserOperation> identityOperations = parsed.operations.stream()
+					.filter(operation -> !(operation instanceof P3IteratorBindingOperation)).toList();
+			P3VariableFileIndex.OccurrenceBuilder builder = cache.semanticOccurrenceBuilders.computeIfAbsent(parsed,
+					ignored -> new P3VariableFileIndex.OccurrenceBuilder(parsed.semanticVariables(), currentFile));
+			snapshot = new SemanticCurrentFileModel(parsed.semanticVariables(), builder.build(identityOperations), identityOperations);
+			P3CompletionPerfLog.recordCounter("callerIdentity.unrelatedBindingTypesSkipped");
+		} else {
+			snapshot = buildSemanticCurrentFileModel(ctx, currentFile, currentOffset, localProjection);
+		}
 		List<P3ParserOperation> visibleOperations = new ArrayList<>();
 		for (P3ParserOperation operation : snapshot.operations) {
-			if (isCurrentFileOperationVisibleAtOffset(operation, currentOffset, hideIncompleteReadChains)) {
+			if ((!localProjection || operation.startOffset >= ctx.method.start && operation.startOffset < ctx.method.end)
+					&& isCurrentFileOperationVisibleAtOffset(operation, currentOffset, hideIncompleteReadChains)) {
 				visibleOperations.add(operation);
 			}
 		}
 		List<P3VariableOccurrence> visibleOccurrences = new ArrayList<>();
 		for (P3VariableOccurrence occurrence : snapshot.occurrences) {
-			if (isCurrentFileOccurrenceVisibleAtOffset(occurrence, currentOffset, hideIncompleteReadChains)) {
+			if ((!localProjection || occurrence.offset >= ctx.method.start && occurrence.offset < ctx.method.end)
+					&& isCurrentFileOccurrenceVisibleAtOffset(occurrence, currentOffset, hideIncompleteReadChains)) {
 				visibleOccurrences.add(occurrence);
 			}
 		}
-		P3ValueGraph graph = P3ValueGraph.fromOperations(
-				visibleOperations,
-				visibleOccurrences,
-				currentOffset);
+		P3ValueGraph graph = scopedLocalRoots
+				? P3ValueGraph.fromOperations(
+						visibleOperations,
+						visibleOccurrences,
+						currentOffset,
+						ctx.methodBoundaries != null ? ctx.methodBoundaries : List.of())
+				: P3ValueGraph.fromOperations(
+						visibleOperations,
+						visibleOccurrences,
+						currentOffset);
 		if (cache.depth > 0) {
 			cache.currentFileValueGraphs.put(key, graph);
 		}
@@ -2370,6 +3146,107 @@ public final class P3VariableIndex implements Disposable {
 					+ " visibleOccurrences=" + visibleOccurrences.size());
 		}
 		return graph;
+	}
+
+	private boolean canSkipBindingTypesForIdentity(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull String expressionText,
+			@NotNull List<String> argumentIdentityPaths
+	) {
+		CurrentFileParseSnapshot snapshot = parseCurrentFileSnapshot(ctx, file, offset);
+		Set<String> paths = new LinkedHashSet<>(argumentIdentityPaths);
+		paths.add(expressionText);
+		Set<String> roots = new HashSet<>();
+		for (String path : paths) roots.add(P3VariableAccessExpression.parse(path).root);
+		for (P3IteratorBindingOperation binding : snapshot.bindingOperations) {
+			if (isBindingRelevantToCursorContext(binding, ctx, offset)
+					&& (roots.contains(binding.keyParameterName) || roots.contains(binding.valueParameterName))) return false;
+		}
+		P3ValueGraph dependencies = currentFileBindingDependencies(ctx, file, offset, snapshot, true);
+		List<P3ValueId> values = new ArrayList<>();
+		for (String path : paths) {
+			P3VariableAccessExpression expression = P3VariableAccessExpression.parse(path);
+			for (int size = 1; size <= expression.segments.size(); size++) {
+				String prefix = P3VariableAccessExpression.buildChain(expression.segments, expression.segmentAccessKinds, size);
+				values.add(dependencies.valueId("$" + prefix, ctx.ownerClass,
+						ctx.method != null ? ctx.method.name : null,
+						ctx.method != null && ctx.method.isVariableLocal(expression.root)));
+			}
+		}
+		for (P3IteratorBindingOperation binding : snapshot.bindingOperations) {
+			if (isBindingRelevantToCursorContext(binding, ctx, offset)
+					&& dependencies.bindingMayAffectIdentities(binding, values)) return false;
+		}
+		return true;
+	}
+
+	private static boolean canUseMethodLocalProjection(@NotNull CursorContext ctx) {
+		if (ctx.method == null) return false;
+		if (ctx.methodBoundaries != null) {
+			for (Parser3ClassUtils.MethodBoundary method : ctx.methodBoundaries) {
+				if (method.start < ctx.method.start && method.name.equals(ctx.method.name)
+						&& Objects.equals(method.ownerClass, ctx.method.ownerClass)) return false;
+			}
+		}
+		return true;
+	}
+
+	private boolean canProjectLocalIdentityGraph(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull String root
+	) {
+		if (!canUseMethodLocalProjection(ctx) || !ctx.method.isVariableLocal(root)) return false;
+		CurrentFileParseSnapshot snapshot = parseCurrentFileSnapshot(ctx, file, offset);
+		P3ValueGraph graph = currentFileBindingDependencies(ctx, file, offset, snapshot, false);
+		P3ValueId value = graph.valueId("$" + root, ctx.ownerClass, ctx.method.name, true);
+		return graph.hasOnlyLocalIdentityTree(value, ctx.ownerClass, ctx.method.name, offset);
+	}
+
+	private boolean canProjectLocalValueGraph(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull String root
+	) {
+		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
+		LocalValueProjectionKey key = new LocalValueProjectionKey(file, offset, root);
+		Boolean cached = cache.localValueProjections.get(key);
+		if (cached != null) return cached;
+		cache.localValueProjections.put(key, false);
+		boolean projected = computeLocalValueProjection(ctx, file, offset, root);
+		cache.localValueProjections.put(key, projected);
+		return projected;
+	}
+
+	private boolean computeLocalValueProjection(
+			@NotNull CursorContext ctx,
+			@NotNull VirtualFile file,
+			int offset,
+			@NotNull String root
+	) {
+		if (!ctx.hasLocals || !canUseMethodLocalProjection(ctx)) return false;
+		VisibleVariable variable = findVariableInCurrentFileRaw(root, file, offset);
+		if (variable == null || !variable.isLocal || variable.isMethodParam) return false;
+		String sourceRoot = root;
+		if (variable.sourceRef.isForeachScoped()) {
+			CurrentFileParseSnapshot snapshot = parseCurrentFileSnapshot(ctx, file, offset);
+			P3IteratorBindingOperation binding = snapshot.bindingScopes().find(ctx.ownerClass, ctx.method.name,
+					extractPureVarName(root), offset);
+			if (binding == null) return false;
+			sourceRoot = P3VariableAccessExpression.parse(stripDollar(binding.receiverExpression)).root;
+			variable = findVariableInCurrentFileRaw(sourceRoot, file, binding.startOffset);
+			if (variable == null || !variable.isLocal || variable.isMethodParam) return false;
+		}
+		if (variable.sourceRef.kind != P3SourceRef.Kind.NONE
+				|| variable.isConditional || variable.syntheticReadChainOnly) return false;
+		CurrentFileParseSnapshot snapshot = parseCurrentFileSnapshot(ctx, file, offset);
+		P3ValueGraph graph = currentFileBindingDependencies(ctx, file, offset, snapshot, false);
+		P3ValueId value = graph.knownValueIdAt("$" + sourceRoot, ctx.ownerClass, ctx.method.name, true, offset);
+		return value != null && graph.hasOnlyLocalValueTree(value, ctx.ownerClass, ctx.method.name, offset, ctx.method.parameterNames);
 	}
 
 	private static boolean isCurrentFileOperationVisibleAtOffset(
@@ -2421,7 +3298,8 @@ public final class P3VariableIndex implements Disposable {
 
 	private @NotNull P3ValueGraph buildValueGraphForFile(
 			@NotNull VirtualFile graphFile,
-			@NotNull P3ResolverContext context
+			@NotNull P3ResolverContext context,
+			@NotNull String requestedRoot
 	) {
 		if (graphFile.equals(context.currentFile)) {
 			CursorContext cursorContext = buildCursorContext(context.currentFile, context.offset);
@@ -2429,7 +3307,7 @@ public final class P3VariableIndex implements Disposable {
 					cursorContext,
 					context.currentFile,
 					context.offset,
-					context.mode == P3ResolverContext.Mode.COMPLETION);
+					context.mode == P3ResolverContext.Mode.COMPLETION, false, requestedRoot);
 		}
 
 		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
@@ -2511,7 +3389,8 @@ public final class P3VariableIndex implements Disposable {
 					operation.ownerClass,
 					operation.ownerMethod,
 					operation.rightHandExpression,
-					operation.valueShape
+					operation.valueShape,
+					operation.effect
 			);
 			case MUTATION -> new P3MutationOperation(
 					operation.expression,
@@ -2554,7 +3433,8 @@ public final class P3VariableIndex implements Disposable {
 					operation.endOffset,
 					operation.ownerClass,
 					operation.ownerMethod,
-					operation.sourceExpression
+					operation.sourceExpression,
+					operation.effect
 			);
 			case COPY -> new P3CopyOperation(
 					operation.expression,
@@ -2566,7 +3446,8 @@ public final class P3VariableIndex implements Disposable {
 					operation.ownerClass,
 					operation.ownerMethod,
 					operation.sourceExpression,
-					operation.valueShape
+					operation.valueShape,
+					operation.effect
 			);
 			case CALL, CONSTRUCTOR_CALL -> null;
 		};
@@ -2715,6 +3596,27 @@ public final class P3VariableIndex implements Disposable {
 		return cached.getSearchFiles().equals(visibleFiles) ? cached : null;
 	}
 
+	private @NotNull P3VariableScopeContext getVariableScopeContextForVisibleFiles(
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int cursorOffset
+	) {
+		P3VariableScopeContext cachedScopeContext =
+				getCachedVariableScopeContext(currentFile, cursorOffset, visibleFiles);
+		if (cachedScopeContext != null) {
+			return cachedScopeContext;
+		}
+		P3ScopeContext stableScopeContext = getScopeContextForRequest(currentFile, cursorOffset);
+		if (stableScopeContext.getVariableSearchFiles().equals(visibleFiles)) {
+			return new P3VariableScopeContext(stableScopeContext, cursorOffset);
+		}
+		P3ScopeContext.VariableSearchData variableSearchData = P3ScopeContext.buildVariableSearchData(
+				project, currentFile, cursorOffset, visibleFiles);
+		return new P3VariableScopeContext(
+				project, currentFile, cursorOffset, variableSearchData.files,
+				variableSearchData.useOffsetMap, variableSearchData.sourceMaxOffsetMap);
+	}
+
 	public @NotNull List<VisibleVariable> getVisibleVariables(
 			@NotNull P3VariableScopeContext scopeContext
 	) {
@@ -2725,6 +3627,67 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull P3VariableScopeContext scopeContext
 	) {
 		return new ArrayList<>(getRootCompletionSnapshot(scopeContext).visibleVariables);
+	}
+
+	public @NotNull List<VisibleVariable> getVisibleVariablesForRootCompletion(
+			@NotNull P3VariableScopeContext scopeContext,
+			@NotNull String typedPrefix
+	) {
+		if (typedPrefix.isEmpty()) {
+			return getVisibleVariablesForRootCompletion(scopeContext);
+		}
+		RootVisibleVariablesKey key = buildRootVisibleVariablesKey(scopeContext);
+		RootCompletionSnapshot cached = null;
+		if (key != null) {
+			synchronized (rootVisibleVariablesCacheLock) {
+				cached = rootVisibleVariablesCache.get(key);
+				if (cached != null
+						&& cached.validatedPrefix != null
+						&& startsWithIgnoreCase(typedPrefix, cached.validatedPrefix)) {
+					touchActiveCompletionFileStateLocked(scopeContext.getCurrentFile());
+					activeRootCompletionSnapshots.put(scopeContext.getCurrentFile(), cached);
+					activateRootCompletionSnapshot(cached);
+					P3CompletionPerfLog.recordCache("rootVisibleVariablesCrossRequest", "hit");
+					return new ArrayList<>(cached.visibleVariables);
+				}
+			}
+			if (cached != null) {
+				activateRootCompletionSnapshot(cached);
+				P3CompletionPerfLog.recordCache("rootVisibleVariablesCrossRequest", "hit");
+			} else {
+				P3CompletionPerfLog.recordCache("rootVisibleVariablesCrossRequest", "miss");
+			}
+		}
+		List<VisibleVariable> visibleVariables = getVisibleVariables(
+				scopeContext,
+				false,
+				typedPrefix,
+				true
+		);
+		RootCompletionSnapshot snapshot = buildRootCompletionSnapshot(
+				scopeContext,
+				visibleVariables,
+				typedPrefix
+		);
+		if (key != null) {
+			RootVisibleVariablesKey currentKey = buildRootVisibleVariablesKey(scopeContext);
+			if (!key.equals(currentKey)) {
+				P3CompletionPerfLog.recordCounter("rootVisibleVariables.concurrentDiscard");
+				throw new ProcessCanceledException();
+			}
+		}
+		synchronized (rootVisibleVariablesCacheLock) {
+			if (key != null) {
+				rootVisibleVariablesCache.put(key, snapshot);
+			}
+			touchActiveCompletionFileStateLocked(scopeContext.getCurrentFile());
+			activeRootCompletionSnapshots.put(
+					scopeContext.getCurrentFile(),
+					snapshot
+			);
+		}
+		activateRootCompletionSnapshot(snapshot);
+		return new ArrayList<>(snapshot.visibleVariables);
 	}
 
 	public @NotNull RootCompletionSnapshot getRootCompletionSnapshot(
@@ -2740,7 +3703,7 @@ public final class P3VariableIndex implements Disposable {
 		}
 		synchronized (rootVisibleVariablesCacheLock) {
 			RootCompletionSnapshot cached = rootVisibleVariablesCache.get(key);
-			if (cached != null) {
+			if (cached != null && cached.validatedPrefix == null) {
 				touchActiveCompletionFileStateLocked(scopeContext.getCurrentFile());
 				activeRootCompletionSnapshots.put(scopeContext.getCurrentFile(), cached);
 				activateRootCompletionSnapshot(cached);
@@ -2807,6 +3770,14 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull P3VariableScopeContext scopeContext,
 			@NotNull List<VisibleVariable> visibleVariables
 	) {
+		return buildRootCompletionSnapshot(scopeContext, visibleVariables, null);
+	}
+
+	private @NotNull RootCompletionSnapshot buildRootCompletionSnapshot(
+			@NotNull P3VariableScopeContext scopeContext,
+			@NotNull List<VisibleVariable> visibleVariables,
+			@Nullable String validatedPrefix
+	) {
 		CursorContext cursorContext = buildCursorContext(
 				scopeContext.getCurrentFile(), scopeContext.getCursorOffset());
 		CurrentFileParseSnapshot currentFileParseSnapshot = cursorContext.text != null
@@ -2831,7 +3802,16 @@ public final class P3VariableIndex implements Disposable {
 						scopeContext.getCurrentFile(), scopeContext.getCursorOffset()),
 				cursorContext,
 				scopeContext,
-				externalVisibleVariables);
+				externalVisibleVariables,
+				validatedPrefix);
+	}
+
+	private static boolean startsWithIgnoreCase(
+			@NotNull String value,
+			@NotNull String prefix
+	) {
+		return value.length() >= prefix.length()
+				&& value.regionMatches(true, 0, prefix, 0, prefix.length());
 	}
 
 	private @Nullable RootVisibleVariablesKey buildRootVisibleVariablesKey(
@@ -3110,13 +4090,27 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull P3VariableScopeContext scopeContext,
 			boolean inferMethodParamCallSiteShape
 	) {
-		return getVisibleVariables(scopeContext, inferMethodParamCallSiteShape, null);
+		return getVisibleVariables(scopeContext, inferMethodParamCallSiteShape, null, false);
 	}
 
 	private @NotNull List<VisibleVariable> getVisibleVariables(
 			@NotNull P3VariableScopeContext scopeContext,
 			boolean inferMethodParamCallSiteShape,
 			@Nullable String requestedCurrentName
+	) {
+		return getVisibleVariables(
+				scopeContext,
+				inferMethodParamCallSiteShape,
+				requestedCurrentName,
+				false
+		);
+	}
+
+	private @NotNull List<VisibleVariable> getVisibleVariables(
+			@NotNull P3VariableScopeContext scopeContext,
+			boolean inferMethodParamCallSiteShape,
+			@Nullable String requestedCurrentName,
+			boolean requestedCurrentNameIsPrefix
 	) {
 		long startTime = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		long slowStart = slowNow();
@@ -3242,7 +4236,11 @@ public final class P3VariableIndex implements Disposable {
 			long slowCurrentCollectStart = slowNow();
 			Map<String, List<P3VariableFileIndex.VariableRecord>> currentDataForCollection =
 					requestedCurrentName != null
-							? selectCurrentFileDataForName(currentFileData, requestedCurrentName)
+							? selectCurrentFileDataForName(
+									currentFileData,
+									requestedCurrentName,
+									requestedCurrentNameIsPrefix
+							)
 							: currentFileData;
 			collectVisibleFromFileData(
 					currentDataForCollection,
@@ -3250,10 +4248,14 @@ public final class P3VariableIndex implements Disposable {
 					ctx,
 					cursorOffset,
 					true,
-					buildSemanticCurrentFileModel(
+					currentFileBindingScopes(
 							ctx,
 							currentFile,
-							cursorOffset).bindingScopes,
+							cursorOffset,
+							inferMethodParamCallSiteShape,
+							requestedCurrentName,
+							requestedCurrentNameIsPrefix
+					),
 					dedup,
 					dedupEffectiveOffset);
 			logSlow("getVisibleVariablesStage", slowCurrentCollectStart,
@@ -3307,12 +4309,21 @@ public final class P3VariableIndex implements Disposable {
 			paramsCount = params.size();
 			for (MethodParamDescriptor param : params) {
 				String paramName = param.name;
-				if (requestedCurrentName != null && !requestedCurrentName.equals(paramName)) {
+				if (requestedCurrentName != null
+						&& !matchesRequestedName(
+								paramName,
+								requestedCurrentName,
+								requestedCurrentNameIsPrefix
+						)) {
 					continue;
 				}
 				String dedupKey = paramName + "|null";
 				VisibleVariable localAssignment = findLocalAssignmentInCurrentMethod(dedup, paramName, currentFile, ctx.method);
-				if (localAssignment != null && !isSyntheticReadChainOnly(localAssignment)) continue;
+				if (localAssignment != null
+						&& !localAssignment.isConditional
+						&& !isSyntheticReadChainOnly(localAssignment)) {
+					continue;
+				}
 				long parameterTypeStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
 				String paramType = findParameterType(paramName, currentFile, cursorOffset);
 				if (DEBUG_PERF) {
@@ -3323,7 +4334,9 @@ public final class P3VariableIndex implements Disposable {
 								param,
 								currentFile,
 								scopeContext,
-								ctx.method
+								ctx.method,
+								false,
+								requestedCurrentName == null
 						)
 						: null;
 				VisibleVariable specialParam = createSpecialMethodParam(paramName, currentFile, param.offset, ctx.method, ctx.text);
@@ -3333,8 +4346,8 @@ public final class P3VariableIndex implements Disposable {
 				VisibleVariable shapedMethodParam = specialParam != null
 						? methodParam
 						: applyMethodParamCallSiteShape(methodParam, callSiteShape);
-				// Synthetic read-chain только дополняет shape параметра, но не становится root definition.
-				dedup.put(dedupKey, mergeMethodParamWithSyntheticReadChain(shapedMethodParam, localAssignment));
+				// Read-chain и условная запись дополняют входной shape параметра.
+				dedup.put(dedupKey, mergeMethodParamWithLocalShape(shapedMethodParam, localAssignment));
 			}
 		}
 		logSlow("getVisibleVariablesStage", slowParamsStart,
@@ -3357,10 +4370,17 @@ public final class P3VariableIndex implements Disposable {
 				ctx,
 				currentFile,
 				cursorOffset,
+				inferMethodParamCallSiteShape,
 				requestedCurrentName,
+				requestedCurrentNameIsPrefix,
 				dedup,
 				dedupEffectiveOffset);
-		if (requestedCurrentName == null || "result".equals(requestedCurrentName)) {
+		if (requestedCurrentName == null
+				|| matchesRequestedName(
+						"result",
+						requestedCurrentName,
+						requestedCurrentNameIsPrefix
+				)) {
 			addImplicitResultVariable(ctx, currentFile, dedup, dedupEffectiveOffset);
 		}
 		logSlow("getVisibleVariablesStage", slowBindingsStart,
@@ -3378,6 +4398,13 @@ public final class P3VariableIndex implements Disposable {
 		}
 
 		List<VisibleVariable> result = new ArrayList<>(dedup.values());
+		if (requestedCurrentName != null) {
+			result.removeIf(variable -> !matchesRequestedName(
+					variable.cleanName,
+					requestedCurrentName,
+					requestedCurrentNameIsPrefix
+			));
+		}
 		if (fastRequestKey != null) {
 			requestCache.visibleVariablesFast.put(fastRequestKey, result);
 		}
@@ -3396,11 +4423,16 @@ public final class P3VariableIndex implements Disposable {
 
 	private static @NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> selectCurrentFileDataForName(
 			@NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> fileData,
-			@NotNull String requestedName
+			@NotNull String requestedName,
+			boolean requestedNameIsPrefix
 	) {
 		Map<String, List<P3VariableFileIndex.VariableRecord>> result = new LinkedHashMap<>();
 		for (Map.Entry<String, List<P3VariableFileIndex.VariableRecord>> entry : fileData.entrySet()) {
-			if (requestedName.equals(extractPureVarName(entry.getKey()))) {
+			if (matchesRequestedName(
+					extractPureVarName(entry.getKey()),
+					requestedName,
+					requestedNameIsPrefix
+			)) {
 				result.put(entry.getKey(), entry.getValue());
 			}
 		}
@@ -3587,16 +4619,8 @@ public final class P3VariableIndex implements Disposable {
 			P3CompletionPerfLog.recordCache("externalVariableFileData", "miss");
 			FileDocumentManager documentManager = FileDocumentManager.getInstance();
 			Document document = documentManager.getCachedDocument(file);
-			Map<String, List<P3VariableFileIndex.VariableRecord>> indexed;
-			if (document != null && documentManager.isDocumentUnsaved(document)) {
-				String text = document.getImmutableCharSequence().toString();
-				P3CompletionPerfLog.recordParsedChars("externalVariableFileDataUnsaved", text.length());
-				indexed = P3VariableFileIndex.parseVariablesFromText(text);
-			} else {
-				P3CompletionPerfLog.recordIndexAccess("getFileData", "parser3.variables");
-				indexed = FileBasedIndex.getInstance()
-						.getFileData(P3VariableFileIndex.NAME, file, project);
-			}
+			Map<String, List<P3VariableFileIndex.VariableRecord>> indexed =
+					loadExternalVariableFileData(file, documentManager, document);
 			Map<String, List<P3VariableFileIndex.VariableRecord>> immutable =
 					copyVariableFileData(indexed);
 			if (!file.isValid() || contentStamp != getFileContentStampForCache(file)) {
@@ -3632,6 +4656,34 @@ public final class P3VariableIndex implements Disposable {
 			return immutable;
 		}
 		throw new ProcessCanceledException();
+	}
+
+	private @NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> loadExternalVariableFileData(
+			@NotNull VirtualFile file,
+			@NotNull FileDocumentManager documentManager,
+			@Nullable Document document
+	) {
+		if (document != null && documentManager.isDocumentUnsaved(document)) {
+			String text = document.getImmutableCharSequence().toString();
+			P3CompletionPerfLog.recordParsedChars("externalVariableFileDataUnsaved", text.length());
+			return P3VariableFileIndex.parseVariablesFromText(text);
+		}
+
+		P3CompletionPerfLog.recordIndexAccess("getFileData", "parser3.variables");
+		Map<String, List<P3VariableFileIndex.VariableRecord>> indexed = FileBasedIndex.getInstance()
+				.getFileData(P3VariableFileIndex.NAME, file, project);
+		if (!indexed.isEmpty()
+				|| ProjectFileIndex.getInstance(project).isInContent(file)
+				|| !Parser3FileUtils.isParser3File(file)) {
+			return indexed;
+		}
+
+		ProgressManager.checkCanceled();
+		String text = Parser3FileTextUtils.readStoredTextForEditorOffsets(file);
+		if (text == null || P3VariableFileIndex.isBinaryContent(text)) return indexed;
+		P3CompletionPerfLog.recordCounter("externalVariableFileData.outsideContentRootParse");
+		P3CompletionPerfLog.recordParsedChars("externalVariableFileDataOutsideContentRoot", text.length());
+		return P3VariableFileIndex.parseVariablesFromText(text);
 	}
 
 	private void cacheExternalVariableScopeRequirement(
@@ -3865,21 +4917,156 @@ public final class P3VariableIndex implements Disposable {
 	}
 
 	private static boolean hasConcreteMethodParamShape(@NotNull VisibleVariable parameter) {
-		if (parameter.hashKeys != null
-				&& !parameter.hashKeys.isEmpty()
-				&& !isWildcardOnlyHashKeys(parameter.hashKeys, parameter)) {
+		return hasConcreteMethodParamShape(parameter.hashKeys, parameter.columns, parameter);
+	}
+
+	private static boolean hasConcreteMethodParamShape(
+			@Nullable Map<String, P3HashEntry> hashKeys, @Nullable List<String> columns,
+			@NotNull VisibleVariable parameter
+	) {
+		if (hashKeys != null && !hashKeys.isEmpty() && !isWildcardOnlyHashKeys(hashKeys, parameter)) {
 			return true;
 		}
-		return parameter.columns != null && !parameter.columns.isEmpty();
+		return columns != null && !columns.isEmpty();
+	}
+
+	private @NotNull VisibleVariable enrichMethodParamCallSiteShape(
+			@NotNull VisibleVariable parameter,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset
+	) {
+		return enrichMethodParamCallSiteShape(parameter, visibleFiles, currentFile, currentOffset, false);
+	}
+
+	private @NotNull VisibleVariable enrichMethodParamCallSiteShape(
+			@NotNull VisibleVariable parameter,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean classOnly
+	) {
+		return enrichMethodParamCallSiteShape(parameter, visibleFiles, currentFile, currentOffset, classOnly, false, null);
+	}
+
+	private @NotNull VisibleVariable enrichMethodParamCallSiteShape(
+			@NotNull VisibleVariable parameter,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean classOnly,
+			boolean materializeHashEntries,
+			@Nullable List<String> requestedPath
+	) {
+		boolean explicitDemand = materializeHashEntries || requestedPath != null;
+		if (!parameter.isMethodParam
+				|| !explicitDemand && !classOnly && (hasConcreteMethodParamShape(parameter)
+				|| !hasExternalSearchFile(visibleFiles, currentFile))) {
+			return parameter;
+		}
+		CursorContext cursorContext = buildCursorContext(currentFile, currentOffset);
+		if (cursorContext.method == null || cursorContext.text == null) {
+			return parameter;
+		}
+		MethodParamDescriptor descriptor = null;
+		for (MethodParamDescriptor candidate :
+				getMethodParamDescriptors(cursorContext.method, cursorContext.text)) {
+			if (parameter.cleanName.equals(candidate.name)) {
+				descriptor = candidate;
+				break;
+			}
+		}
+		if (descriptor == null || createSpecialMethodParam(
+				descriptor.name,
+				currentFile,
+				descriptor.offset,
+				cursorContext.method,
+				cursorContext.text
+		) != null) {
+			return parameter;
+		}
+		P3VariableScopeContext scopeContext = null;
+		if (explicitDemand) {
+			P3VariableScopeContext localScope = P3VariableScopeContext.forCurrentFileOnly(project, currentFile, currentOffset);
+			MethodParamCallSiteShape localShape = inferMethodParamCallSiteShape(
+					descriptor, currentFile, localScope, cursorContext.method, classOnly);
+			if (localShape != null && hasConcreteMethodParamShape(localShape.hashKeys, localShape.columns, parameter)) {
+				// Уточнение shape сохраняет область уже найденного параметра, а не подмешивает одноимённые методы.
+				scopeContext = localScope;
+			}
+		}
+		if (scopeContext == null) {
+			scopeContext = getVariableScopeContextForVisibleFiles(visibleFiles, currentFile, currentOffset);
+		}
+		MethodParamCallSiteShape callSiteShape = inferMethodParamCallSiteShape(
+				descriptor,
+				currentFile,
+				scopeContext,
+				cursorContext.method,
+				classOnly,
+				materializeHashEntries,
+				requestedPath
+		);
+		if (requestedPath != null && !requestedPath.contains("*") && !materializeHashEntries
+				&& (callSiteShape == null || callSiteShape.callCount <= 1)) return parameter;
+		VisibleVariable result = applyMethodParamCallSiteShape(parameter, callSiteShape);
+		if (parameter.isConditional) {
+			VisibleVariable localShape = findVariableInCurrentFileRaw(parameter.varKey, currentFile, currentOffset, false);
+			result = mergeMethodParamWithLocalShape(result, localShape);
+		}
+		return result;
+	}
+
+	private static @NotNull VisibleVariable mergeMethodParamWithLocalShape(
+			@NotNull VisibleVariable parameter,
+			@Nullable VisibleVariable localAssignment
+	) {
+		if (localAssignment == null) {
+			return parameter;
+		}
+		if (localAssignment.isConditional) {
+			Map<String, P3HashEntry> mergedHashKeys = mergeHashEntryMaps(
+					parameter.hashKeys,
+					localAssignment.hashKeys);
+			String className = !isUnknownClassName(parameter.className)
+					? parameter.className
+					: localAssignment.className;
+			if (mergedHashKeys != null && !mergedHashKeys.isEmpty() && isUnknownClassName(className)) {
+				className = "hash";
+			}
+			return new VisibleVariable(
+					localAssignment.varKey,
+					localAssignment.cleanName,
+					className,
+					localAssignment.ownerClass,
+					localAssignment.file,
+					localAssignment.offset,
+					parameter.columns != null ? parameter.columns : localAssignment.columns,
+					parameter.columnShape != null ? parameter.columnShape : localAssignment.columnShape,
+					parameter.sourceVarKey != null ? parameter.sourceVarKey : localAssignment.sourceVarKey,
+					parameter.methodName != null ? parameter.methodName : localAssignment.methodName,
+					parameter.targetClassName != null ? parameter.targetClassName : localAssignment.targetClassName,
+					mergedHashKeys,
+					mergeHashSourceVars(parameter.hashSourceVars, localAssignment.hashSourceVars),
+					false,
+					localAssignment.isLocal,
+					parameter.isMethodParam,
+					parameter.receiverVarKey != null ? parameter.receiverVarKey : localAssignment.receiverVarKey,
+					false,
+					true
+			);
+		}
+		return mergeMethodParamWithSyntheticReadChain(parameter, localAssignment);
 	}
 
 	private static @NotNull VisibleVariable mergeMethodParamWithSyntheticReadChain(
 			@NotNull VisibleVariable parameter,
 			@Nullable VisibleVariable localAssignment
 	) {
-		if (localAssignment == null || !isSyntheticReadChainOnly(localAssignment)) {
+		if (localAssignment == null) {
 			return parameter;
 		}
+		if (!isSyntheticReadChainOnly(localAssignment)) return parameter;
 		Map<String, P3HashEntry> mergedHashKeys = mergeHashEntryMaps(parameter.hashKeys, localAssignment.hashKeys);
 		String className = parameter.className;
 		if (mergedHashKeys != null && !mergedHashKeys.isEmpty() && isUnknownClassName(className)) {
@@ -3911,7 +5098,9 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull CursorContext ctx,
 			@NotNull VirtualFile currentFile,
 			int cursorOffset,
+			boolean resolveAllBindings,
 			@Nullable String requestedCurrentName,
+			boolean requestedCurrentNameIsPrefix,
 			@NotNull Map<String, VisibleVariable> dedup,
 			@NotNull Map<String, Integer> dedupEffectiveOffset
 	) {
@@ -3922,7 +5111,14 @@ public final class P3VariableIndex implements Disposable {
 		String ownerMethodName = ctx.method != null
 				? ctx.method.name
 				: null;
-		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(ctx, currentFile, cursorOffset)) {
+		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(
+				ctx,
+				currentFile,
+				cursorOffset,
+				resolveAllBindings,
+				requestedCurrentName,
+				requestedCurrentNameIsPrefix
+		)) {
 			if (occurrence.bindingOffset >= cursorOffset) continue;
 			if (occurrence.bindingEndOffset >= 0
 					&& cursorOffset > occurrence.bindingEndOffset) {
@@ -3933,7 +5129,12 @@ public final class P3VariableIndex implements Disposable {
 			if (!Objects.equals(occurrence.ownerMethod, ownerMethodName)) continue;
 
 			String cleanName = extractPureVarName(occurrence.varKey);
-			if (requestedCurrentName != null && !requestedCurrentName.equals(cleanName)) {
+			if (requestedCurrentName != null
+					&& !matchesRequestedName(
+							cleanName,
+							requestedCurrentName,
+							requestedCurrentNameIsPrefix
+					)) {
 				continue;
 			}
 			String varPrefix = extractVarPrefix(occurrence.varKey);
@@ -4100,7 +5301,9 @@ public final class P3VariableIndex implements Disposable {
 				parameter.isAdditive,
 				parameter.isLocal,
 				parameter.isMethodParam,
-				parameter.receiverVarKey
+				parameter.receiverVarKey,
+				parameter.syntheticReadChainOnly,
+				parameter.isConditional
 		);
 	}
 
@@ -4110,10 +5313,48 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull P3VariableScopeContext scopeContext,
 			@NotNull Parser3ClassUtils.MethodBoundary method
 	) {
+		return inferMethodParamCallSiteShape(param, currentFile, scopeContext, method, false);
+	}
+
+	private @Nullable MethodParamCallSiteShape inferMethodParamCallSiteShape(
+			@NotNull MethodParamDescriptor param,
+			@NotNull VirtualFile currentFile,
+			@NotNull P3VariableScopeContext scopeContext,
+			@NotNull Parser3ClassUtils.MethodBoundary method,
+			boolean classOnly
+	) {
+		return inferMethodParamCallSiteShape(param, currentFile, scopeContext, method, classOnly, false);
+	}
+
+	private @Nullable MethodParamCallSiteShape inferMethodParamCallSiteShape(
+			@NotNull MethodParamDescriptor param,
+			@NotNull VirtualFile currentFile,
+			@NotNull P3VariableScopeContext scopeContext,
+			@NotNull Parser3ClassUtils.MethodBoundary method,
+			boolean classOnly,
+			boolean materializeHashEntries
+	) {
+		return inferMethodParamCallSiteShape(param, currentFile, scopeContext, method, classOnly, materializeHashEntries, null);
+	}
+
+	private @Nullable MethodParamCallSiteShape inferMethodParamCallSiteShape(
+			@NotNull MethodParamDescriptor param,
+			@NotNull VirtualFile currentFile,
+			@NotNull P3VariableScopeContext scopeContext,
+			@NotNull Parser3ClassUtils.MethodBoundary method,
+			boolean classOnly,
+			boolean materializeHashEntries,
+			@Nullable List<String> requestedPath
+	) {
 		if (param.index < 0) {
 			return null;
 		}
-		MethodParamCallSiteShapeKey key = buildMethodParamCallSiteShapeKey(param, currentFile, scopeContext, method);
+		if (requestedPath != null && !requestedPath.contains("*") && !materializeHashEntries) {
+			MethodParamCallSiteShape shallow = inferMethodParamCallSiteShape(param, currentFile, scopeContext, method, classOnly);
+			if (shallow == null || shallow.callCount <= 1) return shallow;
+		}
+		MethodParamCallSiteShapeKey key = buildMethodParamCallSiteShapeKey(
+				param, currentFile, scopeContext, method, classOnly, materializeHashEntries, requestedPath);
 		ResolveRequestCache requestCache = RESOLVE_REQUEST_CACHE.get();
 		if (requestCache.depth > 0) {
 			CachedMethodParamCallSiteShape cached = requestCache.methodParamCallSiteShapes.get(key);
@@ -4134,7 +5375,8 @@ public final class P3VariableIndex implements Disposable {
 			return null;
 		}
 		try {
-			MethodParamCallSiteShape computed = computeMethodParamCallSiteShape(param, scopeContext, method);
+			MethodParamCallSiteShape computed = computeMethodParamCallSiteShape(
+					param, scopeContext, method, classOnly, materializeHashEntries, requestedPath);
 			CachedMethodParamCallSiteShape cached = new CachedMethodParamCallSiteShape(computed);
 			synchronized (methodParamCallSiteShapeCacheLock) {
 				methodParamCallSiteShapeCache.put(key, cached);
@@ -4154,7 +5396,10 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull MethodParamDescriptor param,
 			@NotNull VirtualFile currentFile,
 			@NotNull P3VariableScopeContext scopeContext,
-			@NotNull Parser3ClassUtils.MethodBoundary method
+			@NotNull Parser3ClassUtils.MethodBoundary method,
+			boolean classOnly,
+			boolean materializeHashEntries,
+			@Nullable List<String> requestedPath
 	) {
 		Parser3ProjectSettings settings = Parser3ProjectSettings.getInstance(project);
 		return new MethodParamCallSiteShapeKey(
@@ -4169,17 +5414,34 @@ public final class P3VariableIndex implements Disposable {
 				Objects.toString(settings.getMainAutoPath(), ""),
 				settings.getMethodCompletionMode().name(),
 				hashFilesForCrossRequestCacheCached(scopeContext.getSearchFiles(), currentFile),
-				hashScopeForExternalVisibleCache(scopeContext, currentFile)
+				hashScopeForExternalVisibleCache(scopeContext, currentFile),
+				classOnly,
+				materializeHashEntries,
+				requestedPath
 		);
 	}
 
 	private @Nullable MethodParamCallSiteShape computeMethodParamCallSiteShape(
 			@NotNull MethodParamDescriptor param,
 			@NotNull P3VariableScopeContext scopeContext,
-			@NotNull Parser3ClassUtils.MethodBoundary method
+			@NotNull Parser3ClassUtils.MethodBoundary method,
+			boolean classOnly,
+			boolean materializeHashEntries,
+			@Nullable List<String> requestedPath
 	) {
-		List<P3MethodCallIndex.MethodCallResult> calls = P3MethodCallIndex.getInstance(project)
-				.findCallsForMethod(method.name, method.ownerClass, scopeContext.getSearchFiles());
+		P3CompletionPerfLog.recordCounter("methodParamCallSiteShape.compute");
+		List<P3MethodCallIndex.MethodCallResult> calls = findMethodParamShapeCalls(
+				method,
+				param.index,
+				scopeContext.getSearchFiles()
+		);
+		if (DEBUG_PERF) {
+			System.out.println("[P3VarIndex.DEBUG] paramCallSites file=" + scopeContext.getCurrentFile().getName()
+					+ " method=" + method.name + " param=" + param.name + " classOnly=" + classOnly
+					+ " full=" + materializeHashEntries + " path=" + requestedPath
+					+ " scope=" + scopeContext.getSearchFiles().stream().map(VirtualFile::getName).toList()
+					+ " calls=" + calls.stream().map(call -> call.file.getName() + ":" + call.callInfo.offset).toList());
+		}
 		Map<String, P3HashEntry> mergedHashKeys = null;
 		List<String> mergedColumns = null;
 		String mergedColumnShape = null;
@@ -4194,29 +5456,41 @@ public final class P3VariableIndex implements Disposable {
 			if (text == null) {
 				continue;
 			}
-			ArgumentRange argumentRange = findMethodCallArgumentRange(text, callResult.callInfo, param.index);
+			P3MethodCallArgumentSupport.ArgumentRange argumentRange =
+					P3MethodCallArgumentSupport.findArgumentRange(
+							text,
+							callResult.callInfo,
+							param.index);
 			if (argumentRange == null) {
 				continue;
 			}
 			P3ResolvedValue argumentValue = P3VariableParser.parseArgumentResolvedValueContent(
-					text,
-					argumentRange.start,
-					argumentRange.end,
-					text.length()
+					text, argumentRange
 			);
 			argumentValue = resolveArgumentValueForCallSite(
 					argumentValue,
 					callResult.file,
-					argumentRange.start
+					argumentRange.start,
+					classOnly
 			);
 			Map<String, P3HashEntry> argumentHashKeys = argumentValue.hashKeys;
 			if (argumentValue.hashSourceVars != null && !argumentValue.hashSourceVars.isEmpty()) {
 				argumentHashKeys = mergeHashEntryMaps(
-						resolveHashSourceVarsForCallSite(argumentValue.hashSourceVars, callResult.file, argumentRange.start),
+						resolveHashSourceVarsForCallSite(argumentValue.hashSourceVars, callResult.file, argumentRange.start, classOnly),
 						argumentHashKeys
 				);
 			}
 			argumentHashKeys = withFallbackFile(argumentHashKeys, callResult.file);
+			if (materializeHashEntries && requiresHashEntryValueResolve(argumentHashKeys)) {
+				// Полный API раскрывает каждый источник до merge, иначе одинаковые ключи теряют ранние поля.
+				argumentHashKeys = resolveHashEntryValueRefs(argumentHashKeys,
+						getScopeContextForRequest(callResult.file, argumentRange.start).getVariableSearchFiles(),
+						callResult.file, argumentRange.start);
+			}
+			if (requestedPath != null) {
+				argumentHashKeys = resolveCallSiteArgumentHashPath(argumentHashKeys, requestedPath, 0,
+						callResult.file, argumentRange.start, classOnly);
+			}
 			mergedHashKeys = mergeHashEntryMaps(mergedHashKeys, argumentHashKeys);
 			mergedColumns = mergeColumns(mergedColumns, argumentValue.columns);
 			if (mergedColumnShape == null && argumentValue.columnShape != null) {
@@ -4236,52 +5510,101 @@ public final class P3VariableIndex implements Disposable {
 		} else if (hasColumns && isUnknownClassName(mergedClassName)) {
 			mergedClassName = "table";
 		}
-		return new MethodParamCallSiteShape(mergedClassName, mergedColumns, mergedColumnShape, mergedHashKeys);
+		return new MethodParamCallSiteShape(mergedClassName, mergedColumns, mergedColumnShape, mergedHashKeys, calls.size());
+	}
+
+	/** Раскрывает выбранный путь каждого аргумента до объединения вызовов, сохраняя соседние ключи ленивыми. */
+	private @Nullable Map<String, P3HashEntry> resolveCallSiteArgumentHashPath(
+			@Nullable Map<String, P3HashEntry> keys, @NotNull List<String> path, int pathIndex,
+			@NotNull VirtualFile callFile, int callOffset, boolean classOnly
+	) {
+		if (keys == null || keys.isEmpty() || pathIndex >= path.size()) return keys;
+		String requested = path.get(pathIndex);
+		Map<String, P3HashEntry> result = null;
+		for (Map.Entry<String, P3HashEntry> entry : keys.entrySet()) {
+			if (!"*".equals(requested) && !"*".equals(entry.getKey()) && !requested.equals(entry.getKey())) continue;
+			ProgressManager.checkCanceled();
+			P3HashEntry value = resolveMethodResultHashEntry(entry.getValue(),
+					getScopeContextForRequest(callFile, callOffset).getVariableSearchFiles(), callFile, callOffset,
+					new HashSet<>(), new HashSet<>(), classOnly);
+			Map<String, P3HashEntry> nested = resolveCallSiteArgumentHashPath(
+					value.nestedKeys, path, pathIndex + 1, callFile, callOffset, classOnly);
+			if (nested != value.nestedKeys && nested != null) value = value.withNestedKeys(nested);
+			if (value != entry.getValue()) {
+				if (result == null) result = new LinkedHashMap<>(keys);
+				result.put(entry.getKey(), value);
+			}
+		}
+		return result != null ? result : keys;
+	}
+
+	private @NotNull List<P3MethodCallIndex.MethodCallResult> findMethodParamShapeCalls(
+			@NotNull Parser3ClassUtils.MethodBoundary method,
+			int argumentIndex,
+			@NotNull List<VirtualFile> visibleFiles
+	) {
+		P3MethodCallIndex callIndex = P3MethodCallIndex.getInstance(project);
+		List<P3MethodCallIndex.MethodCallResult> candidates =
+				callIndex.findInFiles(method.name, visibleFiles);
+		if (candidates.isEmpty()) {
+			return List.of();
+		}
+
+		Map<VirtualFile, String> fileTexts = new HashMap<>();
+		List<P3MethodCallIndex.MethodCallResult> callsWithArgument =
+				new ArrayList<>();
+		for (P3MethodCallIndex.MethodCallResult candidate : candidates) {
+			ProgressManager.checkCanceled();
+			if (candidate.callInfo.isInComment) {
+				continue;
+			}
+			String text = fileTexts.computeIfAbsent(
+					candidate.file,
+					this::readFileTextSmart
+			);
+			if (text == null) {
+				continue;
+			}
+			P3MethodCallArgumentSupport.ArgumentRange range =
+					P3MethodCallArgumentSupport.findArgumentRange(
+							text,
+							candidate.callInfo,
+							argumentIndex
+					);
+			if (range != null && range.start < range.end) {
+				callsWithArgument.add(candidate);
+			}
+		}
+		if (callsWithArgument.isEmpty()) {
+			return List.of();
+		}
+		return callIndex.filterCallsForMethod(
+				method.ownerClass,
+				visibleFiles,
+				callsWithArgument
+		);
 	}
 
 	private @NotNull P3ResolvedValue resolveArgumentValueForCallSite(
 			@NotNull P3ResolvedValue value,
 			@NotNull VirtualFile callFile,
-			int argumentOffset
+			int argumentOffset,
+			boolean classOnly
 	) {
 		boolean resolveValue = requiresArgumentValueResolve(value);
-		boolean resolveHashEntries = requiresHashEntryValueResolve(value.hashKeys);
-		if (!resolveValue && !resolveHashEntries) {
+		if (!resolveValue) {
 			return value;
 		}
 		List<VirtualFile> callVisibleFiles = getScopeContextForRequest(callFile, argumentOffset).getVariableSearchFiles();
-		P3ResolvedValue resolved = resolveValue
-				? resolveValueRefInternal(
-						value,
-						callVisibleFiles,
-						callFile,
-						argumentOffset,
-						new HashSet<>(),
-						new HashSet<>()
-				)
-				: value;
-		if (!requiresHashEntryValueResolve(resolved.hashKeys)) {
-			return resolved;
-		}
-		Map<String, P3HashEntry> resolvedHashKeys = resolveHashEntryValueRefs(
-				resolved.hashKeys,
+		// Источники дочерних ключей сохраняют свой файл и offset и разрешаются общим resolver-ом по запросу.
+		return resolveValueRefInternal(
+				value,
 				callVisibleFiles,
 				callFile,
-				argumentOffset
-		);
-		if (resolvedHashKeys == resolved.hashKeys) {
-			return resolved;
-		}
-		return P3ResolvedValue.of(
-				resolved.className,
-				resolved.columns,
-				resolved.columnShape,
-				resolved.sourceVarKey,
-				resolvedHashKeys,
-				resolved.hashSourceVars,
-				resolved.methodName,
-				resolved.targetClassName,
-				resolved.receiverVarKey
+				argumentOffset,
+				new HashSet<>(),
+				new HashSet<>(),
+				classOnly
 		);
 	}
 
@@ -4312,7 +5635,8 @@ public final class P3VariableIndex implements Disposable {
 	private @Nullable Map<String, P3HashEntry> resolveHashSourceVarsForCallSite(
 			@NotNull List<String> sourceVars,
 			@NotNull VirtualFile callFile,
-			int argumentOffset
+			int argumentOffset,
+			boolean classOnly
 	) {
 		Map<String, P3HashEntry> result = null;
 		List<VirtualFile> callVisibleFiles = getScopeContextForRequest(callFile, argumentOffset).getVariableSearchFiles();
@@ -4330,7 +5654,7 @@ public final class P3VariableIndex implements Disposable {
 							P3ResolverContext.Mode.TYPE_INFERENCE,
 							P3ResolverContext.LookupMode.READ,
 							false
-					)
+					).withClassOnly(classOnly)
 			);
 			if (sourceResult != null && sourceResult.currentShape.hashKeys != null) {
 				result = mergeHashEntryMaps(result, sourceResult.currentShape.hashKeys);
@@ -4412,6 +5736,670 @@ public final class P3VariableIndex implements Disposable {
 				entry.receiverVarKey,
 				entry.syntheticReadChain
 		);
+	}
+
+	private boolean hasCurrentFileCalleeParamContractPotential(
+			@NotNull VisibleVariable variable,
+			@NotNull P3ResolverContext context
+	) {
+		return !findApplicableCallerArgumentBindings(variable, context).isEmpty();
+	}
+
+	private @NotNull List<ApplicableMethodArgumentBinding> findApplicableCallerArgumentBindings(
+			@NotNull VisibleVariable rootVariable,
+			@NotNull P3ResolverContext context
+	) {
+		return findApplicableCallerArgumentBindings(rootVariable, null, context);
+	}
+
+	private @NotNull List<ApplicableMethodArgumentBinding> findApplicableCallerArgumentBindings(
+			@NotNull VisibleVariable rootVariable,
+			@Nullable P3VariableAccessExpression requestedExpression,
+			@NotNull P3ResolverContext context
+	) {
+		ResolveRequestCache requestCache = RESOLVE_REQUEST_CACHE.get();
+		if (requestCache.depth <= 0) {
+			return computeApplicableCallerArgumentBindings(
+					rootVariable,
+					requestedExpression,
+					context);
+		}
+		ApplicableCallerArgumentBindingsKey key =
+				new ApplicableCallerArgumentBindingsKey(
+						rootVariable,
+						requestedExpression,
+						context);
+		List<ApplicableMethodArgumentBinding> cached =
+				requestCache.applicableCallerArgumentBindings.get(key);
+		if (cached != null) return cached;
+		List<ApplicableMethodArgumentBinding> result = List.copyOf(
+				computeApplicableCallerArgumentBindings(
+						rootVariable,
+						requestedExpression,
+						context));
+		requestCache.applicableCallerArgumentBindings.put(key, result);
+		return result;
+	}
+
+	private @NotNull List<ApplicableMethodArgumentBinding> computeApplicableCallerArgumentBindings(
+			@NotNull VisibleVariable rootVariable,
+			@Nullable P3VariableAccessExpression requestedExpression,
+			@NotNull P3ResolverContext context
+	) {
+		CursorContext cursorContext = buildCursorContext(context.currentFile, context.offset);
+		if (cursorContext.text == null) return java.util.Collections.emptyList();
+		CurrentFileParseSnapshot snapshot = parseCurrentFileSnapshot(
+				cursorContext,
+				context.currentFile,
+				context.offset);
+		Map<String, List<MethodArgumentBinding>> bindingsByRoot = snapshot.methodArgumentBindings(
+				cursorContext.text,
+				cursorContext.classBoundaries,
+				cursorContext.methodBoundaries);
+		if (bindingsByRoot.isEmpty()) return java.util.Collections.emptyList();
+
+		String ownerMethodName = cursorContext.method != null ? cursorContext.method.name : null;
+		int ownerMethodStart = cursorContext.method != null ? cursorContext.method.start : -1;
+		Map<String, List<MethodArgumentBinding>> scopedBindingsByRoot = new LinkedHashMap<>();
+		for (Map.Entry<String, List<MethodArgumentBinding>> entry : bindingsByRoot.entrySet()) {
+			for (MethodArgumentBinding binding : entry.getValue()) {
+				ProgressManager.checkCanceled();
+				if (binding.callInfo.offset >= context.offset) continue;
+				if (!Objects.equals(binding.ownerClass, cursorContext.ownerClass)) continue;
+				if (binding.ownerMethodStart != ownerMethodStart) continue;
+				P3IteratorBindingOperation activeBinding = snapshot.bindingScopes().find(
+						binding.ownerClass, binding.ownerMethodName,
+						extractPureVarName(binding.sourceExpression.root), context.offset);
+				int activeBindingStart = activeBinding != null ? activeBinding.bindingStartOffset : -1;
+				if (binding.bindingStartOffset != activeBindingStart) continue;
+				if (binding.callInfo.callType == P3MethodCallFileIndex.CallType.OBJECT
+						&& P3MethodCallResolver.hasKnownBuiltinReceiver(project, context.currentFile, binding.callInfo)) continue;
+				// Необъектный вызов без пользовательской декларации не может обогащать аргумент.
+				if (binding.callInfo.callType != P3MethodCallFileIndex.CallType.OBJECT
+						&& resolveCallerArgumentDeclaration(binding, context) == null) continue;
+				scopedBindingsByRoot.computeIfAbsent(entry.getKey(), ignored -> new ArrayList<>()).add(binding);
+			}
+		}
+		if (scopedBindingsByRoot.isEmpty()) {
+			P3CompletionPerfLog.recordCounter("callerArgument.noApplicableCalls");
+			return java.util.Collections.emptyList();
+		}
+		if (isIndependentLocalCallerValue(rootVariable, requestedExpression, cursorContext, context, snapshot,
+				scopedBindingsByRoot.keySet())) {
+			P3CompletionPerfLog.recordCounter("callerArgument.independentLocalValue");
+			return java.util.Collections.emptyList();
+		}
+		P3ValueGraph currentGraph = buildCurrentFileValueGraph(
+				cursorContext,
+				context.currentFile,
+				context.offset,
+				true,
+				true,
+				requestedExpression != null ? requestedExpression.text : rootVariable.varKey,
+				scopedBindingsByRoot.values().stream().flatMap(List::stream)
+						.map(binding -> binding.sourceExpression.text).distinct().toList());
+		String requestedRoot = requestedExpression != null
+				? requestedExpression.root
+				: rootVariable.varKey;
+		P3ValueId currentRootValueId = currentGraph.valueId(
+				"$" + requestedRoot,
+				cursorContext.ownerClass,
+				ownerMethodName,
+				cursorContext.hasLocals);
+		P3VariableAccessExpression effectiveRequestedExpression = requestedExpression != null
+				? requestedExpression
+				: P3VariableAccessExpression.parse(requestedRoot);
+		Map<P3VariableAccessExpression, P3ValueId> requestedValues = new LinkedHashMap<>();
+		for (int segmentCount = effectiveRequestedExpression.segments.size(); segmentCount > 0; segmentCount--) {
+			P3VariableAccessExpression prefix = P3VariableAccessExpression.parse(
+					P3VariableAccessExpression.buildChain(
+							effectiveRequestedExpression.segments,
+							effectiveRequestedExpression.segmentAccessKinds,
+							segmentCount));
+			requestedValues.put(
+					prefix,
+					currentGraph.valueId(
+							"$" + prefix.text,
+							cursorContext.ownerClass,
+							ownerMethodName,
+							cursorContext.hasLocals));
+		}
+		Set<String> candidateRoots = new LinkedHashSet<>();
+		candidateRoots.add(rootVariable.cleanName);
+		addMethodArgumentCandidateRoot(candidateRoots, rootVariable.varKey);
+		addMethodArgumentCandidateRoot(candidateRoots, requestedRoot);
+		if (rootVariable.sourceRef.isPlainChain()) {
+			addMethodArgumentCandidateRoot(
+					candidateRoots,
+					rootVariable.sourceRef.expressionOrLegacy());
+		}
+		for (P3ValueId requestedValueId : requestedValues.values()) {
+			for (String expression : currentGraph.expressionsThatMayShareRuntimeValue(requestedValueId)) {
+				addMethodArgumentCandidateRoot(candidateRoots, stripDollar(expression));
+			}
+		}
+
+		Set<MethodArgumentBinding> candidates = new LinkedHashSet<>();
+		for (String candidateRoot : candidateRoots) {
+			List<MethodArgumentBinding> bindings = scopedBindingsByRoot.get(candidateRoot);
+			if (bindings != null) candidates.addAll(bindings);
+		}
+		if (candidates.isEmpty()) return java.util.Collections.emptyList();
+
+		List<ApplicableMethodArgumentBinding> result = new ArrayList<>();
+		for (MethodArgumentBinding binding : candidates) {
+			ProgressManager.checkCanceled();
+
+			P3ValueId currentBindingRootValueId = currentGraph.valueId(
+					"$" + binding.sourceExpression.root,
+					binding.ownerClass,
+					binding.ownerMethodName,
+					binding.sourceRootLocal);
+			P3ValueId callValueId = callerArgumentBindingCallValueId(
+					binding,
+					context);
+			P3ValueId currentPathValueId = currentGraph.valueId(
+					"$" + binding.sourceExpression.text,
+					binding.ownerClass,
+					binding.ownerMethodName,
+					binding.sourceRootLocal);
+			if (!currentGraph.mayShareRuntimeValue(currentPathValueId, callValueId)) continue;
+			P3VariableAccessExpression contractTargetExpression = null;
+			for (Map.Entry<P3VariableAccessExpression, P3ValueId> requestedValue : requestedValues.entrySet()) {
+				if (currentGraph.mayShareRuntimeValue(
+						requestedValue.getValue(),
+						callValueId)) {
+					contractTargetExpression = requestedValue.getKey();
+					break;
+				}
+			}
+			if (contractTargetExpression == null
+					&& currentGraph.mayShareRuntimeValue(currentRootValueId, currentBindingRootValueId)) {
+				contractTargetExpression = binding.sourceExpression;
+			}
+			if (contractTargetExpression == null) continue;
+			result.add(new ApplicableMethodArgumentBinding(
+					binding,
+					contractTargetExpression,
+					contractTargetExpression.segments.size() == 1
+							&& currentGraph.mayShareRuntimeValue(currentRootValueId, callValueId)));
+		}
+		return result;
+	}
+
+	private boolean isIndependentLocalCallerValue(
+			@NotNull VisibleVariable variable,
+			@Nullable P3VariableAccessExpression expression,
+			@NotNull CursorContext cursor,
+			@NotNull P3ResolverContext context,
+			@NotNull CurrentFileParseSnapshot snapshot,
+			@NotNull Set<String> argumentRoots
+	) {
+		// Преобразованный shape не всегда сохраняет флаг isLocal; область и identity проверяет общий граф.
+		if (!cursor.hasLocals || cursor.method == null
+				|| cursor.method.parameterNames.contains(extractPureVarName(variable.varKey))) return false;
+		boolean localTree = canProjectLocalValueGraph(cursor, context.currentFile, context.offset, variable.varKey);
+		if ((variable.sourceRef.isPlainChain() || expression != null && expression.isNested()) && !localTree) return false;
+		String method = cursor.method != null ? cursor.method.name : null;
+		P3ValueGraph graph = currentFileBindingDependencies(cursor, context.currentFile, context.offset, snapshot, false);
+		P3ValueId value = graph.knownValueIdAt("$" + variable.varKey, cursor.ownerClass, method, true, context.offset);
+		if (value == null || !localTree && !graph.hasOnlyLocalRuntimeAliases(value)) return false;
+		Set<String> aliases = new LinkedHashSet<>();
+		aliases.add(variable.cleanName);
+		for (String alias : graph.expressionsThatMayShareRuntimeValue(value)) addMethodArgumentCandidateRoot(aliases, alias);
+		if (expression != null) {
+			for (int size = 2; size <= expression.segments.size(); size++) {
+				String prefix = P3VariableAccessExpression.buildChain(expression.segments, expression.segmentAccessKinds, size);
+				P3ValueId child = graph.knownValueIdAt("$" + prefix, cursor.ownerClass, method, true, context.offset);
+				if (child == null) continue;
+				for (String alias : graph.expressionsThatMayShareRuntimeValue(child)) addMethodArgumentCandidateRoot(aliases, alias);
+			}
+		}
+		if (!java.util.Collections.disjoint(aliases, argumentRoots)) return false;
+		// До неоднозначного foreach обычная переменная могла быть алиасом искомого значения.
+		for (P3IteratorBindingOperation binding : snapshot.bindingOperations) {
+			if (!isBindingRelevantToCursorContext(binding, cursor, context.offset)) continue;
+			for (String parameter : new String[]{binding.keyParameterName, binding.valueParameterName}) {
+				if (parameter == null || parameter.isEmpty()) continue;
+				P3ValueId previous = graph.knownValueIdAt("$" + parameter, binding.ownerClass, binding.ownerMethod,
+						true, binding.startOffset - 1);
+				if (previous != null && graph.mayShareRuntimeValue(value, previous)) return false;
+			}
+		}
+		return true;
+	}
+
+	private @Nullable P3MethodDeclaration resolveCallerArgumentDeclaration(
+			@NotNull MethodArgumentBinding binding,
+			@NotNull P3ResolverContext context
+	) {
+		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
+		ScopeFilesKey key = new ScopeFilesKey(context.currentFile, binding.callInfo.offset);
+		List<P3MethodDeclaration> cached = cache.callerArgumentDeclarations.get(key);
+		if (cached != null) return cached.isEmpty() ? null : cached.get(0);
+		P3MethodDeclaration declaration = P3MethodCallResolver.resolveEffectiveIndexedDeclaration(
+				project, context.currentFile, binding.methodName, binding.callInfo,
+				getScopeContextForRequest(context.currentFile, binding.callInfo.offset));
+		cache.callerArgumentDeclarations.put(key, declaration != null ? List.of(declaration) : List.of());
+		return declaration;
+	}
+
+	private static void addMethodArgumentCandidateRoot(
+			@NotNull Set<String> result,
+			@Nullable String expression
+	) {
+		if (expression == null || expression.isEmpty()) return;
+		P3VariableAccessExpression parsed = P3VariableAccessExpression.parse(expression);
+		if (parsed.root.isEmpty()) return;
+		result.add(extractPureVarName(parsed.root));
+	}
+
+	private @NotNull P3ValueId callerArgumentBindingCallValueId(
+			@NotNull MethodArgumentBinding binding,
+			@NotNull P3ResolverContext context
+	) {
+		P3ValueId cached = binding.callValueId;
+		if (cached != null) return cached;
+		synchronized (binding) {
+			cached = binding.callValueId;
+			if (cached != null) return cached;
+			CursorContext callContext = buildCursorContext(
+					context.currentFile,
+					binding.argumentOffset);
+			P3ValueGraph callGraph = buildCurrentFileValueGraph(
+					callContext,
+					context.currentFile,
+					binding.argumentOffset,
+					true,
+					true,
+					binding.sourceExpression.text);
+			cached = callGraph.valueId(
+					"$" + binding.sourceExpression.text,
+					binding.ownerClass,
+					binding.ownerMethodName,
+					binding.sourceRootLocal);
+			binding.callValueId = cached;
+			return cached;
+		}
+	}
+
+	private @NotNull VariableCompletionInfo enrichCallerArgumentReadContract(
+			@NotNull VariableCompletionInfo rootInfo,
+			@Nullable Map<String, P3HashEntry> contractKeys
+	) {
+		if (contractKeys == null || contractKeys.isEmpty()) return rootInfo;
+
+		Map<String, P3HashEntry> mergedKeys = mergeHashEntryMaps(rootInfo.hashKeys, contractKeys);
+		String className = rootInfo.variable.className;
+		if (isUnknownClassName(className)) className = "hash";
+		VisibleVariable variable = new VisibleVariable(
+				rootInfo.variable.varKey,
+				rootInfo.variable.cleanName,
+				className,
+				rootInfo.variable.ownerClass,
+				rootInfo.variable.file,
+				rootInfo.variable.offset,
+				rootInfo.variable.columns,
+				rootInfo.variable.columnShape,
+				rootInfo.variable.sourceVarKey,
+				rootInfo.variable.methodName,
+				rootInfo.variable.targetClassName,
+				mergedKeys,
+				rootInfo.variable.hashSourceVars,
+				rootInfo.variable.isAdditive,
+				rootInfo.variable.isLocal,
+				rootInfo.variable.isMethodParam,
+				rootInfo.variable.receiverVarKey,
+				rootInfo.variable.syntheticReadChainOnly,
+				rootInfo.variable.isConditional);
+		P3ResolvedElement resolvedElement = rootInfo.resolvedElement;
+		if (resolvedElement != null) {
+			P3ResolvedShape shape = new P3ResolvedShape(
+					className,
+					rootInfo.columns,
+					rootInfo.columnShape,
+					mergedKeys);
+			resolvedElement = new P3ResolvedElement(
+					resolvedElement.lookupName,
+					resolvedElement.kind,
+					shape,
+					resolvedElement.valueId,
+					resolvedElement.provenance,
+					resolvedElement.hashEntry);
+		}
+		return new VariableCompletionInfo(
+				variable,
+				rootInfo.columns,
+				rootInfo.columnShape,
+				mergedKeys,
+				true,
+				resolvedElement);
+	}
+
+	private @Nullable Map<String, P3HashEntry> resolveCallerArgumentReadContract(
+			@NotNull VisibleVariable rootVariable,
+			@NotNull P3VariableAccessExpression requestedExpression,
+			@NotNull P3ResolverContext context
+	) {
+		List<ApplicableMethodArgumentBinding> applicableBindings =
+				findApplicableCallerArgumentBindings(
+						rootVariable,
+						requestedExpression,
+						context);
+		if (applicableBindings.isEmpty()) return null;
+		Map<String, P3HashEntry> result = null;
+		CalleeParamReadContractTraversalBudget traversalBudget =
+				new CalleeParamReadContractTraversalBudget();
+
+		for (ApplicableMethodArgumentBinding applicable : applicableBindings) {
+			ProgressManager.checkCanceled();
+			MethodArgumentBinding binding = applicable.binding;
+			P3MethodDeclaration declaration = resolveCallerArgumentDeclaration(binding, context);
+			if (declaration == null) continue;
+			Map<String, P3HashEntry> contract = resolveCalleeParamReadContract(
+					declaration,
+					binding.argumentIndex,
+					context,
+					traversalBudget);
+			if (!applicable.applyToRootValue) {
+				contract = wrapContractForCallerPath(
+						applicable.contractTargetExpression,
+						contract,
+						binding.argumentOffset,
+						context.currentFile);
+			}
+			result = mergeHashEntryMaps(result, contract);
+		}
+		return result;
+	}
+
+	/** Возвращает общий контракт параметра выбранного вызова, в том числе для inline hash-аргумента. */
+	public @Nullable Map<String, P3HashEntry> resolveMethodArgumentReadContract(
+			@NotNull String methodName,
+			@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo,
+			int parameterIndex,
+			@NotNull VirtualFile currentFile
+	) {
+		return withSharedResolveCache(() -> {
+			P3ScopeContext scope = getScopeContextForRequest(currentFile, callInfo.offset);
+			P3MethodDeclaration declaration = P3MethodCallResolver.resolveEffectiveIndexedDeclaration(
+					project, currentFile, methodName, callInfo, scope);
+			if (declaration == null) return null;
+			P3ResolverContext context = new P3ResolverContext(project, currentFile, callInfo.offset,
+					scope.getVariableSearchFiles(), P3ResolverContext.Mode.TYPE_INFERENCE,
+					P3ResolverContext.LookupMode.READ, false);
+			return resolveCalleeParamReadContract(declaration, parameterIndex, context,
+					new CalleeParamReadContractTraversalBudget());
+		});
+	}
+
+	private @Nullable Map<String, P3HashEntry> resolveCalleeParamReadContract(
+			@NotNull P3MethodDeclaration declaration,
+			int parameterIndex,
+			@NotNull P3ResolverContext callerContext,
+			@NotNull CalleeParamReadContractTraversalBudget traversalBudget
+	) {
+		if (parameterIndex < 0 || parameterIndex >= declaration.getParameterNames().size()) return null;
+		Parser3ProjectSettings settings = Parser3ProjectSettings.getInstance(project);
+		FileBasedIndex index = FileBasedIndex.getInstance();
+		CalleeParamReadContractKey key = new CalleeParamReadContractKey(
+				declaration.getFile(),
+				declaration.getOffset(),
+				parameterIndex,
+				Objects.toString(settings.getDocumentRootPath(), ""),
+				Objects.toString(settings.getMainAutoPath(), ""),
+				settings.getMethodCompletionMode().name(),
+				P3ScopeSnapshotCache.getInstance(project).getGenerationToken(declaration.getFile()),
+				ProjectRootModificationTracker.getInstance(project).getModificationCount(),
+				index.getIndexModificationStamp(P3ProjectFileIndex.NAME, project),
+				index.getIndexModificationStamp(P3MethodFileIndex.NAME, project),
+				index.getIndexModificationStamp(P3ClassFileIndex.NAME, project),
+				index.getIndexModificationStamp(P3VariableFileIndex.NAME, project),
+				index.getIndexModificationStamp(P3UseFileIndex.NAME, project),
+				index.getIndexModificationStamp(P3OperationFileIndex.NAME, project));
+		ResolveRequestCache requestCache = RESOLVE_REQUEST_CACHE.get();
+		CachedCalleeParamReadContract cached = requestCache.depth > 0
+				? requestCache.calleeParamReadContracts.get(key)
+				: null;
+		if (cached != null && isCalleeParamReadContractCacheValid(cached)) {
+			return cached.hashKeys;
+		}
+		synchronized (calleeParamReadContractCacheLock) {
+			cached = calleeParamReadContractCache.get(key);
+			if (cached != null && !isCalleeParamReadContractCacheValid(cached)) {
+				calleeParamReadContractCache.remove(key);
+				cached = null;
+			}
+		}
+		if (cached != null) {
+			if (requestCache.depth > 0) requestCache.calleeParamReadContracts.put(key, cached);
+			return cached.hashKeys;
+		}
+		int cycleStart = requestCache.calleeParamReadContractStack.indexOf(key);
+		if (cycleStart >= 0) {
+			for (int i = cycleStart + 1; i < requestCache.calleeParamReadContractStack.size(); i++) {
+				requestCache.incompleteCalleeParamReadContracts.add(
+						requestCache.calleeParamReadContractStack.get(i));
+			}
+			return null;
+		}
+		if (!traversalBudget.tryEnter(key)) {
+			requestCache.incompleteCalleeParamReadContracts.addAll(
+					requestCache.calleeParamReadContractStack);
+			return null;
+		}
+		requestCache.calleeParamReadContractStack.add(key);
+
+		try {
+			Map<String, P3HashEntry> computed = computeCalleeParamReadContract(
+					declaration,
+					parameterIndex,
+					callerContext,
+					traversalBudget);
+			CachedCalleeParamReadContract result = new CachedCalleeParamReadContract(
+					computed,
+					chainContentMutationGeneration.get());
+			boolean complete = !requestCache.incompleteCalleeParamReadContracts.remove(key);
+			if (complete) {
+				synchronized (calleeParamReadContractCacheLock) {
+					calleeParamReadContractCache.put(key, result);
+				}
+				if (requestCache.depth > 0) requestCache.calleeParamReadContracts.put(key, result);
+			}
+			return result.hashKeys;
+		} finally {
+			int stackIndex = requestCache.calleeParamReadContractStack.lastIndexOf(key);
+			if (stackIndex >= 0) requestCache.calleeParamReadContractStack.remove(stackIndex);
+			requestCache.incompleteCalleeParamReadContracts.remove(key);
+		}
+	}
+
+	private boolean isCalleeParamReadContractCacheValid(
+			@NotNull CachedCalleeParamReadContract cached
+	) {
+		return cached.contentMutationGeneration == chainContentMutationGeneration.get();
+	}
+
+	private @Nullable Map<String, P3HashEntry> computeCalleeParamReadContract(
+			@NotNull P3MethodDeclaration declaration,
+			int parameterIndex,
+			@NotNull P3ResolverContext callerContext,
+			@NotNull CalleeParamReadContractTraversalBudget traversalBudget
+	) {
+		P3CompletionPerfLog.recordCounter("calleeParamReadContract.compute");
+		VirtualFile methodFile = declaration.getFile();
+		MethodContractFileSnapshot snapshot = methodContractFileSnapshot(
+				methodFile,
+				callerContext);
+		if (snapshot == null) return null;
+		String parameterName = declaration.getParameterNames().get(parameterIndex);
+		Parser3ClassUtils.MethodBoundary methodBoundary = findContractMethodBoundary(
+				declaration,
+				snapshot.methodBoundaries);
+		if (methodBoundary == null) return null;
+		String methodOwnerClass = declaration.getOwnerClass() != null
+				? declaration.getOwnerClass()
+				: methodBoundary.ownerClass;
+		P3ValueGraph methodValueGraph = snapshot.valueGraph(methodBoundary);
+
+		P3ValueId parameterValueId = methodValueGraph.initialValueId(
+				"$" + parameterName,
+				methodOwnerClass,
+				declaration.getName(),
+				true);
+		Map<String, P3HashEntry> result = withFallbackFile(
+				methodValueGraph.runtimeValueShape(parameterValueId).toHashKeys(methodFile),
+				methodFile);
+
+		for (List<MethodArgumentBinding> bindings : snapshot.methodArgumentBindings.values()) {
+			for (MethodArgumentBinding binding : bindings) {
+				ProgressManager.checkCanceled();
+				if (binding.ownerMethodStart != methodBoundary.start) continue;
+				if (binding.callInfo.offset >= methodBoundary.end) continue;
+				P3ValueId argumentValueId = methodValueGraph.valueIdAt(
+						"$" + binding.sourceExpression.text,
+						binding.ownerClass,
+						binding.ownerMethodName,
+						binding.sourceRootLocal,
+						binding.argumentOffset);
+				if (!methodValueGraph.mayShareRuntimeValue(
+						parameterValueId,
+						argumentValueId)) {
+					continue;
+				}
+
+				P3ScopeContext callScope = getScopeContextForRequest(
+						methodFile,
+						binding.callInfo.offset);
+				P3MethodDeclaration nestedDeclaration =
+						P3MethodCallResolver.resolveEffectiveIndexedDeclaration(
+								project,
+								methodFile,
+								binding.methodName,
+								binding.callInfo,
+								callScope);
+				if (nestedDeclaration == null) continue;
+				Map<String, P3HashEntry> nestedContract = resolveCalleeParamReadContract(
+						nestedDeclaration,
+						binding.argumentIndex,
+						callerContext,
+						traversalBudget);
+				nestedContract = wrapContractForCallerPath(
+						binding.sourceExpression,
+						nestedContract,
+						binding.argumentOffset,
+						methodFile);
+				result = mergeHashEntryMaps(result, nestedContract);
+			}
+		}
+		return result;
+	}
+
+	private @Nullable MethodContractFileSnapshot methodContractFileSnapshot(
+			@NotNull VirtualFile file,
+			@NotNull P3ResolverContext callerContext
+	) {
+		ResolveRequestCache requestCache = RESOLVE_REQUEST_CACHE.get();
+		MethodContractFileSnapshot cached = requestCache.depth > 0
+				? requestCache.methodContractFileSnapshots.get(file)
+				: null;
+		if (cached != null) return cached;
+		String text;
+		Map<String, List<P3VariableFileIndex.VariableRecord>> variables;
+		Map<String, List<MethodArgumentBinding>> bindings;
+		List<P3ParserOperation> operations;
+		List<P3VariableOccurrence> occurrences;
+		List<Parser3ClassUtils.ClassBoundary> classBoundaries;
+		List<Parser3ClassUtils.MethodBoundary> methodBoundaries;
+		P3ImplicitBindingSemantics.ScopeIndex bindingScopes;
+		if (file.equals(callerContext.currentFile)) {
+			CursorContext cursorContext = buildCursorContext(file, callerContext.offset);
+			if (cursorContext.text == null) return null;
+			CurrentFileParseSnapshot currentSnapshot = parseCurrentFileSnapshot(
+					cursorContext,
+					file,
+					callerContext.offset);
+			text = cursorContext.text;
+			variables = currentSnapshot.variables;
+			operations = currentSnapshot.operations;
+			occurrences = currentSnapshot.occurrences;
+			classBoundaries = cursorContext.classBoundaries != null
+					? cursorContext.classBoundaries
+					: List.copyOf(Parser3ClassUtils.findClassBoundaries(text));
+			methodBoundaries = cursorContext.methodBoundaries != null
+					? cursorContext.methodBoundaries
+					: List.copyOf(Parser3ClassUtils.findMethodBoundaries(text, classBoundaries));
+			bindingScopes = currentSnapshot.bindingScopes();
+			bindings = currentSnapshot.methodArgumentBindings(
+					text,
+					classBoundaries,
+					methodBoundaries);
+		} else {
+			text = readFileTextSmart(file);
+			if (text == null) return null;
+			P3VariableParser.ParseResult parsed =
+					P3VariableFileIndex.parseVariablesAndOperationsFromText(text);
+			variables = parsed.variables;
+			operations = List.copyOf(parsed.operations);
+			occurrences = P3VariableFileIndex.buildOccurrencesFromOperations(
+					operations,
+					variables,
+					file);
+			classBoundaries = List.copyOf(Parser3ClassUtils.findClassBoundaries(text));
+			methodBoundaries = List.copyOf(
+					Parser3ClassUtils.findMethodBoundaries(text, classBoundaries));
+			bindingScopes = P3ImplicitBindingSemantics.scopeIndex(operations);
+			bindings = buildMethodArgumentBindings(
+					text,
+					bindingScopes,
+					classBoundaries,
+					methodBoundaries);
+		}
+		MethodContractFileSnapshot result = new MethodContractFileSnapshot(
+				variables,
+				bindings,
+				methodBoundaries,
+				bindingScopes,
+				operations,
+				occurrences);
+		if (requestCache.depth > 0) requestCache.methodContractFileSnapshots.put(file, result);
+		return result;
+	}
+
+	private static @Nullable Parser3ClassUtils.MethodBoundary findContractMethodBoundary(
+			@NotNull P3MethodDeclaration declaration,
+			@NotNull List<Parser3ClassUtils.MethodBoundary> boundaries
+	) {
+		for (Parser3ClassUtils.MethodBoundary boundary : boundaries) {
+			if (boundary.start == declaration.getOffset()
+					&& boundary.name.equals(declaration.getName())
+					&& (declaration.getOwnerClass() == null
+							|| Objects.equals(boundary.ownerClass, declaration.getOwnerClass()))) {
+				return boundary;
+			}
+		}
+		return null;
+	}
+
+	private static @Nullable Map<String, P3HashEntry> wrapContractForCallerPath(
+			@NotNull P3VariableAccessExpression sourceExpression,
+			@Nullable Map<String, P3HashEntry> contract,
+			int argumentOffset,
+			@NotNull VirtualFile argumentFile
+	) {
+		if (contract == null || contract.isEmpty()) return null;
+		Map<String, P3HashEntry> result = contract;
+		for (int index = sourceExpression.segments.size() - 1; index >= 1; index--) {
+			P3HashEntry wrapper = P3HashEntry.syntheticReadChain(
+					"hash",
+					null,
+					result,
+					argumentOffset).withFile(argumentFile);
+			Map<String, P3HashEntry> wrapped = new LinkedHashMap<>();
+			wrapped.put(sourceExpression.segments.get(index), wrapper);
+			result = wrapped;
+		}
+		return result;
 	}
 
 	/**
@@ -4547,7 +6535,7 @@ public final class P3VariableIndex implements Disposable {
 
 				// Используем merged hashKeys/sourceVars вместо только lastVisible
 				Map<String, P3HashEntry> fileHashKeys = attachHashEntryFiles(shape.hashKeys(), file);
-				List<String> effectiveColumns = P3VariableEffectiveShape.applyColumnHashMutations(structuralVisible.columns, fileHashKeys);
+				List<String> effectiveColumns = shape.columns();
 				List<String> fileHashSourceVars = shape.hashSourceVars();
 				String effectiveSourceVarKey = shape.effectiveSourceVarKey();
 				String cleanName = extractPureVarName(varKey);
@@ -4559,7 +6547,7 @@ public final class P3VariableIndex implements Disposable {
 
 				if (DEBUG_ALWAYS) System.out.println("[collectVisible] varKey=" + varKey + " cleanName=" + cleanName
 						+ " dedupKey=" + dedupKey + " className=" + className
-						+ " columns=" + effectiveColumns + " sourceVarKey=" + structuralVisible.sourceVarKey
+						+ " columns=" + effectiveColumns + " sourceVarKey=" + effectiveSourceVarKey
 						+ " already=" + dedup.containsKey(dedupKey));
 				boolean isLocal = isInfoLocal(structuralVisible, ctx.inheritedMainLocals);
 
@@ -4572,11 +6560,11 @@ public final class P3VariableIndex implements Disposable {
 				boolean candidateSyntheticReadChain = P3VariableEffectiveShape.isSyntheticReadChainAdditive(structuralVisible);
 				VisibleVariable candidate = new VisibleVariable(varKey, cleanName, className,
 						structuralVisible.ownerClass, file, effectiveOffset, effectiveColumns,
-						structuralVisible.columnShape,
+						shape.columnShape(),
 						effectiveSourceVarKey,
 						structuralVisible.methodName, structuralVisible.targetClassName, fileHashKeys, fileHashSourceVars,
 						structuralVisible.isAdditive, isLocal, false, structuralVisible.receiverVarKey,
-						candidateSyntheticReadChain);
+						candidateSyntheticReadChain, shape.lastVisibleConditional());
 				VisibleVariable mergedSameFileAlias = mergeSameFileEquivalentAliasShape(existing, candidate);
 				if (mergedSameFileAlias != null) {
 					dedup.put(dedupKey, mergedSameFileAlias);
@@ -4616,7 +6604,7 @@ public final class P3VariableIndex implements Disposable {
 							candidate.columnShape, candidate.sourceVarKey,
 							candidate.methodName, candidate.targetClassName, mergedHashKeys, mergedHashSourceVars,
 							candidate.isAdditive, candidate.isLocal, false, candidate.receiverVarKey,
-							candidate.syntheticReadChainOnly));
+							candidate.syntheticReadChainOnly, candidate.isConditional));
 					dedupEffectiveOffset.put(dedupKey, effectiveOffset);
 				} else if (existing != null && fileHashKeys != null && !fileHashKeys.isEmpty()) {
 					// Offset меньше — не перезаписываем, но мержим hashKeys
@@ -4625,7 +6613,7 @@ public final class P3VariableIndex implements Disposable {
 							existing.ownerClass, existing.file, existing.offset, existing.columns, existing.columnShape, existing.sourceVarKey,
 							existing.methodName, existing.targetClassName, mergedHashKeys, existing.hashSourceVars,
 							existing.isAdditive, existing.isLocal, false, existing.receiverVarKey,
-							existing.syntheticReadChainOnly));
+							existing.syntheticReadChainOnly, existing.isConditional));
 				}
 			}
 		}
@@ -4699,7 +6687,7 @@ public final class P3VariableIndex implements Disposable {
 				// ЛЕНИВЫЙ РЕЗОЛВ: не вызываем resolveClassName(), сохраняем сырой тип
 				String className = shape.className();
 				Map<String, P3HashEntry> fileHashKeys = attachHashEntryFiles(shape.hashKeys(), file);
-				List<String> effectiveColumns = P3VariableEffectiveShape.applyColumnHashMutations(structuralVisible.columns, fileHashKeys);
+				List<String> effectiveColumns = shape.columns();
 				List<String> fileHashSourceVars = shape.hashSourceVars();
 				String effectiveSourceVarKey = shape.effectiveSourceVarKey();
 				boolean candidateSyntheticReadChain = P3VariableEffectiveShape.isSyntheticReadChainAdditive(structuralVisible);
@@ -4717,10 +6705,10 @@ public final class P3VariableIndex implements Disposable {
 				boolean existingSyntheticReadChain = existing != null && isSyntheticReadChainOnly(existing);
 				VisibleVariable candidate = new VisibleVariable(varKey, cleanName, className,
 						structuralVisible.ownerClass, file, structuralVisible.offset, effectiveColumns,
-						structuralVisible.columnShape, effectiveSourceVarKey,
+						shape.columnShape(), effectiveSourceVarKey,
 						structuralVisible.methodName, structuralVisible.targetClassName, fileHashKeys, fileHashSourceVars,
 						structuralVisible.isAdditive, false, false, structuralVisible.receiverVarKey,
-						candidateSyntheticReadChain);
+						candidateSyntheticReadChain, shape.lastVisibleConditional());
 				VisibleVariable mergedSameFileAlias = mergeSameFileEquivalentAliasShape(existing, candidate);
 				if (mergedSameFileAlias != null) {
 					dedup.put(dedupKey, mergedSameFileAlias);
@@ -4754,7 +6742,7 @@ public final class P3VariableIndex implements Disposable {
 							candidate.ownerClass, candidate.file, candidate.offset, candidate.columns, candidate.columnShape, candidate.sourceVarKey,
 							candidate.methodName, candidate.targetClassName, mergedHashKeys, candidate.hashSourceVars,
 							candidate.isAdditive, false, false, candidate.receiverVarKey,
-							candidate.syntheticReadChainOnly));
+							candidate.syntheticReadChainOnly, candidate.isConditional));
 					dedupEffectiveOffset.put(dedupKey, useOffset);
 				} else if (existing != null
 						&& existing.isAdditive
@@ -4775,7 +6763,7 @@ public final class P3VariableIndex implements Disposable {
 						}
 					}
 					dedup.put(dedupKey, new VisibleVariable(varKey, cleanName, className,
-							structuralVisible.ownerClass, file, structuralVisible.offset, effectiveColumns, structuralVisible.columnShape, effectiveSourceVarKey,
+							structuralVisible.ownerClass, file, structuralVisible.offset, effectiveColumns, shape.columnShape(), effectiveSourceVarKey,
 							structuralVisible.methodName, structuralVisible.targetClassName, mergedHashKeys, mergedHashSourceVars,
 							false, false, false, structuralVisible.receiverVarKey,
 							false));
@@ -5077,7 +7065,15 @@ public final class P3VariableIndex implements Disposable {
 		String prefix = extractVarPrefix(varKey);
 		String pureVarName = extractPureVarName(varKey);
 
-		List<VisibleVariable> allVisible = getVisibleVariables(visibleFiles, currentFile, currentOffset);
+		List<VisibleVariable> allVisible = getVisibleVariables(
+				getVariableScopeContextForVisibleFiles(
+						visibleFiles,
+						currentFile,
+						currentOffset
+				),
+				true,
+				pureVarName
+		);
 		return findVariableInVisibleVariables(varKey, prefix, pureVarName, allVisible, currentFile, currentOffset);
 	}
 
@@ -5402,13 +7398,14 @@ public final class P3VariableIndex implements Disposable {
 		);
 	}
 
-	private static boolean canUseExactKnownRootCompletionInfo(
+	private boolean canUseExactKnownRootCompletionInfo(
 			@NotNull VisibleVariable variable,
 			@NotNull P3ResolverContext context
 	) {
 		return context.mode == P3ResolverContext.Mode.COMPLETION
 				&& context.rootCompletionShapeFastPath
-				&& canUseFastRootCompletionInfo(variable);
+				&& canUseFastRootCompletionInfo(variable)
+				&& !hasCurrentFileCalleeParamContractPotential(variable, context);
 	}
 
 	public boolean canUseFastRootCompletionInfoForKnownVariable(
@@ -5503,7 +7500,9 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull java.util.Set<String> visitedValues,
 			@NotNull java.util.Set<String> resolvingVarKeys,
 			boolean rootCompletionShapeFastPath,
-			boolean callCompletionItemsFastPath
+			boolean callCompletionItemsFastPath,
+			boolean methodParamCallSiteShapeRequired,
+			boolean classOnly
 	) {
 		long slowStart = slowNow();
 		String resolveKey = currentFile.getPath() + "|" + currentOffset + "|" + varKey;
@@ -5520,7 +7519,7 @@ public final class P3VariableIndex implements Disposable {
 		}
 
 		long rawStart = slowNow();
-		VisibleVariable variable = findRawVisibleVariable(varKey, visibleFiles, currentFile, currentOffset);
+		VisibleVariable variable = findRawVisibleVariable(varKey, visibleFiles, currentFile, currentOffset, !classOnly);
 		logSlow("resolveRootInfoStage", rawStart,
 				"stage=findRawVisibleVariable varKey=" + varKey
 						+ " found=" + (variable != null)
@@ -5528,6 +7527,21 @@ public final class P3VariableIndex implements Disposable {
 						+ " file=" + currentFile.getName()
 						+ " offset=" + currentOffset
 						+ " visibleFiles=" + visibleFiles.size());
+		if (variable != null && variable.isMethodParam && (methodParamCallSiteShapeRequired || classOnly)) {
+			long methodParamShapeStart = slowNow();
+			VisibleVariable localParameter = variable;
+			variable = enrichMethodParamCallSiteShape(
+					variable, visibleFiles, currentFile, currentOffset, classOnly);
+			logSlow("resolveRootInfoStage", methodParamShapeStart,
+					"stage=methodParamCallSiteShape varKey=" + varKey
+							+ " changed=" + (variable != localParameter)
+							+ " class=" + variable.className
+							+ " hashKeys=" + (variable.hashKeys != null ? variable.hashKeys.size() : 0)
+							+ " columns=" + (variable.columns != null ? variable.columns.size() : 0)
+							+ " file=" + currentFile.getName()
+							+ " offset=" + currentOffset
+							+ " visibleFiles=" + visibleFiles.size());
+		}
 		boolean canPreferGetter = variable == null || shouldPreferGetterProperty(variable);
 		long getterStart = slowNow();
 		VariableCompletionInfo getterInfo = canPreferGetter
@@ -5596,7 +7610,8 @@ public final class P3VariableIndex implements Disposable {
 					currentFile,
 					currentOffset,
 					visitedValues,
-					resolvingVarKeys
+					resolvingVarKeys,
+					classOnly
 			);
 			P3ResolvedShape resolvedShape = resolvedInfo != null
 					? new P3ResolvedShape(
@@ -5651,7 +7666,8 @@ public final class P3VariableIndex implements Disposable {
 					currentFile,
 					currentOffset,
 					visitedValues,
-					resolvingVarKeys
+					resolvingVarKeys,
+					classOnly
 			);
 			logSlow("resolveRootInfoStage", analyzeStart,
 					"stage=analyzeResolvedVariable varKey=" + varKey
@@ -5735,7 +7751,7 @@ public final class P3VariableIndex implements Disposable {
 				shape.columns,
 				shape.columnShape,
 				hashWithKeys ? hashKeys : null,
-				tableWithColumns || hashWithKeys || dateWithFields,
+				tableWithColumns || hashWithKeys || dateWithFields || shape.isClassObject(),
 				resolvedElement
 		);
 	}
@@ -5872,9 +7888,19 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
+		return findRawVisibleVariable(varKey, visibleFiles, currentFile, currentOffset, true);
+	}
+
+	private @Nullable VisibleVariable findRawVisibleVariable(
+			@NotNull String varKey,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean inferCallSiteShape
+	) {
 		long slowStart = slowNow();
 		long currentStart = slowNow();
-		VisibleVariable fast = findVariableInCurrentFileRaw(varKey, currentFile, currentOffset);
+		VisibleVariable fast = findVariableInCurrentFileRaw(varKey, currentFile, currentOffset, inferCallSiteShape);
 		logSlow("findRawVisibleVariableStage", currentStart,
 				"stage=currentFileRaw varKey=" + varKey
 						+ " found=" + (fast != null)
@@ -6028,7 +8054,14 @@ public final class P3VariableIndex implements Disposable {
 			return false;
 		}
 		CursorContext cursorContext = buildCursorContext(currentFile, currentOffset);
-		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(cursorContext, currentFile, currentOffset)) {
+		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(
+				cursorContext,
+				currentFile,
+				currentOffset,
+				false,
+				extractPureVarName(variable.varKey),
+				false
+		)) {
 			if (occurrence.offset == variable.offset && occurrence.varKey.equals(variable.varKey)) {
 				return occurrence.isAdditiveShape();
 			}
@@ -6083,7 +8116,8 @@ public final class P3VariableIndex implements Disposable {
 				base.isLocal,
 				false,
 				base.receiverVarKey != null ? base.receiverVarKey : overlay.receiverVarKey,
-				base.syntheticReadChainOnly
+				base.syntheticReadChainOnly,
+				base.isConditional || overlay.isConditional
 		);
 	}
 
@@ -6144,7 +8178,8 @@ public final class P3VariableIndex implements Disposable {
 				newer.isLocal,
 				false,
 				newer.receiverVarKey != null ? newer.receiverVarKey : older.receiverVarKey,
-				newer.syntheticReadChainOnly
+				newer.syntheticReadChainOnly,
+				newer.isConditional || older.isConditional
 		);
 	}
 
@@ -6179,9 +8214,18 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
+		return findVariableInCurrentFileRaw(varKey, currentFile, currentOffset, true);
+	}
+
+	private @Nullable VisibleVariable findVariableInCurrentFileRaw(
+			@NotNull String varKey,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean inferCallSiteShape
+	) {
 		ResolveRequestCache requestCache = RESOLVE_REQUEST_CACHE.get();
 		CurrentRawVariableRequestKey requestKey =
-				new CurrentRawVariableRequestKey(currentFile, currentOffset, varKey);
+				new CurrentRawVariableRequestKey(currentFile, currentOffset, varKey, inferCallSiteShape);
 		if (requestCache.depth > 0) {
 			CachedVisibleVariable cached = requestCache.currentRawVariables.get(requestKey);
 			if (cached != null) {
@@ -6191,14 +8235,8 @@ public final class P3VariableIndex implements Disposable {
 		}
 		String prefix = extractVarPrefix(varKey);
 		String pureVarName = extractPureVarName(varKey);
-		List<VisibleVariable> currentVisible = getVisibleVariables(new P3VariableScopeContext(
-				project,
-				currentFile,
-				currentOffset,
-				java.util.Collections.singletonList(currentFile),
-				java.util.Collections.emptyMap(),
-				java.util.Collections.emptyMap()
-		), true, pureVarName);
+		List<VisibleVariable> currentVisible = getVisibleVariables(
+				P3VariableScopeContext.forCurrentFileOnly(project, currentFile, currentOffset), inferCallSiteShape, pureVarName);
 		VisibleVariable result = findVariableInVisibleVariables(
 				varKey,
 				prefix,
@@ -6243,6 +8281,18 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull java.util.Set<String> visitedValues,
 			@NotNull java.util.Set<String> resolvingVarKeys
 	) {
+		return analyzeResolvedVariableInternal(variable, visibleFiles, currentFile, currentOffset, visitedValues, resolvingVarKeys, false);
+	}
+
+	private @NotNull VariableCompletionInfo analyzeResolvedVariableInternal(
+			@NotNull VisibleVariable variable,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull java.util.Set<String> visitedValues,
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
+	) {
 		VisibleVariable resolved = variable;
 		if (resolved.needsTypeResolve()) {
 			resolved = resolveMethodCallVariableInternal(
@@ -6251,10 +8301,11 @@ public final class P3VariableIndex implements Disposable {
 					currentFile,
 					currentOffset,
 					visitedValues,
-					resolvingVarKeys
+					resolvingVarKeys,
+					classOnly
 			);
 		}
-		if (P3VariableFileIndex.UNKNOWN_TYPE.equals(resolved.className)
+		if ((P3VariableFileIndex.UNKNOWN_TYPE.equals(resolved.className) || classOnly && resolved.sourceRef.isPlainChain())
 				&& resolved.sourceVarKey != null
 				&& !resolved.sourceVarKey.isEmpty()) {
 			resolved = resolveSourceVariableInternal(
@@ -6264,9 +8315,12 @@ public final class P3VariableIndex implements Disposable {
 					currentOffset,
 					5,
 					visitedValues,
-					resolvingVarKeys
+					resolvingVarKeys,
+					classOnly
 			);
 		}
+
+		if (classOnly) return fastRootCompletionInfoFromKnownVariable(resolved);
 
 		List<String> columns = resolved.columns;
 		if ("table".equals(resolved.className)
@@ -6329,22 +8383,8 @@ public final class P3VariableIndex implements Disposable {
 				|| completionVariable.className.isEmpty()
 				|| P3VariableFileIndex.UNKNOWN_TYPE.equals(completionVariable.className)
 				|| P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(completionVariable.className))) {
-			completionVariable = new VisibleVariable(
-					completionVariable.varKey,
-					completionVariable.cleanName,
-					"hash",
-					completionVariable.ownerClass,
-					completionVariable.file,
-					completionVariable.offset,
-					completionVariable.columns,
-					completionVariable.sourceVarKey,
-					completionVariable.methodName,
-					completionVariable.targetClassName,
-					hashKeys != null ? hashKeys : completionVariable.hashKeys,
-					completionVariable.hashSourceVars,
-					completionVariable.isAdditive,
-					completionVariable.receiverVarKey
-			);
+			completionVariable = copyVariableWithClassAndHashKeys(completionVariable, "hash",
+					hashKeys != null ? hashKeys : completionVariable.hashKeys);
 		}
 
 		boolean tableWithColumns = columns != null && !columns.isEmpty();
@@ -6395,181 +8435,202 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull java.util.Set<String> visited,
 			@NotNull java.util.Set<String> resolvingVarKeys
 	) {
+		return resolveValueRefInternal(value, visibleFiles, currentFile, currentOffset, visited, resolvingVarKeys, false);
+	}
+
+	private @NotNull P3ResolvedValue resolveValueRefInternal(
+			@NotNull P3ResolvedValue value,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull java.util.Set<String> visited,
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
+	) {
 		String visitKey = currentFile.getPath() + "|" + currentOffset + "|" + value.className + "|" + value.sourceVarKey + "|" + value.methodName + "|"
 				+ value.targetClassName + "|" + value.receiverVarKey;
 		if (!visited.add(visitKey)) {
 			return value;
 		}
 
-		if (P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(value.className)
-				&& value.methodName != null) {
-			String ownerClass = value.targetClassName;
-			boolean receiverResolved = value.receiverVarKey == null;
-			if ((ownerClass == null || ownerClass.isEmpty()) && value.receiverVarKey != null) {
-				if ("self".equals(value.receiverVarKey)) {
+		try {
+			if (P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(value.className)
+					&& value.methodName != null) {
+				String ownerClass = value.targetClassName;
+				boolean receiverResolved = value.receiverVarKey == null;
+				if ((ownerClass == null || ownerClass.isEmpty()) && value.receiverVarKey != null) {
+					if ("self".equals(value.receiverVarKey)) {
+						ownerClass = currentNamedOwnerClass(currentFile, currentOffset);
+						receiverResolved = true;
+					} else {
+						ownerClass = resolveReceiverClassName(
+								value.receiverVarKey,
+								visibleFiles,
+								currentFile,
+								currentOffset,
+								visited,
+								resolvingVarKeys,
+								classOnly
+						);
+						receiverResolved = ownerClass != null && !ownerClass.isEmpty();
+					}
+				}
+				if ((ownerClass == null || ownerClass.isEmpty()) && value.receiverVarKey == null) {
 					ownerClass = currentNamedOwnerClass(currentFile, currentOffset);
-					receiverResolved = true;
-				} else {
-					ownerClass = resolveReceiverClassName(
-							value.receiverVarKey,
+				}
+
+				if (ownerClass != null || receiverResolved) {
+					P3ResolvedMethodResult methodResult = resolveMethodResultForOwner(
+							value.methodName,
+							ownerClass,
 							visibleFiles,
 							currentFile,
-							currentOffset,
+							currentOffset
+					);
+					P3ResolvedValue resolvedMethod = methodResult != null ? methodResult.valueRef.shape.toResolvedValue() : null;
+					if (resolvedMethod != null) {
+						return resolveValueRefInternal(
+								resolvedMethod,
+								visibleFiles,
+								currentFile,
+								currentOffset,
+								visited,
+								resolvingVarKeys,
+								classOnly
+						);
+					}
+				}
+
+				return value;
+			}
+
+			if (isUnknownClassName(value.className)
+					&& value.sourceVarKey != null
+					&& value.sourceRef.isSnapshot()) {
+				String sourceVarKey = value.sourceRef.expressionOrLegacy();
+				int sourceLookupOffset = value.sourceRef.lookupOffset >= 0
+						? Math.min(value.sourceRef.lookupOffset, currentOffset)
+						: currentOffset;
+				P3ResolveResult sourceResult = resolveSourceChainResultForHashKeys(
+						sourceVarKey,
+						visibleFiles,
+						currentFile,
+						sourceLookupOffset,
+						visited,
+						resolvingVarKeys,
+						classOnly
+				);
+				P3ResolvedShape sourceShape = sourceResult != null ? sourceResult.currentShape : null;
+				if (sourceShape != null) {
+					P3HashEntry valueEntry = value.sourceRef.isWildcardChain() && sourceShape.hashKeys != null
+							? resolveHashEntry(sourceShape.hashKeys, "*")
+							: null;
+					if (valueEntry != null) {
+						return P3ResolvedValue.of(
+								valueEntry.className,
+								valueEntry.columns,
+								valueEntry.columnShape,
+								valueEntry.sourceVarKey,
+								valueEntry.nestedKeys,
+								null,
+								valueEntry.methodName,
+								valueEntry.targetClassName,
+								valueEntry.receiverVarKey
+						);
+					}
+					if (sourceShape.hashKeys != null && !sourceShape.hashKeys.isEmpty()) {
+						return P3ResolvedValue.of(
+								sourceShape.className,
+								sourceShape.columns,
+								sourceShape.columnShape,
+								null,
+								sourceShape.hashKeys,
+								null,
+								sourceShape.methodName,
+								sourceShape.targetClassName,
+								sourceShape.receiverVarKey
+						);
+					}
+					if ("hash".equals(sourceShape.className) || "array".equals(sourceShape.className)) {
+						return P3ResolvedValue.of("hash", null, null, null, null, null, null, null);
+					}
+				}
+				if (sourceVarKey.endsWith(".*")) {
+					return P3ResolvedValue.of("hash", null, null, null, null, null, null, null);
+				}
+			}
+
+			if (isUnknownClassName(value.className)
+					&& value.sourceVarKey != null
+					&& !value.sourceVarKey.isEmpty()) {
+				String sourceVarKey = value.sourceRef.expressionOrLegacy();
+				int sourceLookupOffset = value.sourceRef.isSnapshot() && value.sourceRef.lookupOffset >= 0
+						? Math.min(value.sourceRef.lookupOffset, currentOffset)
+						: currentOffset;
+				P3ResolveResult sourceResult = resolveSourceChainResultForHashKeys(
+						sourceVarKey,
+						visibleFiles,
+						currentFile,
+						sourceLookupOffset,
+						visited,
+						resolvingVarKeys,
+						classOnly
+				);
+				P3ResolvedShape shape = sourceResult != null ? sourceResult.currentShape : null;
+				if (shape != null && shape.className != null) {
+					Map<String, P3HashEntry> hashKeys = ("hash".equals(shape.className) || "array".equals(shape.className))
+							? shape.hashKeys
+							: null;
+					return P3ResolvedValue.of(shape.className, shape.columns, shape.columnShape, null, hashKeys, null, null, null, null);
+				}
+			}
+
+			if (("hash".equals(value.className) || "array".equals(value.className))
+					&& value.sourceVarKey != null
+					&& !value.sourceVarKey.isEmpty()) {
+				if (classOnly && value.sourceRef.isOperationMarker()) return value;
+				String sourceVarKey = value.sourceRef.expressionOrLegacy();
+				int sourceLookupOffset = value.sourceRef.isSnapshot() && value.sourceRef.lookupOffset >= 0
+						? Math.min(value.sourceRef.lookupOffset, currentOffset)
+						: currentOffset;
+				if (value.sourceRef.isSnapshot() && value.sourceRef.isOperationMarker() && sourceLookupOffset > 0) {
+					sourceLookupOffset--;
+				}
+				Map<String, P3HashEntry> sourceKeys = null;
+				if (value.sourceRef.isTableOperation()) {
+					sourceKeys = resolveTableOperationKeys(
+							sourceVarKey,
+							visibleFiles,
+							currentFile,
+							sourceLookupOffset,
+							5,
 							visited,
 							resolvingVarKeys
 					);
-					receiverResolved = ownerClass != null && !ownerClass.isEmpty();
+				} else if (value.sourceRef.isHashOperation()) {
+					sourceKeys = resolveHashOperationKeys(sourceVarKey, visibleFiles, currentFile, sourceLookupOffset, 5);
 				}
-			}
-			if ((ownerClass == null || ownerClass.isEmpty()) && value.receiverVarKey == null) {
-				ownerClass = currentNamedOwnerClass(currentFile, currentOffset);
-			}
-
-			if (ownerClass != null || receiverResolved) {
-				P3ResolvedMethodResult methodResult = resolveMethodResultForOwner(
-						value.methodName,
-						ownerClass,
-						visibleFiles,
-						currentFile,
-						currentOffset
-				);
-				P3ResolvedValue resolvedMethod = methodResult != null ? methodResult.valueRef.shape.toResolvedValue() : null;
-				if (resolvedMethod != null) {
-					return resolveValueRefInternal(
-							resolvedMethod,
-							visibleFiles,
-							currentFile,
-							currentOffset,
-							visited,
-							resolvingVarKeys
+				if (sourceKeys != null && !sourceKeys.isEmpty()) {
+					Map<String, P3HashEntry> mergedSourceKeys = containsOnlyHashMutationMarkers(sourceKeys)
+							? mergeHashEntryMaps(value.hashKeys, sourceKeys)
+							: mergeHashEntryMaps(sourceKeys, value.hashKeys);
+					return P3ResolvedValue.of(
+							value.className,
+							value.columns,
+							null,
+							mergedSourceKeys,
+							null,
+							value.methodName,
+							value.targetClassName,
+							value.receiverVarKey
 					);
 				}
 			}
 
 			return value;
+		} finally {
+			visited.remove(visitKey);
 		}
-
-		if (isUnknownClassName(value.className)
-				&& value.sourceVarKey != null
-				&& value.sourceRef.isSnapshot()) {
-			String sourceVarKey = value.sourceRef.expressionOrLegacy();
-			int sourceLookupOffset = value.sourceRef.lookupOffset >= 0
-					? Math.min(value.sourceRef.lookupOffset, currentOffset)
-					: currentOffset;
-			P3ResolveResult sourceResult = resolveSourceChainResultForHashKeys(
-					sourceVarKey,
-					visibleFiles,
-					currentFile,
-					sourceLookupOffset,
-					visited,
-					resolvingVarKeys
-			);
-			P3ResolvedShape sourceShape = sourceResult != null ? sourceResult.currentShape : null;
-			if (sourceShape != null) {
-				P3HashEntry valueEntry = value.sourceRef.isWildcardChain() && sourceShape.hashKeys != null
-						? resolveHashEntry(sourceShape.hashKeys, "*")
-						: null;
-				if (valueEntry != null) {
-					return P3ResolvedValue.of(
-							valueEntry.className,
-							valueEntry.columns,
-							valueEntry.columnShape,
-							valueEntry.sourceVarKey,
-							valueEntry.nestedKeys,
-							null,
-							valueEntry.methodName,
-							valueEntry.targetClassName,
-							valueEntry.receiverVarKey
-					);
-				}
-				if (sourceShape.hashKeys != null && !sourceShape.hashKeys.isEmpty()) {
-					return P3ResolvedValue.of(
-							sourceShape.className,
-							sourceShape.columns,
-							sourceShape.columnShape,
-							null,
-							sourceShape.hashKeys,
-							null,
-							sourceShape.methodName,
-							sourceShape.targetClassName,
-							sourceShape.receiverVarKey
-					);
-				}
-				if ("hash".equals(sourceShape.className) || "array".equals(sourceShape.className)) {
-					return P3ResolvedValue.of("hash", null, null, null, null, null, null, null);
-				}
-			}
-			if (sourceVarKey.endsWith(".*")) {
-				return P3ResolvedValue.of("hash", null, null, null, null, null, null, null);
-			}
-		}
-
-		if (isUnknownClassName(value.className)
-				&& value.sourceVarKey != null
-				&& !value.sourceVarKey.isEmpty()) {
-			String sourceVarKey = value.sourceRef.expressionOrLegacy();
-			int sourceLookupOffset = value.sourceRef.isSnapshot() && value.sourceRef.lookupOffset >= 0
-					? Math.min(value.sourceRef.lookupOffset, currentOffset)
-					: currentOffset;
-			P3ResolveResult sourceResult = resolveSourceChainResultForHashKeys(
-					sourceVarKey,
-					visibleFiles,
-					currentFile,
-					sourceLookupOffset,
-					visited,
-					resolvingVarKeys
-			);
-			P3ResolvedShape shape = sourceResult != null ? sourceResult.currentShape : null;
-			if (shape != null && shape.className != null) {
-				Map<String, P3HashEntry> hashKeys = ("hash".equals(shape.className) || "array".equals(shape.className))
-						? shape.hashKeys
-						: null;
-				return P3ResolvedValue.of(shape.className, shape.columns, null, hashKeys, null, null, null, null);
-			}
-		}
-
-		if (("hash".equals(value.className) || "array".equals(value.className))
-				&& value.sourceVarKey != null
-				&& !value.sourceVarKey.isEmpty()) {
-			String sourceVarKey = value.sourceRef.expressionOrLegacy();
-			int sourceLookupOffset = value.sourceRef.isSnapshot() && value.sourceRef.lookupOffset >= 0
-					? Math.min(value.sourceRef.lookupOffset, currentOffset)
-					: currentOffset;
-			if (value.sourceRef.isSnapshot() && value.sourceRef.isOperationMarker() && sourceLookupOffset > 0) {
-				sourceLookupOffset--;
-			}
-			Map<String, P3HashEntry> sourceKeys = null;
-			if (value.sourceRef.isTableOperation()) {
-				sourceKeys = resolveTableOperationKeys(
-						sourceVarKey,
-						visibleFiles,
-						currentFile,
-						sourceLookupOffset,
-						5,
-						visited,
-						resolvingVarKeys
-				);
-			} else if (value.sourceRef.isHashOperation()) {
-				sourceKeys = resolveHashOperationKeys(sourceVarKey, visibleFiles, currentFile, sourceLookupOffset, 5);
-			}
-			if (sourceKeys != null && !sourceKeys.isEmpty()) {
-				Map<String, P3HashEntry> mergedSourceKeys = containsOnlyHashMutationMarkers(sourceKeys)
-						? mergeHashEntryMaps(value.hashKeys, sourceKeys)
-						: mergeHashEntryMaps(sourceKeys, value.hashKeys);
-				return P3ResolvedValue.of(
-						value.className,
-						value.columns,
-						null,
-						mergedSourceKeys,
-						null,
-						value.methodName,
-						value.targetClassName,
-						value.receiverVarKey
-				);
-			}
-		}
-
-		return value;
 	}
 
 	private @Nullable String currentNamedOwnerClass(@NotNull VirtualFile currentFile, int currentOffset) {
@@ -6589,6 +8650,18 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull java.util.Set<String> visited,
 			@NotNull java.util.Set<String> resolvingVarKeys
 	) {
+		return resolveReceiverClassName(receiverVarKey, visibleFiles, currentFile, currentOffset, visited, resolvingVarKeys, false);
+	}
+
+	private @Nullable String resolveReceiverClassName(
+			@NotNull String receiverVarKey,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull java.util.Set<String> visited,
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
+	) {
 		String key = receiverVarKey + "|" + currentFile.getPath() + "|" + currentOffset;
 		if (!resolvingVarKeys.add("receiver:" + key)) return null;
 		try {
@@ -6603,6 +8676,7 @@ public final class P3VariableIndex implements Disposable {
 							P3ResolverContext.LookupMode.READ,
 							false
 					).withResolutionState(visited, resolvingVarKeys)
+						.withClassOnly(classOnly)
 			);
 			String className = result != null ? result.currentShape.className : null;
 			if (className == null || className.isEmpty()) {
@@ -6721,6 +8795,7 @@ public final class P3VariableIndex implements Disposable {
 		final boolean allowAutouseClassAwareRetry;
 		final boolean rootCompletionShapeFastPath;
 		final boolean finalReadSegmentShapeRequired;
+		final boolean classOnly;
 		final @NotNull P3ScopeSnapshotCache.SegmentToken segmentToken;
 		final long currentFileSemanticGeneration;
 		final long projectSemanticGeneration;
@@ -6744,6 +8819,7 @@ public final class P3VariableIndex implements Disposable {
 				boolean allowAutouseClassAwareRetry,
 				boolean rootCompletionShapeFastPath,
 				boolean finalReadSegmentShapeRequired,
+				boolean classOnly,
 				@NotNull P3ScopeSnapshotCache.SegmentToken segmentToken,
 				long currentFileSemanticGeneration,
 				long projectSemanticGeneration,
@@ -6766,6 +8842,7 @@ public final class P3VariableIndex implements Disposable {
 			this.allowAutouseClassAwareRetry = allowAutouseClassAwareRetry;
 			this.rootCompletionShapeFastPath = rootCompletionShapeFastPath;
 			this.finalReadSegmentShapeRequired = finalReadSegmentShapeRequired;
+			this.classOnly = classOnly;
 			this.segmentToken = segmentToken;
 			this.currentFileSemanticGeneration = currentFileSemanticGeneration;
 			this.projectSemanticGeneration = projectSemanticGeneration;
@@ -6790,6 +8867,7 @@ public final class P3VariableIndex implements Disposable {
 					&& allowAutouseClassAwareRetry == key.allowAutouseClassAwareRetry
 					&& rootCompletionShapeFastPath == key.rootCompletionShapeFastPath
 					&& finalReadSegmentShapeRequired == key.finalReadSegmentShapeRequired
+					&& classOnly == key.classOnly
 					&& currentFileSemanticGeneration == key.currentFileSemanticGeneration
 					&& projectSemanticGeneration == key.projectSemanticGeneration
 					&& broadDependencyScope == key.broadDependencyScope
@@ -6818,6 +8896,7 @@ public final class P3VariableIndex implements Disposable {
 			result = 31 * result + Boolean.hashCode(allowAutouseClassAwareRetry);
 			result = 31 * result + Boolean.hashCode(rootCompletionShapeFastPath);
 			result = 31 * result + Boolean.hashCode(finalReadSegmentShapeRequired);
+			result = 31 * result + Boolean.hashCode(classOnly);
 			result = 31 * result + segmentToken.hashCode();
 			result = 31 * result + Long.hashCode(currentFileSemanticGeneration);
 			result = 31 * result + Long.hashCode(projectSemanticGeneration);
@@ -6996,7 +9075,8 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset,
 			@NotNull java.util.Set<String> visitedValues,
-			@NotNull java.util.Set<String> resolvingVarKeys
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
 	) {
 		if (!variable.needsTypeResolve()) {
 			return variable;
@@ -7012,7 +9092,8 @@ public final class P3VariableIndex implements Disposable {
 						resolveFile,
 						resolveOffset,
 						visitedValues,
-						resolvingVarKeys
+						resolvingVarKeys,
+						classOnly
 				)
 		);
 	}
@@ -7422,8 +9503,7 @@ public final class P3VariableIndex implements Disposable {
 		if (structuralVisible == null) return null;
 
 		Map<String, P3HashEntry> fileHashKeys = attachHashEntryFiles(shape.hashKeys(), file);
-		List<String> effectiveColumns = P3VariableEffectiveShape.applyColumnHashMutations(
-				structuralVisible.columns, fileHashKeys);
+		List<String> effectiveColumns = shape.columns();
 		String cleanName = extractPureVarName(varKey);
 		boolean syntheticReadChainOnly = P3VariableEffectiveShape.isSyntheticReadChainAdditive(structuralVisible);
 		return new VisibleVariable(
@@ -7434,7 +9514,7 @@ public final class P3VariableIndex implements Disposable {
 				file,
 				structuralVisible.offset,
 				effectiveColumns,
-				structuralVisible.columnShape,
+				shape.columnShape(),
 				shape.effectiveSourceVarKey(),
 				structuralVisible.methodName,
 				structuralVisible.targetClassName,
@@ -7444,7 +9524,8 @@ public final class P3VariableIndex implements Disposable {
 				isLocal,
 				false,
 				structuralVisible.receiverVarKey,
-				syntheticReadChainOnly
+				syntheticReadChainOnly,
+				shape.lastVisibleConditional()
 		);
 	}
 
@@ -7676,9 +9757,7 @@ public final class P3VariableIndex implements Disposable {
 		if (result == null
 				|| !context.completionItemsRequired
 				|| context.mode != P3ResolverContext.Mode.COMPLETION
-				|| context.lookupMode != P3ResolverContext.LookupMode.READ
-				|| context.completionPrefix.isEmpty()
-				|| !isUserClassResolveName(result.currentShape.className)) {
+				|| context.completionPrefix.isEmpty()) {
 			return result;
 		}
 
@@ -7686,16 +9765,25 @@ public final class P3VariableIndex implements Disposable {
 		List<VirtualFile> classSearchFiles = null;
 		for (int i = 0; i < result.completionItems.size(); i++) {
 			P3ResolvedElement item = result.completionItems.get(i);
-			if (item.kind != P3ResolvedElement.Kind.CLASS_PROPERTY
+			if ((item.kind != P3ResolvedElement.Kind.CLASS_PROPERTY && item.kind != P3ResolvedElement.Kind.HASH_KEY)
+					|| item.kind == P3ResolvedElement.Kind.CLASS_PROPERTY && context.lookupMode != P3ResolverContext.LookupMode.READ
 					|| !matchesCompletionPrefix(item.lookupName, context.completionPrefix)) {
 				continue;
 			}
 
-			CachedResolvedElement cachedProperty = cached.getResolvedClassProperty(item.lookupName);
+			String shapeKey = item.kind + "|" + item.lookupName;
+			CachedResolvedElement cachedProperty = cached.getResolvedClassProperty(shapeKey);
 			P3ResolvedElement exactProperty;
 			if (cachedProperty != null) {
 				exactProperty = cachedProperty.element;
 				P3CompletionPerfLog.recordCache("resolveChain.classPropertyShape", "hit");
+			} else if (item.kind == P3ResolvedElement.Kind.HASH_KEY && item.hashEntry != null) {
+				P3HashEntry exactEntry = enrichHashEntryFromResolvedChildResult(
+						result.chain, item.lookupName, item.hashEntry, context, false);
+				exactProperty = P3ResolvedElement.hashKey(result.chain, result.currentValue.valueId,
+						item.lookupName, exactEntry, context.currentFile);
+				cached.putResolvedClassProperty(shapeKey, exactProperty);
+				P3CompletionPerfLog.recordCache("resolveChain.hashKeyShape", "miss");
 			} else {
 				if (classSearchFiles == null) {
 					classSearchFiles = classFiles != null
@@ -7709,7 +9797,7 @@ public final class P3VariableIndex implements Disposable {
 						classSearchFiles,
 						true
 				);
-				cached.putResolvedClassProperty(item.lookupName, exactProperty);
+				cached.putResolvedClassProperty(shapeKey, exactProperty);
 				P3CompletionPerfLog.recordCache("resolveChain.classPropertyShape", "miss");
 			}
 			if (exactProperty == null || exactProperty == item) {
@@ -7755,6 +9843,7 @@ public final class P3VariableIndex implements Disposable {
 				allowAutouseClassAwareRetry,
 				context.rootCompletionShapeFastPath,
 				context.finalReadSegmentShapeRequired,
+				context.classOnly,
 				P3ScopeSnapshotCache.getInstance(project).getSegmentToken(
 						context.currentFile, cacheOffset),
 				currentFileGeneration,
@@ -8066,6 +10155,18 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull java.util.Set<String> visited,
 			@NotNull java.util.Set<String> resolvingVarKeys
 	) {
+		return resolveMethodResultHashEntry(entry, visibleFiles, currentFile, currentOffset, visited, resolvingVarKeys, false);
+	}
+
+	private @NotNull P3HashEntry resolveMethodResultHashEntry(
+			@NotNull P3HashEntry entry,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull java.util.Set<String> visited,
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
+	) {
 		boolean hasMethodRef = P3VariableFileIndex.VariableRecord.METHOD_CALL_MARKER.equals(entry.className)
 				&& entry.methodName != null
 				&& !entry.methodName.isEmpty();
@@ -8096,7 +10197,8 @@ public final class P3VariableIndex implements Disposable {
 				lookupFile,
 				lookupOffset,
 				visited,
-				resolvingVarKeys
+				resolvingVarKeys,
+				classOnly
 		);
 		if (resolved == null || resolved.isUnknown()) {
 			return entry;
@@ -8105,6 +10207,8 @@ public final class P3VariableIndex implements Disposable {
 		return new P3HashEntry(
 				resolved.className,
 				resolved.columns != null ? resolved.columns : entry.columns,
+				resolved.columnShape != null ? resolved.columnShape : entry.columnShape,
+				entry.description,
 				mergeHashEntryMaps(resolved.hashKeys, entry.nestedKeys),
 				entry.offset,
 				entry.file,
@@ -8136,12 +10240,13 @@ public final class P3VariableIndex implements Disposable {
 			int currentOffset,
 			int maxDepth,
 			@NotNull java.util.Set<String> visitedValues,
-			@NotNull java.util.Set<String> resolvingVarKeys
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
 	) {
 		if (maxDepth <= 0) return var;
 		// Резолвим только UNKNOWN переменные с sourceVarKey
 		// Для типизированных (array, hash) sourceVarKey используется через resolveAllHashKeys
-		if (!P3VariableFileIndex.UNKNOWN_TYPE.equals(var.className)) return var;
+		if (!P3VariableFileIndex.UNKNOWN_TYPE.equals(var.className) && !(classOnly && var.sourceRef.isPlainChain())) return var;
 		if (var.sourceVarKey == null || var.sourceVarKey.isEmpty()) return var;
 		P3SourceRef sourceRef = P3SourceRef.fromLegacy(var.sourceVarKey);
 		String sourceVarKey = sourceRef.expressionOrLegacy();
@@ -8159,7 +10264,7 @@ public final class P3VariableIndex implements Disposable {
 		}
 
 		if (sourceRef.isForeachScoped()) {
-			java.util.Map<String, P3HashEntry> resolvedKeys = resolveAllHashKeys(var, visibleFiles, currentFile, currentOffset);
+			java.util.Map<String, P3HashEntry> resolvedKeys = resolveAllHashKeys(var, visibleFiles, currentFile, currentOffset, classOnly);
 			if (resolvedKeys != null && !resolvedKeys.isEmpty()) {
 				return new VisibleVariable(var.varKey, var.cleanName, "hash", var.ownerClass,
 						var.file, var.offset, var.columns, var.columnShape, var.sourceVarKey, null, null, resolvedKeys);
@@ -8191,7 +10296,8 @@ public final class P3VariableIndex implements Disposable {
 					sourceLookupOffset,
 					var,
 					visitedValues,
-					resolvingVarKeys
+					resolvingVarKeys,
+					classOnly
 			);
 			P3ResolvedShape sourceShape = sourceResult != null ? sourceResult.currentShape : null;
 			if (sourceShape != null && sourceShape.className != null
@@ -8219,7 +10325,8 @@ public final class P3VariableIndex implements Disposable {
 				sourceLookupOffset,
 				var,
 				visitedValues,
-				resolvingVarKeys
+				resolvingVarKeys,
+				classOnly
 		);
 		P3ResolvedShape sourceShape = sourceResult != null ? sourceResult.currentShape : null;
 		if (sourceShape == null) return var;
@@ -8263,7 +10370,8 @@ public final class P3VariableIndex implements Disposable {
 			int sourceLookupOffset,
 			@NotNull VisibleVariable aliasVariable,
 			@NotNull java.util.Set<String> visitedValues,
-			@NotNull java.util.Set<String> resolvingVarKeys
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
 	) {
 		P3ResolveResult sourceResult = resolveSourceChainResultForHashKeys(
 				sourceVarKey,
@@ -8271,7 +10379,8 @@ public final class P3VariableIndex implements Disposable {
 				currentFile,
 				sourceLookupOffset,
 				visitedValues,
-				resolvingVarKeys
+				resolvingVarKeys,
+				classOnly
 		);
 		if (hasUsefulSourceShape(sourceResult)) {
 			return sourceResult;
@@ -8287,7 +10396,8 @@ public final class P3VariableIndex implements Disposable {
 				aliasVariable.file,
 				aliasSourceOffset,
 				visitedValues,
-				resolvingVarKeys
+				resolvingVarKeys,
+				classOnly
 		);
 		return hasUsefulSourceShape(aliasScopeResult) ? aliasScopeResult : sourceResult;
 	}
@@ -8333,15 +10443,25 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
+		return resolveAllHashKeys(rootVar, visibleFiles, currentFile, currentOffset, false);
+	}
+
+	private @Nullable java.util.Map<String, P3HashEntry> resolveAllHashKeys(
+			@NotNull VisibleVariable rootVar,
+			@NotNull java.util.List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean classOnly
+	) {
 		java.util.Set<String> visited = RESOLVE_VISITED.get();
 		// Ключ: varKey + файл + offset — уникальная переменная
-		String visitKey = rootVar.varKey + "|" + rootVar.file.getPath() + "|" + rootVar.offset;
+		String visitKey = rootVar.varKey + "|" + rootVar.file.getPath() + "|" + rootVar.offset + "|" + classOnly;
 		if (!visited.add(visitKey)) {
 			// Уже обрабатываем эту переменную выше по стеку — цикл, останавливаемся
 			return rootVar.hashKeys;
 		}
 		try {
-			return resolveAllHashKeysInternal(rootVar, visibleFiles, currentFile, currentOffset, 10);
+			return resolveAllHashKeysInternal(rootVar, visibleFiles, currentFile, currentOffset, 10, classOnly);
 		} finally {
 			visited.remove(visitKey);
 		}
@@ -8365,7 +10485,8 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull java.util.List<VirtualFile> visibleFiles,
 			@NotNull VirtualFile currentFile,
 			int currentOffset,
-			int maxDepth
+			int maxDepth,
+			boolean classOnly
 	) {
 		if (maxDepth <= 0) return rootVar.hashKeys;
 		boolean hasOwn = rootVar.hashKeys != null && !rootVar.hashKeys.isEmpty();
@@ -8412,7 +10533,8 @@ public final class P3VariableIndex implements Disposable {
 						sourceChain,
 						visibleFiles,
 						currentFile,
-						currentOffset
+						currentOffset,
+						classOnly
 				);
 				if (fieldResult != null) {
 					P3ResolvedShape sourceShape = fieldResult.currentShape;
@@ -8444,7 +10566,7 @@ public final class P3VariableIndex implements Disposable {
 			String srcVarName = rootSourceVarKey.substring(8); // после "foreach:"
 			foreachKeys = new java.util.LinkedHashMap<>();
 			P3ResolvedShape sourceShape =
-					resolveSourceShapeForHashExpansion(srcVarName, visibleFiles, currentFile, currentOffset);
+					resolveSourceShapeForHashExpansion(srcVarName, visibleFiles, currentFile, currentOffset, classOnly);
 			if (sourceShape != null) {
 				java.util.Map<String, P3HashEntry> elementKeys = null;
 				if ("table".equals(sourceShape.className)
@@ -8476,7 +10598,7 @@ public final class P3VariableIndex implements Disposable {
 			// Пробуем sourceVarKey (для $copy[$original] и ^array::copy[$arr])
 			if (hasSourceVarKey) {
 				java.util.Map<String, P3HashEntry> sourceKeys =
-						resolveSourceHashKeysForHashExpansion(rootSourceVarKey, visibleFiles, currentFile, rootSourceLookupOffset);
+						resolveSourceHashKeysForHashExpansion(rootSourceVarKey, visibleFiles, currentFile, rootSourceLookupOffset, classOnly);
 				if (sourceKeys != null && !sourceKeys.isEmpty()) {
 					if (DEBUG_ALWAYS) System.out.println("[resolveAllHashKeys] chain sourceVarKey='" + rootSourceVarKey + "'");
 					return sourceKeys;
@@ -8487,7 +10609,7 @@ public final class P3VariableIndex implements Disposable {
 		if (hasOwn && !hasSources) {
 			if (hasSourceVarKey && shouldMergeOwnKeysWithSourceVarKey(rootSourceVarKey)) {
 				java.util.Map<String, P3HashEntry> sourceKeys =
-						resolveSourceHashKeysForHashExpansion(rootSourceVarKey, visibleFiles, currentFile, rootSourceLookupOffset);
+						resolveSourceHashKeysForHashExpansion(rootSourceVarKey, visibleFiles, currentFile, rootSourceLookupOffset, classOnly);
 				if (sourceKeys != null && !sourceKeys.isEmpty()) {
 					java.util.Map<String, P3HashEntry> realOwnKeys = withoutSyntheticReadChainKeys(rootVar.hashKeys);
 					return realOwnKeys != null && !realOwnKeys.isEmpty()
@@ -8527,7 +10649,7 @@ public final class P3VariableIndex implements Disposable {
 			}
 			if (isDotPathReference(srcVarName)) {
 				java.util.Map<String, P3HashEntry> sourceKeys =
-						resolveSourceHashKeysForHashExpansion(srcVarName, visibleFiles, currentFile, sourceLookupOffset);
+						resolveSourceHashKeysForHashExpansion(srcVarName, visibleFiles, currentFile, sourceLookupOffset, classOnly);
 				if (sourceKeys != null && !sourceKeys.isEmpty()) {
 					merged = mergeHashEntryMaps(merged, sourceKeys);
 					if (DEBUG_ALWAYS) System.out.println("[resolveAllHashKeys] merged chain source '" + srcVarName + "': " + sourceKeys.keySet());
@@ -8535,7 +10657,7 @@ public final class P3VariableIndex implements Disposable {
 				}
 			}
 			java.util.Map<String, P3HashEntry> srcKeys =
-					resolveSourceHashKeysForHashExpansion(srcVarName, visibleFiles, currentFile, sourceLookupOffset);
+					resolveSourceHashKeysForHashExpansion(srcVarName, visibleFiles, currentFile, sourceLookupOffset, classOnly);
 			if (srcKeys == null || srcKeys.isEmpty()) {
 				if (DEBUG_ALWAYS) System.out.println("[resolveAllHashKeys] source '" + srcVarName + "' not found");
 				continue;
@@ -8638,11 +10760,22 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
+		return resolveSourceHashKeysForHashExpansion(sourceChain, visibleFiles, currentFile, currentOffset, false);
+	}
+
+	private @Nullable java.util.Map<String, P3HashEntry> resolveSourceHashKeysForHashExpansion(
+			@NotNull String sourceChain,
+			@NotNull java.util.List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean classOnly
+	) {
 		P3ResolvedShape sourceShape = resolveSourceShapeForHashExpansion(
 				sourceChain,
 				visibleFiles,
 				currentFile,
-				currentOffset
+				currentOffset,
+				classOnly
 		);
 		if (sourceShape == null) return null;
 		if ("table".equals(sourceShape.className)
@@ -8661,11 +10794,22 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
+		return resolveSourceShapeForHashExpansion(sourceChain, visibleFiles, currentFile, currentOffset, false);
+	}
+
+	private @Nullable P3ResolvedShape resolveSourceShapeForHashExpansion(
+			@NotNull String sourceChain,
+			@NotNull java.util.List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			boolean classOnly
+	) {
 		P3ResolveResult sourceResult = resolveSourceChainResultForHashKeys(
 				sourceChain,
 				visibleFiles,
 				currentFile,
-				currentOffset
+				currentOffset,
+				classOnly
 		);
 		return sourceResult != null ? sourceResult.currentShape : null;
 	}
@@ -10076,26 +12220,30 @@ public final class P3VariableIndex implements Disposable {
 				return callResult;
 			}
 		}
-		P3ResolveResult builtinStaticPropertyChainResult =
-				resolveBuiltinStaticPropertyChainResult(chain, context, classFiles);
-		if (builtinStaticPropertyChainResult != null) {
-			return builtinStaticPropertyChainResult;
+		P3ResolveResult staticPropertyChainResult =
+				resolveStaticPropertyChainResult(chain, context, classFiles);
+		if (staticPropertyChainResult != null) {
+			return staticPropertyChainResult;
 		}
 		long staticPropertyStart = slowNow();
-		P3ResolveResult builtinStaticPropertyResult = buildBuiltinStaticPropertyResolveResult(chain, context);
+		P3ResolveResult staticPropertyResult = buildStaticPropertyResolveResult(
+				chain,
+				context,
+				classFiles
+		);
 		logSlow("resolveChainUncachedStage", staticPropertyStart,
-				"stage=builtinStaticProperty chain=" + chain
-						+ " hit=" + (builtinStaticPropertyResult != null)
+				"stage=staticProperty chain=" + chain
+						+ " hit=" + (staticPropertyResult != null)
 						+ " " + debugContext(context, classFiles, false));
-		if (builtinStaticPropertyResult != null) {
+		if (staticPropertyResult != null) {
 			long withItemsStart = slowNow();
-			P3ResolveResult result = withCompletionItemsIfRequested(chain, context, builtinStaticPropertyResult, null);
+			P3ResolveResult result = withCompletionItemsIfRequested(chain, context, staticPropertyResult, null);
 			logSlow("resolveChainUncachedStage", withItemsStart,
-					"stage=builtinStaticPropertyItems chain=" + chain
+					"stage=staticPropertyItems chain=" + chain
 							+ " items=" + result.completionItems.size()
 							+ " " + debugContext(context, classFiles, false));
 			logSlow("resolveChainUncached", slowStart,
-					"route=builtinStaticProperty chain=" + chain
+					"route=staticProperty chain=" + chain
 							+ " result=" + result.currentShape.className
 							+ " items=" + result.completionItems.size()
 							+ " " + debugContext(context, classFiles, false));
@@ -10116,7 +12264,7 @@ public final class P3VariableIndex implements Disposable {
 		return result;
 	}
 
-	private @Nullable P3ResolveResult resolveBuiltinStaticPropertyChainResult(
+	private @Nullable P3ResolveResult resolveStaticPropertyChainResult(
 			@NotNull String chain,
 			@NotNull P3ResolverContext context,
 			@Nullable List<VirtualFile> classFiles
@@ -10130,9 +12278,10 @@ public final class P3VariableIndex implements Disposable {
 		if (expression.segments.size() <= 1) {
 			return null;
 		}
-		P3ResolveResult rootResult = buildBuiltinStaticPropertyResolveResult(
+		P3ResolveResult rootResult = buildStaticPropertyResolveResult(
 				expression.root,
-				context.withCompletionItemsRequired(false)
+				context.withCompletionItemsRequired(false),
+				classFiles
 		);
 		if (rootResult == null) {
 			return null;
@@ -10741,10 +12890,15 @@ public final class P3VariableIndex implements Disposable {
 					context.offset,
 					new java.util.HashSet<>(),
 					context.resolvingVarKeys,
-					context.rootCompletionShapeFastPath,
+					context.rootCompletionShapeFastPath || context.classOnly,
 					context.mode == P3ResolverContext.Mode.COMPLETION
 							&& context.lookupMode == P3ResolverContext.LookupMode.CALL
-							&& context.completionItemsRequired
+							&& context.completionItemsRequired,
+					context.finalReadSegmentShapeRequired
+							|| expression.isNested()
+							|| (context.mode == P3ResolverContext.Mode.COMPLETION
+							&& context.completionItemsRequired),
+					context.classOnly
 			);
 			logSlow("resolveOccurrenceStage", rootVariableStart,
 					"stage=rootVariableInfo chain=" + chain
@@ -10775,227 +12929,268 @@ public final class P3VariableIndex implements Disposable {
 							+ " " + debugContext(context, classFiles, false));
 			return null;
 		}
-		if (isKnownRootShapeRequest(expression, context)) {
-			long knownRootResultStart = slowNow();
-			P3ResolveResult result = buildKnownRootResolveResult(chain, rootInfo);
-			logSlow("resolveOccurrenceStage", knownRootResultStart,
-					"stage=buildKnownRootResult chain=" + chain
+		// Результат без обогащения ключей может остаться неизвестным; точный запрос имеет отдельный кеш.
+		if (rootInfo.variable.isMethodParam) {
+			List<String> requestedPath = null;
+			if (expression.isNested()) {
+				requestedPath = new ArrayList<>(expression.segments.size() - 1);
+				for (int i = 1; i < expression.segments.size(); i++) {
+					requestedPath.add(isDynamicAccessSegment(expression, i) ? "*" : expression.segments.get(i));
+				}
+			}
+			boolean fullSourceShape = !context.classOnly && requestedPath == null
+					&& context.mode == P3ResolverContext.Mode.TYPE_INFERENCE && context.finalReadSegmentShapeRequired;
+			if (requestedPath != null || fullSourceShape) {
+				VisibleVariable shaped = enrichMethodParamCallSiteShape(rootInfo.variable, context.visibleFiles,
+						context.currentFile, context.offset, context.classOnly, fullSourceShape, requestedPath);
+				if (shaped != rootInfo.variable) {
+					rootInfo = new VariableCompletionInfo(shaped, shaped.columns, shaped.columnShape, shaped.hashKeys,
+							rootInfo.appendDot || shaped.hashKeys != null && !shaped.hashKeys.isEmpty(), rootInfo.resolvedElement);
+				}
+			}
+		}
+		if (context.classOnly && expression.segments.size() == 1) {
+			P3CompletionPerfLog.recordCounter("resolveChain.classOnly.knownRoot");
+			return buildKnownRootResolveResult(chain, rootInfo);
+		}
+		P3VariableOccurrence rootOccurrence;
+		P3Provenance currentProvenance;
+		P3ValueId currentValueId;
+		P3ResolvedShape currentShape;
+		if (context.classOnly) {
+			// Запрос типа использует тот же обход сегментов без полного графа значений корня.
+			P3ResolveResult knownRoot = buildKnownRootResolveResult(expression.root, rootInfo);
+			rootOccurrence = null;
+			currentProvenance = knownRoot.provenance;
+			currentValueId = knownRoot.currentValue.valueId;
+			currentShape = knownRoot.currentShape;
+		} else {
+			Map<String, P3HashEntry> callerArgumentContractKeys =
+					resolveCallerArgumentReadContract(rootInfo.variable, expression, context);
+			rootInfo = enrichCallerArgumentReadContract(rootInfo, callerArgumentContractKeys);
+			if (isKnownRootShapeRequest(expression, context)) {
+				long knownRootResultStart = slowNow();
+				P3ResolveResult result = buildKnownRootResolveResult(chain, rootInfo);
+				logSlow("resolveOccurrenceStage", knownRootResultStart,
+						"stage=buildKnownRootResult chain=" + chain
+								+ " class=" + result.currentShape.className
+								+ " items=" + result.completionItems.size()
+								+ " " + debugContext(context, classFiles, false));
+				if (DEBUG_PERF) {
+					System.out.println("[P3VarIndex.PERF] rootCompletionFastResult chain=" + chain
 							+ " class=" + result.currentShape.className
-							+ " items=" + result.completionItems.size()
-							+ " " + debugContext(context, classFiles, false));
-			if (DEBUG_PERF) {
-				System.out.println("[P3VarIndex.PERF] rootCompletionFastResult chain=" + chain
-						+ " class=" + result.currentShape.className
-						+ " columns=" + (result.currentShape.columns != null ? result.currentShape.columns.size() : 0)
-						+ " hashKeys=" + (result.currentShape.hashKeys != null ? result.currentShape.hashKeys.size() : 0));
-				System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult TOTAL"
-						+ " chain=" + chain
-						+ " route=knownRootShape"
-						+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+							+ " columns=" + (result.currentShape.columns != null ? result.currentShape.columns.size() : 0)
+							+ " hashKeys=" + (result.currentShape.hashKeys != null ? result.currentShape.hashKeys.size() : 0));
+					System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult TOTAL"
+							+ " chain=" + chain
+							+ " route=knownRootShape"
+							+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+				}
+				logSlow("resolveOccurrence", slowTotalStart,
+						"route=knownRootShape chain=" + chain
+								+ " result=" + result.currentShape.className
+								+ " items=" + result.completionItems.size()
+								+ " " + debugContext(context, classFiles, false));
+				return result;
 			}
-			logSlow("resolveOccurrence", slowTotalStart,
-					"route=knownRootShape chain=" + chain
-							+ " result=" + result.currentShape.className
-							+ " items=" + result.completionItems.size()
-							+ " " + debugContext(context, classFiles, false));
-			return result;
-		}
-		if (shouldUseRootCompletionShapeResult(expression, context, rootInfo)) {
-			long rootShapeStart = slowNow();
-			P3ResolveResult result = buildKnownRootResolveResult(chain, rootInfo);
-			if (DEBUG_PERF) {
-				System.out.println("[P3VarIndex.PERF] rootCompletionShapeFastResult chain=" + chain
-						+ " class=" + result.currentShape.className
-						+ " columns=" + (result.currentShape.columns != null ? result.currentShape.columns.size() : 0)
-						+ " hashKeys=" + (result.currentShape.hashKeys != null ? result.currentShape.hashKeys.size() : 0));
+			if (shouldUseRootCompletionShapeResult(expression, context, rootInfo)) {
+				long rootShapeStart = slowNow();
+				P3ResolveResult result = buildKnownRootResolveResult(chain, rootInfo);
+				if (DEBUG_PERF) {
+					System.out.println("[P3VarIndex.PERF] rootCompletionShapeFastResult chain=" + chain
+							+ " class=" + result.currentShape.className
+							+ " columns=" + (result.currentShape.columns != null ? result.currentShape.columns.size() : 0)
+							+ " hashKeys=" + (result.currentShape.hashKeys != null ? result.currentShape.hashKeys.size() : 0));
+				}
+				P3ResolveResult withItems = withCompletionItemsIfRequested(chain, context, result, null);
+				logSlow("resolveOccurrenceStage", rootShapeStart,
+						"stage=rootCompletionShapeResult chain=" + chain
+								+ " class=" + withItems.currentShape.className
+								+ " items=" + withItems.completionItems.size()
+								+ " " + debugContext(context, classFiles, false));
+				if (DEBUG_PERF) {
+					System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult TOTAL"
+							+ " chain=" + chain
+							+ " route=rootCompletionShape"
+							+ " items=" + withItems.completionItems.size()
+							+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+				}
+				logSlow("resolveOccurrence", slowTotalStart,
+						"route=rootCompletionShape chain=" + chain
+								+ " result=" + withItems.currentShape.className
+								+ " items=" + withItems.completionItems.size()
+								+ " " + debugContext(context, classFiles, false));
+				return withItems;
 			}
-			P3ResolveResult withItems = withCompletionItemsIfRequested(chain, context, result, null);
-			logSlow("resolveOccurrenceStage", rootShapeStart,
-					"stage=rootCompletionShapeResult chain=" + chain
-							+ " class=" + withItems.currentShape.className
-							+ " items=" + withItems.completionItems.size()
+			long rootHashPathResultStart = slowNow();
+			P3ResolveResult rootHashPathResult = resolveKnownRootHashPathCompletionResult(chain, expression, context, rootInfo);
+			logSlow("resolveOccurrenceStage", rootHashPathResultStart,
+					"stage=rootHashPathResult chain=" + chain
+							+ " hit=" + (rootHashPathResult != null)
+							+ " class=" + (rootHashPathResult != null ? rootHashPathResult.currentShape.className : "null")
 							+ " " + debugContext(context, classFiles, false));
-			if (DEBUG_PERF) {
-				System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult TOTAL"
-						+ " chain=" + chain
-						+ " route=rootCompletionShape"
-						+ " items=" + withItems.completionItems.size()
-						+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+			if (rootHashPathResult != null) {
+				long withItemsStart = slowNow();
+				P3ResolveResult withItems = withCompletionItemsIfRequested(chain, context, rootHashPathResult, null);
+				logSlow("resolveOccurrenceStage", withItemsStart,
+						"stage=rootHashPathItems chain=" + chain
+								+ " items=" + withItems.completionItems.size()
+								+ " " + debugContext(context, classFiles, false));
+				if (DEBUG_PERF) {
+					System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult TOTAL"
+							+ " chain=" + chain
+							+ " route=rootHashPathShape"
+							+ " items=" + withItems.completionItems.size()
+							+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+				}
+				logSlow("resolveOccurrence", slowTotalStart,
+						"route=rootHashPathShape chain=" + chain
+								+ " result=" + withItems.currentShape.className
+								+ " items=" + withItems.completionItems.size()
+								+ " " + debugContext(context, classFiles, false));
+				return withItems;
 			}
-			logSlow("resolveOccurrence", slowTotalStart,
-					"route=rootCompletionShape chain=" + chain
-							+ " result=" + withItems.currentShape.className
-							+ " items=" + withItems.completionItems.size()
-							+ " " + debugContext(context, classFiles, false));
-			return withItems;
-		}
-		long rootHashPathResultStart = slowNow();
-		P3ResolveResult rootHashPathResult = resolveKnownRootHashPathCompletionResult(chain, expression, context, rootInfo);
-		logSlow("resolveOccurrenceStage", rootHashPathResultStart,
-				"stage=rootHashPathResult chain=" + chain
-						+ " hit=" + (rootHashPathResult != null)
-						+ " class=" + (rootHashPathResult != null ? rootHashPathResult.currentShape.className : "null")
-						+ " " + debugContext(context, classFiles, false));
-		if (rootHashPathResult != null) {
-			long withItemsStart = slowNow();
-			P3ResolveResult withItems = withCompletionItemsIfRequested(chain, context, rootHashPathResult, null);
-			logSlow("resolveOccurrenceStage", withItemsStart,
-					"stage=rootHashPathItems chain=" + chain
-							+ " items=" + withItems.completionItems.size()
-							+ " " + debugContext(context, classFiles, false));
-			if (DEBUG_PERF) {
-				System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult TOTAL"
-						+ " chain=" + chain
-						+ " route=rootHashPathShape"
-						+ " items=" + withItems.completionItems.size()
-						+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
-			}
-			logSlow("resolveOccurrence", slowTotalStart,
-					"route=rootHashPathShape chain=" + chain
-							+ " result=" + withItems.currentShape.className
-							+ " items=" + withItems.completionItems.size()
-							+ " " + debugContext(context, classFiles, false));
-			return withItems;
-		}
 
-		long rootOccurrenceStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		long findOccurrenceStart = slowNow();
-		P3VariableOccurrence rootOccurrence = findOccurrenceForVariable(context, rootInfo.variable);
-		logSlow("resolveOccurrenceStage", findOccurrenceStart,
-				"stage=findRootOccurrence chain=" + chain
-						+ " root=" + expression.root
-						+ " found=" + (rootOccurrence != null)
-						+ " " + debugContext(context, classFiles, false));
-		long getterProvenanceStart = slowNow();
-		P3Provenance getterProvenance = findGetterRootProvenanceForVariable(expression.root, context, rootInfo.variable);
-		logSlow("resolveOccurrenceStage", getterProvenanceStart,
-				"stage=findGetterRootProvenance chain=" + chain
-						+ " root=" + expression.root
-						+ " found=" + (getterProvenance != null)
-						+ " " + debugContext(context, classFiles, false));
-		if (DEBUG_PERF) {
-			System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult rootOccurrence"
-					+ " chain=" + chain
-					+ " occurrence=" + (rootOccurrence != null)
-					+ " getter=" + (getterProvenance != null)
-					+ " elapsed=" + (System.currentTimeMillis() - rootOccurrenceStart) + "ms");
-		}
-		P3Provenance currentProvenance = getterProvenance != null
-				? getterProvenance
-				: rootOccurrence != null
-				? rootOccurrence.provenance
-				: new P3Provenance(
-						P3Provenance.Kind.VARIABLE,
-						rootInfo.variable.file,
-						rootInfo.variable.offset,
-						rootInfo.variable.varKey,
-						false
-				);
-		P3ValueId currentValueId = rootOccurrence != null
-				? rootOccurrence.valueId
-				: P3ValueId.variable(
-						rootInfo.variable.varKey,
-						rootInfo.variable.file,
-						rootInfo.variable.offset,
-						rootInfo.variable.ownerClass,
-						null
-		);
-		long rootValueStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		long resolveRootValueStart = slowNow();
-		P3ResolvedValue rootResolvedValue = resolveRootValueForOccurrence(rootInfo.variable, context);
-		logSlow("resolveOccurrenceStage", resolveRootValueStart,
-				"stage=resolveRootValue chain=" + chain
-						+ " root=" + expression.root
+			long rootOccurrenceStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+			long findOccurrenceStart = slowNow();
+			rootOccurrence = findOccurrenceForVariable(context, rootInfo.variable);
+			logSlow("resolveOccurrenceStage", findOccurrenceStart,
+					"stage=findRootOccurrence chain=" + chain
+							+ " root=" + expression.root
+							+ " found=" + (rootOccurrence != null)
+							+ " " + debugContext(context, classFiles, false));
+			long getterProvenanceStart = slowNow();
+			P3Provenance getterProvenance = findGetterRootProvenanceForVariable(expression.root, context, rootInfo.variable);
+			logSlow("resolveOccurrenceStage", getterProvenanceStart,
+					"stage=findGetterRootProvenance chain=" + chain
+							+ " root=" + expression.root
+							+ " found=" + (getterProvenance != null)
+							+ " " + debugContext(context, classFiles, false));
+			if (DEBUG_PERF) {
+				System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult rootOccurrence"
+						+ " chain=" + chain
+						+ " occurrence=" + (rootOccurrence != null)
+						+ " getter=" + (getterProvenance != null)
+						+ " elapsed=" + (System.currentTimeMillis() - rootOccurrenceStart) + "ms");
+			}
+			currentProvenance = getterProvenance != null
+					? getterProvenance
+					: rootOccurrence != null
+					? rootOccurrence.provenance
+					: new P3Provenance(
+							P3Provenance.Kind.VARIABLE,
+							rootInfo.variable.file,
+							rootInfo.variable.offset,
+							rootInfo.variable.varKey,
+							false
+					);
+			currentValueId = rootOccurrence != null
+					? rootOccurrence.valueId
+					: P3ValueId.variable(
+							rootInfo.variable.varKey,
+							rootInfo.variable.file,
+							rootInfo.variable.offset,
+							rootInfo.variable.ownerClass,
+							null
+			);
+			long rootValueStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
+			long resolveRootValueStart = slowNow();
+			P3ResolvedValue rootResolvedValue = resolveRootValueForOccurrence(rootInfo.variable, context);
+			logSlow("resolveOccurrenceStage", resolveRootValueStart,
+					"stage=resolveRootValue chain=" + chain
+							+ " root=" + expression.root
+							+ " class=" + rootResolvedValue.className
+							+ " columns=" + (rootResolvedValue.columns != null ? rootResolvedValue.columns.size() : 0)
+							+ " hashKeys=" + (rootResolvedValue.hashKeys != null ? rootResolvedValue.hashKeys.size() : 0)
+							+ " " + debugContext(context, classFiles, false));
+			Map<String, P3HashEntry> rootInfoHashKeys = rootResolvedValue.hashKeys != null && !rootResolvedValue.hashKeys.isEmpty()
+					? withoutSyntheticReadChainKeys(rootInfo.hashKeys)
+					: rootInfo.hashKeys;
+			Map<String, P3HashEntry> rootHashKeys = hasHashOperationSource(rootInfo.variable)
+					? rootInfoHashKeys != null ? rootInfoHashKeys : rootResolvedValue.hashKeys
+					: canCarryHashShape(rootResolvedValue.className)
+					? mergeHashEntryMaps(rootResolvedValue.hashKeys, rootInfoHashKeys)
+					: rootResolvedValue.hashKeys;
+			long aliasGraphStart = slowNow();
+			Map<String, P3HashEntry> aliasGraphKeys = currentFileGraphRootHashKeysForExistingKeys(
+					expression.root,
+					rootInfo.variable,
+					rootHashKeys,
+					context
+			);
+			logSlow("resolveOccurrenceStage", aliasGraphStart,
+					"stage=currentFileGraphRootHashKeys chain=" + chain
+							+ " root=" + expression.root
+							+ " keys=" + (aliasGraphKeys != null ? aliasGraphKeys.size() : 0)
+							+ " " + debugContext(context, classFiles, false));
+			rootHashKeys = mergeHashEntryMaps(rootHashKeys, aliasGraphKeys);
+			rootHashKeys = mergeHashEntryMaps(rootHashKeys, callerArgumentContractKeys);
+			if ((rootHashKeys == null || rootHashKeys.isEmpty())
+					&& expression.segments.size() > 1
+					&& rootInfoHashKeys != null
+					&& !rootInfoHashKeys.isEmpty()) {
+				rootHashKeys = rootInfoHashKeys;
+			}
+			currentShape = new P3ResolvedShape(
+					rootResolvedValue.className,
+					rootResolvedValue.columns != null ? rootResolvedValue.columns : rootInfo.columns,
+					rootResolvedValue.columnShape != null ? rootResolvedValue.columnShape : rootInfo.columnShape,
+					rootHashKeys
+			);
+			if (DEBUG_PERF) {
+				System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult rootValue"
+						+ " chain=" + chain
 						+ " class=" + rootResolvedValue.className
 						+ " columns=" + (rootResolvedValue.columns != null ? rootResolvedValue.columns.size() : 0)
-						+ " hashKeys=" + (rootResolvedValue.hashKeys != null ? rootResolvedValue.hashKeys.size() : 0)
-						+ " " + debugContext(context, classFiles, false));
-		Map<String, P3HashEntry> rootInfoHashKeys = rootResolvedValue.hashKeys != null && !rootResolvedValue.hashKeys.isEmpty()
-				? withoutSyntheticReadChainKeys(rootInfo.hashKeys)
-				: rootInfo.hashKeys;
-		Map<String, P3HashEntry> rootHashKeys = hasHashOperationSource(rootInfo.variable)
-				? rootInfoHashKeys != null ? rootInfoHashKeys : rootResolvedValue.hashKeys
-				: canCarryHashShape(rootResolvedValue.className)
-				? mergeHashEntryMaps(rootResolvedValue.hashKeys, rootInfoHashKeys)
-				: rootResolvedValue.hashKeys;
-		long aliasGraphStart = slowNow();
-		Map<String, P3HashEntry> aliasGraphKeys = currentFileGraphRootHashKeysForExistingKeys(
-				expression.root,
-				rootInfo.variable,
-				rootHashKeys,
-				context
-		);
-		logSlow("resolveOccurrenceStage", aliasGraphStart,
-				"stage=currentFileGraphRootHashKeys chain=" + chain
-						+ " root=" + expression.root
-						+ " keys=" + (aliasGraphKeys != null ? aliasGraphKeys.size() : 0)
-						+ " " + debugContext(context, classFiles, false));
-		rootHashKeys = mergeHashEntryMaps(rootHashKeys, aliasGraphKeys);
-		if ((rootHashKeys == null || rootHashKeys.isEmpty())
-				&& expression.segments.size() > 1
-				&& rootInfoHashKeys != null
-				&& !rootInfoHashKeys.isEmpty()) {
-			rootHashKeys = rootInfoHashKeys;
-		}
-		P3ResolvedShape currentShape = new P3ResolvedShape(
-				rootResolvedValue.className,
-				rootResolvedValue.columns != null ? rootResolvedValue.columns : rootInfo.columns,
-				rootResolvedValue.columnShape != null ? rootResolvedValue.columnShape : rootInfo.columnShape,
-				rootHashKeys
-		);
-		if (DEBUG_PERF) {
-			System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult rootValue"
-					+ " chain=" + chain
-					+ " class=" + rootResolvedValue.className
-					+ " columns=" + (rootResolvedValue.columns != null ? rootResolvedValue.columns.size() : 0)
-					+ " hashKeys=" + (rootHashKeys != null ? rootHashKeys.size() : 0)
-					+ " elapsed=" + (System.currentTimeMillis() - rootValueStart) + "ms");
-		}
-		long iteratorKeysStart = slowNow();
-		Map<String, P3HashEntry> iteratorValueKeys =
-				resolveCurrentFileIteratorValueHashKeys(rootOccurrence, rootInfo.variable, context);
-		logSlow("resolveOccurrenceStage", iteratorKeysStart,
-				"stage=iteratorValueHashKeys chain=" + chain
-						+ " root=" + expression.root
-						+ " keys=" + (iteratorValueKeys != null ? iteratorValueKeys.size() : 0)
-						+ " " + debugContext(context, classFiles, false));
-		if (iteratorValueKeys != null && !iteratorValueKeys.isEmpty()) {
-			currentShape = new P3ResolvedShape(
-					canCarryHashShape(currentShape.className) ? currentShape.className : "hash",
-					currentShape.columns,
-					currentShape.columnShape,
-					mergeHashEntryMaps(currentShape.hashKeys, iteratorValueKeys)
-			);
-		}
-		logSlow("resolveOccurrenceStage", resolveRootValueStart,
-				"stage=rootShapeReady chain=" + chain
-						+ " class=" + currentShape.className
-						+ " columns=" + (currentShape.columns != null ? currentShape.columns.size() : 0)
-						+ " hashKeys=" + (currentShape.hashKeys != null ? currentShape.hashKeys.size() : 0)
-						+ " " + debugContext(context, classFiles, false));
-		if (expression.segments.size() == 1 && isUnderdeterminedOccurrenceShape(currentShape)) {
-			P3ResolveResult underdeterminedResult = new P3ResolveResult(
-					chain,
-					currentShape,
-					currentValueId,
-					currentProvenance,
-					rootOccurrence,
-					java.util.Collections.emptyList(),
-					java.util.Collections.emptyList()
-			);
-			if (context.mode == P3ResolverContext.Mode.NAVIGATION && underdeterminedResult.hasNavigationTarget) {
-				return underdeterminedResult;
+						+ " hashKeys=" + (rootHashKeys != null ? rootHashKeys.size() : 0)
+						+ " elapsed=" + (System.currentTimeMillis() - rootValueStart) + "ms");
 			}
-			if (context.mode == P3ResolverContext.Mode.TYPE_INFERENCE) {
-				return underdeterminedResult;
+			long iteratorKeysStart = slowNow();
+			Map<String, P3HashEntry> iteratorValueKeys =
+					resolveCurrentFileIteratorValueHashKeys(rootOccurrence, rootInfo.variable, context);
+			logSlow("resolveOccurrenceStage", iteratorKeysStart,
+					"stage=iteratorValueHashKeys chain=" + chain
+							+ " root=" + expression.root
+							+ " keys=" + (iteratorValueKeys != null ? iteratorValueKeys.size() : 0)
+							+ " " + debugContext(context, classFiles, false));
+			if (iteratorValueKeys != null && !iteratorValueKeys.isEmpty()) {
+				currentShape = new P3ResolvedShape(
+						canCarryHashShape(currentShape.className) ? currentShape.className : "hash",
+						currentShape.columns,
+						currentShape.columnShape,
+						mergeHashEntryMaps(currentShape.hashKeys, iteratorValueKeys)
+				);
 			}
-			if (DEBUG_PERF) {
-				System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult UNDERDETERMINED"
-						+ " chain=" + chain
-						+ " class=" + currentShape.className
-						+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+			logSlow("resolveOccurrenceStage", resolveRootValueStart,
+					"stage=rootShapeReady chain=" + chain
+							+ " class=" + currentShape.className
+							+ " columns=" + (currentShape.columns != null ? currentShape.columns.size() : 0)
+							+ " hashKeys=" + (currentShape.hashKeys != null ? currentShape.hashKeys.size() : 0)
+							+ " " + debugContext(context, classFiles, false));
+			if (expression.segments.size() == 1 && isUnderdeterminedOccurrenceShape(currentShape)) {
+				P3ResolveResult underdeterminedResult = new P3ResolveResult(
+						chain,
+						currentShape,
+						currentValueId,
+						currentProvenance,
+						rootOccurrence,
+						java.util.Collections.emptyList(),
+						java.util.Collections.emptyList()
+				);
+				if (context.mode == P3ResolverContext.Mode.NAVIGATION && underdeterminedResult.hasNavigationTarget) {
+					return underdeterminedResult;
+				}
+				if (context.mode == P3ResolverContext.Mode.TYPE_INFERENCE) {
+					return underdeterminedResult;
+				}
+				if (DEBUG_PERF) {
+					System.out.println("[P3VarIndex.PERF] resolveOccurrenceChainResult UNDERDETERMINED"
+							+ " chain=" + chain
+							+ " class=" + currentShape.className
+							+ " elapsed=" + (System.currentTimeMillis() - totalStart) + "ms");
+				}
+				return null;
 			}
-			return null;
 		}
 		ArrayList<P3ResolvedSegment> resolvedSegments = new ArrayList<>();
 		ArrayList<P3ResolverDiagnostic> diagnostics = new ArrayList<>();
@@ -11261,6 +13456,17 @@ public final class P3VariableIndex implements Disposable {
 		if (knownVariable == null) {
 			return null;
 		}
+		if (knownVariable.isMethodParam
+				&& context.rootCompletionShapeFastPath
+				&& !context.completionItemsRequired
+				&& root.equals(context.completionPrefix)) {
+			knownVariable = enrichMethodParamCallSiteShape(
+					knownVariable,
+					context.visibleFiles,
+					context.currentFile,
+					context.offset
+			);
+		}
 		if (context.rootCompletionShapeFastPath && shouldUseFastRootCompletionInfo(
 				knownVariable,
 				context.visibleFiles,
@@ -11317,6 +13523,7 @@ public final class P3VariableIndex implements Disposable {
 			entry = hashKeys != null ? hashKeys.get(expression.segments.get(1)) : null;
 		}
 		if (entry == null || P3VariableParser.isDeletedHashEntry(entry)) return null;
+		if (knownVariable.needsTypeResolve() && entry.syntheticReadChain) return null;
 		VisibleVariable graphVariable = new VisibleVariable(
 				knownVariable.varKey,
 				knownVariable.cleanName,
@@ -11425,7 +13632,7 @@ public final class P3VariableIndex implements Disposable {
 				cursorContext,
 				context.currentFile,
 				context.offset,
-				true);
+				true, false, root);
 		Map<String, P3HashEntry> hashKeys = graph.valueShape(root).toHashKeys(context.currentFile);
 		return hashKeys != null && !hashKeys.isEmpty() ? hashKeys : null;
 	}
@@ -11572,6 +13779,18 @@ public final class P3VariableIndex implements Disposable {
 		return fastRootCompletionInfoFromKnownVariable(variable);
 	}
 
+	private static @NotNull VisibleVariable copyVariableWithClassAndHashKeys(
+			@NotNull VisibleVariable variable,
+			@NotNull String className,
+			@Nullable Map<String, P3HashEntry> hashKeys
+	) {
+		return new VisibleVariable(variable.varKey, variable.cleanName, className, variable.ownerClass,
+				variable.file, variable.offset, variable.columns, variable.columnShape,
+				variable.sourceVarKey, variable.methodName, variable.targetClassName, hashKeys,
+				variable.hashSourceVars, variable.isAdditive, variable.isLocal, variable.isMethodParam,
+				variable.receiverVarKey, variable.syntheticReadChainOnly, variable.isConditional);
+	}
+
 	private static @NotNull VariableCompletionInfo fastRootCompletionInfoFromKnownVariable(
 			@NotNull VisibleVariable variable
 	) {
@@ -11590,22 +13809,8 @@ public final class P3VariableIndex implements Disposable {
 		}
 		VisibleVariable completionVariable = variable;
 		if (!className.equals(variable.className)) {
-			completionVariable = new VisibleVariable(
-					variable.varKey,
-					variable.cleanName,
-					className,
-					variable.ownerClass,
-					variable.file,
-					variable.offset,
-					variable.columns,
-					variable.sourceVarKey,
-					variable.methodName,
-					variable.targetClassName,
-					hashWithKeys ? hashKeys : variable.hashKeys,
-					variable.hashSourceVars,
-					variable.isAdditive,
-					variable.receiverVarKey
-			);
+			completionVariable = copyVariableWithClassAndHashKeys(variable, className,
+					hashWithKeys ? hashKeys : variable.hashKeys);
 		}
 		boolean tableWithColumns = "table".equals(className)
 				&& variable.columns != null
@@ -11642,7 +13847,7 @@ public final class P3VariableIndex implements Disposable {
 				variable.columns,
 				variable.columnShape,
 				hashWithKeys ? hashKeys : null,
-				tableWithColumns || hashWithKeys || dateWithFields,
+				tableWithColumns || hashWithKeys || dateWithFields || shape.isClassObject(),
 				resolvedElement
 		);
 	}
@@ -12085,7 +14290,7 @@ public final class P3VariableIndex implements Disposable {
 				cursorContext,
 				context.currentFile,
 				context.offset,
-				context.mode == P3ResolverContext.Mode.COMPLETION);
+				context.mode == P3ResolverContext.Mode.COMPLETION, false, rootOccurrence.varKey);
 		P3ValueGraph.ValueShape shape = graph.iteratorValueShape(
 				rootOccurrence.ownerClass,
 				rootOccurrence.ownerMethod,
@@ -12459,13 +14664,10 @@ public final class P3VariableIndex implements Disposable {
 	) {
 		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(receiverChain);
 		if (expression.parentChain == null || expression.lookupName.isEmpty()) return null;
-		P3ResolveResult parentResult = resolveChainResult(
-				expression.parentChain,
-				context.withLookupMode(P3ResolverContext.LookupMode.READ)
-						.withCompletionItemsRequired(true)
-		);
-		if (parentResult == null || parentResult.completionItems.isEmpty()) return null;
-		for (P3ResolvedElement element : parentResult.completionItems) {
+		ParentCompletionElements parent = resolveParentCompletionElements(
+				expression, context.withLookupMode(P3ResolverContext.LookupMode.READ), null);
+		if (parent == null) return null;
+		for (P3ResolvedElement element : parent.elements()) {
 			if (!expression.lookupName.equals(element.lookupName)) continue;
 			if ("table".equals(element.shape.className)
 					&& element.shape.columns != null
@@ -12687,7 +14889,7 @@ public final class P3VariableIndex implements Disposable {
 					}
 					return null;
 				}
-				entry = buildElementShapeHashEntryFromValueGraph(currentChain, receiverProvenance, context);
+				entry = context.classOnly ? null : buildElementShapeHashEntryFromValueGraph(currentChain, receiverProvenance, context);
 				if (entry == null || P3VariableParser.isDeletedHashEntry(entry)) {
 					if (debugErrorChain) {
 						P3ErrorChainDebug.log("occurrence segment stop noEntry",
@@ -12712,9 +14914,12 @@ public final class P3VariableIndex implements Disposable {
 					context.currentFile,
 					context.offset,
 					context.visitedValues,
-					context.resolvingVarKeys
+					context.resolvingVarKeys,
+					context.classOnly
 			);
-			entry = enrichHashEntryFromValueGraph(entry, currentChain, receiverProvenance, context);
+			if (!context.classOnly) {
+				entry = enrichHashEntryFromValueGraph(entry, currentChain, receiverProvenance, context);
+			}
 			entry = preserveHashNavigationTarget(entry, sourceEntry);
 			P3ResolvedShape shape = P3ResolvedShape.fromHashEntry(entry);
 			shape = normalizeArrayElementSegmentShape(shape, receiverShape, lookupName, dynamicAccessSegment);
@@ -12927,8 +15132,8 @@ public final class P3VariableIndex implements Disposable {
 		VirtualFile graphFile = entry.file != null
 				? entry.file
 				: receiverProvenance.file != null ? receiverProvenance.file : context.currentFile;
-		P3ValueGraph graph = buildValueGraphForFile(graphFile, context);
 		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(currentChain);
+		P3ValueGraph graph = buildValueGraphForFile(graphFile, context, expression.root);
 		Map<String, P3HashEntry> graphKeys = graph.valueShape(currentChain).toHashKeys(graphFile);
 		if (expression.parentChain != null
 				&& (isDynamicAccessSegment(expression, expression.segments.size() - 1)
@@ -12955,6 +15160,17 @@ public final class P3VariableIndex implements Disposable {
 		return entry.nestedKeys == null || !entry.nestedKeys.containsKey("*");
 	}
 
+	private static boolean isBareSyntheticReadChain(@NotNull P3HashEntry entry) {
+		return entry.syntheticReadChain
+				&& (entry.nestedKeys == null || entry.nestedKeys.isEmpty())
+				&& (entry.columns == null || entry.columns.isEmpty())
+				&& entry.columnShape == null
+				&& entry.sourceVarKey == null
+				&& entry.methodName == null
+				&& entry.targetClassName == null
+				&& entry.receiverVarKey == null;
+	}
+
 	private @Nullable P3HashEntry buildElementShapeHashEntryFromValueGraph(
 			@NotNull String currentChain,
 			@NotNull P3Provenance receiverProvenance,
@@ -12965,7 +15181,7 @@ public final class P3VariableIndex implements Disposable {
 			return null;
 		}
 		VirtualFile graphFile = receiverProvenance.file != null ? receiverProvenance.file : context.currentFile;
-		Map<String, P3HashEntry> elementKeys = buildValueGraphForFile(graphFile, context)
+		Map<String, P3HashEntry> elementKeys = buildValueGraphForFile(graphFile, context, expression.root)
 				.elementShape(expression.parentChain)
 				.toHashKeys(graphFile);
 		if (elementKeys == null || elementKeys.isEmpty()) {
@@ -13097,7 +15313,10 @@ public final class P3VariableIndex implements Disposable {
 		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(
 				cursorContext,
 				context.currentFile,
-				context.offset
+				context.offset,
+				false,
+				extractPureVarName(variable.varKey),
+				false
 		)) {
 			if (occurrence.offset == variable.offset && occurrence.varKey.equals(variable.varKey)) {
 				return occurrence;
@@ -13126,7 +15345,10 @@ public final class P3VariableIndex implements Disposable {
 		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(
 				cursorContext,
 				context.currentFile,
-				context.offset
+				context.offset,
+				false,
+				extractPureVarName(variable.varKey),
+				false
 		)) {
 			if (occurrence.bindingOffset >= context.offset) continue;
 			if (occurrence.bindingEndOffset >= 0
@@ -13411,17 +15633,13 @@ public final class P3VariableIndex implements Disposable {
 		if (shouldSkipParentCompletionElementLookup(context, currentResult, currentSegment)) {
 			return null;
 		}
-		P3ResolverContext parentContext = context
-				.withCompletionItemsRequired(true)
-				.withCompletionPrefix("");
-		P3ResolveResult parentResult = classFiles != null
-				? resolveChainResult(expression.parentChain, parentContext, classFiles)
-				: resolveChainResult(expression.parentChain, parentContext);
-		if (parentResult == null) {
+		ParentCompletionElements parent = resolveParentCompletionElements(expression, context, classFiles);
+		if (parent == null) {
 			return null;
 		}
+		P3ResolveResult parentResult = parent.result();
 		P3ResolvedElement element = null;
-		for (P3ResolvedElement candidate : parentResult.completionItems) {
+		for (P3ResolvedElement candidate : parent.elements()) {
 			if (!expression.lookupName.equals(candidate.lookupName)) {
 				continue;
 			}
@@ -13454,6 +15672,28 @@ public final class P3VariableIndex implements Disposable {
 				java.util.Collections.emptyList(),
 				currentResult.diagnostics
 		);
+	}
+
+	private record ParentCompletionElements(P3ResolveResult result, List<P3ResolvedElement> elements) {
+	}
+
+	/** Общий точечный запрос дочернего элемента без построения всего списка родителя. */
+	private @Nullable ParentCompletionElements resolveParentCompletionElements(
+			@NotNull P3VariableAccessExpression expression,
+			@NotNull P3ResolverContext context,
+			@Nullable List<VirtualFile> classFiles
+	) {
+		P3ResolverContext parentContext = context.withCompletionItemsRequired(false)
+				.withFinalReadSegmentShapeRequired(true).withCompletionPrefix("");
+		P3ResolveResult parentResult = classFiles != null
+				? resolveChainResult(expression.parentChain, parentContext, classFiles)
+				: resolveChainResult(expression.parentChain, parentContext);
+		if (parentResult == null) return null;
+		P3CompletionElementsResult elements = buildResolvedCompletionElements(
+				expression.parentChain, context.currentFile, parentContext, buildChainResolveInfoView(parentResult),
+				parentResult.currentShape.hashKeys != null ? parentResult.currentShape.hashKeys : java.util.Collections.emptyMap(),
+				parentResult, expression.lookupName);
+		return new ParentCompletionElements(parentResult, elements.elements);
 	}
 
 	private @Nullable P3ResolvedElement findParentObjectMemberResolvedElement(
@@ -13694,6 +15934,223 @@ public final class P3VariableIndex implements Disposable {
 		);
 	}
 
+	private @Nullable P3ResolveResult buildStaticPropertyResolveResult(
+			@NotNull String chain,
+			@NotNull P3ResolverContext context,
+			@Nullable List<VirtualFile> explicitClassFiles
+	) {
+		P3ResolveResult builtin = buildBuiltinStaticPropertyResolveResult(chain, context);
+		return builtin != null
+				? builtin
+				: buildUserClassStaticPropertyResolveResult(chain, context, explicitClassFiles);
+	}
+
+	private @Nullable P3ResolveResult buildUserClassStaticPropertyResolveResult(
+			@NotNull String chain,
+			@NotNull P3ResolverContext context,
+			@Nullable List<VirtualFile> explicitClassFiles
+	) {
+		int colonOffset = chain.indexOf(':');
+		if (colonOffset <= 0 || colonOffset >= chain.length() - 1 || chain.indexOf('.', 0) >= 0) {
+			return null;
+		}
+
+		String className = chain.substring(0, colonOffset);
+		String propertyName = chain.substring(colonOffset + 1);
+		if ("MAIN".equals(className)
+				|| "BASE".equals(className)
+				|| Parser3BuiltinMethods.isBuiltinClass(className)) {
+			return null;
+		}
+
+		UserClassMemberScope memberScope = resolveUserClassMemberScope(
+				className,
+				context,
+				explicitClassFiles
+		);
+		if (memberScope == null) return null;
+		List<VirtualFile> classSearchFiles = memberScope.files;
+
+		boolean shapeRequired = shouldResolveTargetedMemberShape(context, false);
+		P3ValueId receiverValueId = P3ValueId.of("class:" + className);
+		P3ResolvedElement property = "CLASS".equals(propertyName)
+				? createUserClassObjectPropertyElement(className, memberScope.declaration)
+				: findElementByLookupName(
+						resolveUserClassMethodElements(
+								className,
+								propertyName,
+								receiverValueId,
+								classSearchFiles,
+								false,
+								true,
+								null,
+								shapeRequired
+						),
+						propertyName
+				);
+		if (property == null && !"CLASS".equals(propertyName)) {
+			property = getClassVariableResolvedElement(
+					className,
+					propertyName,
+					classSearchFiles,
+					shapeRequired
+			);
+		}
+		if (property == null) return null;
+
+		P3ResolvedSegment segment = resolvedSegmentFromElement(propertyName, property);
+		return new P3ResolveResult(
+				chain,
+				property.shape,
+				property.valueId,
+				property.provenance,
+				null,
+				null,
+				java.util.Collections.singletonList(segment),
+				java.util.Collections.emptyList(),
+				java.util.Collections.emptyList()
+		);
+	}
+
+	/**
+	 * Возвращает свойства статического receiver-а пользовательского класса.
+	 * Источник и shape совпадают с полями того же класса через объектный receiver.
+	 */
+	public @NotNull List<P3ResolvedElement> resolveUserClassStaticPropertyCompletionElements(
+			@NotNull String className,
+			@NotNull P3ResolverContext context,
+			@Nullable List<VirtualFile> explicitClassFiles
+	) {
+		if (Parser3BuiltinMethods.isBuiltinClass(className)
+				|| "MAIN".equals(className)
+				|| "BASE".equals(className)) {
+			return java.util.Collections.emptyList();
+		}
+		UserClassMemberScope memberScope = resolveUserClassMemberScope(
+				className,
+				context,
+				explicitClassFiles
+		);
+		if (memberScope == null) return java.util.Collections.emptyList();
+		List<VirtualFile> classSearchFiles = memberScope.files;
+
+		P3ValueId receiverValueId = P3ValueId.of("class:" + className);
+		LinkedHashMap<String, P3ResolvedElement> result = new LinkedHashMap<>();
+		if (matchesCompletionPrefix("CLASS", context.completionPrefix)) {
+			P3ResolvedElement classObject =
+					createUserClassObjectPropertyElement(className, memberScope.declaration);
+			result.put(classObject.lookupName, classObject);
+		}
+		for (P3ResolvedElement getter : getUserClassMethodResolvedElements(
+				className,
+				receiverValueId,
+				classSearchFiles,
+				false,
+				true,
+				null,
+				context.completionPrefix
+		)) {
+			result.putIfAbsent(getter.lookupName, getter);
+		}
+		for (P3ResolvedElement property : getClassVariableCompletionElements(
+				className,
+				classSearchFiles,
+				true,
+				context.completionPrefix
+		)) {
+			result.putIfAbsent(property.lookupName, property);
+		}
+		return new ArrayList<>(result.values());
+	}
+
+	private static @NotNull P3ResolvedElement createUserClassObjectPropertyElement(
+			@NotNull String className,
+			@NotNull P3ClassDeclaration declaration
+	) {
+		String sourceExpression = className + ":CLASS";
+		P3Provenance provenance = new P3Provenance(
+				P3Provenance.Kind.CLASS_PROPERTY,
+				declaration.getFile(),
+				declaration.getStartOffset(),
+				sourceExpression,
+				false
+		);
+		return new P3ResolvedElement(
+				"CLASS",
+				P3ResolvedElement.Kind.CLASS_PROPERTY,
+				new P3ResolvedShape(className, null, null, null),
+				P3ValueId.of("class:" + className),
+				provenance,
+				null
+		);
+	}
+
+	private @Nullable UserClassMemberScope resolveUserClassMemberScope(
+			@NotNull String className,
+			@NotNull P3ResolverContext context,
+			@Nullable List<VirtualFile> explicitClassFiles
+	) {
+		List<VirtualFile> candidates = explicitClassFiles != null
+				? explicitClassFiles
+				: getScopeContextForRequest(context.currentFile, context.offset)
+						.getClassSearchFilesForClass(className);
+		if (candidates.isEmpty()) return null;
+
+		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
+		HashSet<VirtualFile> candidateSet = new HashSet<>(candidates);
+		HashMap<VirtualFile, Integer> candidateOrder = new HashMap<>();
+		for (int i = 0; i < candidates.size(); i++) {
+			candidateOrder.put(candidates.get(i), i);
+		}
+
+		LinkedHashSet<VirtualFile> memberFiles = new LinkedHashSet<>();
+		HashSet<String> visitedClasses = new HashSet<>();
+		String currentClassName = className;
+		P3ClassDeclaration rootDeclaration = null;
+		while (currentClassName != null
+				&& !currentClassName.isEmpty()
+				&& visitedClasses.add(currentClassName)) {
+			P3ClassDeclaration latestDeclaration = null;
+			int latestOrder = -1;
+			for (P3ClassDeclaration declaration : classIndex.findByName(currentClassName)) {
+				VirtualFile file = declaration.getFile();
+				if (!file.isValid() || !candidateSet.contains(file)) continue;
+				memberFiles.add(file);
+				int order = candidateOrder.getOrDefault(file, -1);
+				if (order >= latestOrder) {
+					latestOrder = order;
+					latestDeclaration = declaration;
+				}
+			}
+			if (className.equals(currentClassName)) {
+				rootDeclaration = latestDeclaration;
+			}
+			currentClassName = latestDeclaration != null
+					? latestDeclaration.getBaseClassName()
+					: null;
+		}
+		if (memberFiles.isEmpty() || rootDeclaration == null) return null;
+
+		ArrayList<VirtualFile> result = new ArrayList<>(memberFiles.size());
+		for (VirtualFile candidate : candidates) {
+			if (memberFiles.contains(candidate)) result.add(candidate);
+		}
+		return new UserClassMemberScope(List.copyOf(result), rootDeclaration);
+	}
+
+	private static final class UserClassMemberScope {
+		final @NotNull List<VirtualFile> files;
+		final @NotNull P3ClassDeclaration declaration;
+
+		private UserClassMemberScope(
+				@NotNull List<VirtualFile> files,
+				@NotNull P3ClassDeclaration declaration
+		) {
+			this.files = files;
+			this.declaration = declaration;
+		}
+	}
+
 	private @Nullable P3VariableOccurrence findCurrentFileRootOccurrence(
 			@NotNull P3ResolverContext context,
 			@Nullable ChainResolveInfo chainInfo
@@ -13705,7 +16162,10 @@ public final class P3VariableIndex implements Disposable {
 		for (P3VariableOccurrence occurrence : parseCurrentFileOccurrences(
 				cursorContext,
 				context.currentFile,
-				context.offset
+				context.offset,
+				false,
+				extractPureVarName(root.varKey),
+				false
 		)) {
 			if (occurrence.offset == root.offset && occurrence.varKey.equals(root.varKey)) {
 				return occurrence;
@@ -13722,6 +16182,18 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull Map<String, P3HashEntry> hashKeys,
 			@NotNull P3ResolveResult receiverResult
 	) {
+		return buildResolvedCompletionElements(parentChain, currentFile, context, chainInfo, hashKeys, receiverResult, null);
+	}
+
+	private @NotNull P3CompletionElementsResult buildResolvedCompletionElements(
+			@NotNull String parentChain,
+			@NotNull VirtualFile currentFile,
+			@NotNull P3ResolverContext context,
+			@Nullable ChainResolveInfo chainInfo,
+			@NotNull Map<String, P3HashEntry> hashKeys,
+			@NotNull P3ResolveResult receiverResult,
+			@Nullable String requestedName
+	) {
 		long totalStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		long slowTotalStart = slowNow();
 		LinkedHashMap<String, P3ResolvedElement> elements = new LinkedHashMap<>();
@@ -13732,6 +16204,17 @@ public final class P3VariableIndex implements Disposable {
 				hashKeys,
 				receiverResult.currentShape
 		);
+		if (requestedName != null) {
+			P3HashEntry requestedEntry = completionHashKeys.get(requestedName);
+			completionHashKeys = requestedEntry != null
+					? java.util.Collections.singletonMap(requestedName, requestedEntry)
+					: java.util.Collections.emptyMap();
+			if (columns != null) {
+				columns = columns.contains(requestedName)
+						? java.util.Collections.singletonList(requestedName)
+						: java.util.Collections.emptyList();
+			}
+		}
 		logSlow("buildCompletionElementsStage", prepareStart,
 				"stage=prepare parentChain=" + parentChain
 						+ " class=" + receiverResult.currentShape.className
@@ -13853,7 +16336,24 @@ public final class P3VariableIndex implements Disposable {
 						+ " offset=" + context.offset);
 		long classStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		long slowClassStart = slowNow();
-		List<P3ResolvedElement> classMembers = buildClassCompletionElements(parentChain, context, receiverResult);
+		List<P3ResolvedElement> classMembers;
+		if (requestedName == null) {
+			classMembers = buildClassCompletionElements(parentChain, context, receiverResult);
+		} else {
+			P3ResolvedElement requestedMember = findObjectMemberResolvedElement(
+					parentChain,
+					requestedName,
+					context,
+					receiverResult.currentShape,
+					receiverResult.currentValue,
+					null,
+					null,
+					shouldResolveTargetedMemberShape(context, false)
+			);
+			classMembers = requestedMember != null
+					? java.util.Collections.singletonList(requestedMember)
+					: java.util.Collections.emptyList();
+		}
 		logSlow("buildCompletionElementsStage", slowClassStart,
 				"stage=buildClassMembers parentChain=" + parentChain
 						+ " class=" + receiverResult.currentShape.className
@@ -13905,6 +16405,9 @@ public final class P3VariableIndex implements Disposable {
 			boolean deferChildShape
 	) {
 		long slowStart = slowNow();
+		if (isBareSyntheticReadChain(entry)) {
+			return entry;
+		}
 		if (hasConcreteCompletionShape(entry)) {
 			logSlow("enrichHashEntry", slowStart,
 					"route=concrete parentChain=" + parentChain
@@ -14518,7 +17021,8 @@ public final class P3VariableIndex implements Disposable {
 				className,
 				classSearchFiles,
 				context.lookupMode != P3ResolverContext.LookupMode.CALL,
-				context.completionPrefix
+				context.completionPrefix,
+				methodNames
 		);
 		logSlow("buildClassCompletionStage", variablesStart,
 				"stage=userClassVariables parentChain=" + parentChain
@@ -14758,6 +17262,27 @@ public final class P3VariableIndex implements Disposable {
 				includeMethods,
 				includeGetters,
 				methodCallType,
+				""
+		);
+	}
+
+	private @NotNull List<P3ResolvedElement> getUserClassMethodResolvedElements(
+			@NotNull String className,
+			@NotNull P3ValueId receiverValueId,
+			@NotNull List<VirtualFile> visibleFiles,
+			boolean includeMethods,
+			boolean includeGetters,
+			@Nullable P3MethodCallType methodCallType,
+			@NotNull String completionPrefix
+	) {
+		return getUserClassMethodResolvedElements(
+				className,
+				receiverValueId,
+				visibleFiles,
+				includeMethods,
+				includeGetters,
+				methodCallType,
+				completionPrefix,
 				new HashSet<>()
 		);
 	}
@@ -14769,6 +17294,7 @@ public final class P3VariableIndex implements Disposable {
 			boolean includeMethods,
 			boolean includeGetters,
 			@Nullable P3MethodCallType methodCallType,
+			@NotNull String completionPrefix,
 			@NotNull Set<String> visitedClasses
 	) {
 		if (!visitedClasses.add(className)) {
@@ -14792,6 +17318,9 @@ public final class P3VariableIndex implements Disposable {
 		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
 		for (VirtualFile classFile : classFiles) {
 			for (P3MethodDeclaration method : methodIndex.findInFile(classFile)) {
+				if (!matchesCompletionPrefix(method.getName(), completionPrefix)) {
+					continue;
+				}
 				if (!isMethodAllowedForResolverCall(method, methodCallType)) {
 					continue;
 				}
@@ -14837,6 +17366,7 @@ public final class P3VariableIndex implements Disposable {
 					includeMethods,
 					includeGetters,
 					methodCallType,
+					completionPrefix,
 					visitedClasses
 			)) {
 				result.putIfAbsent(baseElement.lookupName, baseElement);
@@ -15057,18 +17587,7 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull VirtualFile currentFile,
 			int currentOffset
 	) {
-		return resolveChainResult(
-				chain,
-				new P3ResolverContext(
-						project,
-						currentFile,
-						currentOffset,
-						visibleFiles,
-						P3ResolverContext.Mode.TYPE_INFERENCE,
-						P3ResolverContext.LookupMode.READ,
-						false
-				)
-		);
+		return resolveSourceChainResultForHashKeys(chain, visibleFiles, currentFile, currentOffset, false);
 	}
 
 	private @Nullable P3ResolveResult resolveSourceChainResultForHashKeys(
@@ -15076,8 +17595,7 @@ public final class P3VariableIndex implements Disposable {
 			@NotNull List<VirtualFile> visibleFiles,
 			@NotNull VirtualFile currentFile,
 			int currentOffset,
-			@NotNull java.util.Set<String> visitedValues,
-			@NotNull java.util.Set<String> resolvingVarKeys
+			boolean classOnly
 	) {
 		return resolveChainResult(
 				chain,
@@ -15089,7 +17607,43 @@ public final class P3VariableIndex implements Disposable {
 						P3ResolverContext.Mode.TYPE_INFERENCE,
 						P3ResolverContext.LookupMode.READ,
 						false
-				).withResolutionState(visitedValues, resolvingVarKeys)
+				).withFinalReadSegmentShapeRequired(true).withClassOnly(classOnly)
+		);
+	}
+
+	private @Nullable P3ResolveResult resolveSourceChainResultForHashKeys(
+			@NotNull String chain,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull java.util.Set<String> visitedValues,
+			@NotNull java.util.Set<String> resolvingVarKeys
+	) {
+		return resolveSourceChainResultForHashKeys(chain, visibleFiles, currentFile, currentOffset, visitedValues, resolvingVarKeys, false);
+	}
+
+	private @Nullable P3ResolveResult resolveSourceChainResultForHashKeys(
+			@NotNull String chain,
+			@NotNull List<VirtualFile> visibleFiles,
+			@NotNull VirtualFile currentFile,
+			int currentOffset,
+			@NotNull java.util.Set<String> visitedValues,
+			@NotNull java.util.Set<String> resolvingVarKeys,
+			boolean classOnly
+	) {
+		return resolveChainResult(
+				chain,
+				new P3ResolverContext(
+						project,
+						currentFile,
+						currentOffset,
+						visibleFiles,
+						P3ResolverContext.Mode.TYPE_INFERENCE,
+						P3ResolverContext.LookupMode.READ,
+						false
+				).withFinalReadSegmentShapeRequired(true)
+						.withResolutionState(visitedValues, resolvingVarKeys)
+						.withClassOnly(classOnly)
 		);
 	}
 
@@ -15431,8 +17985,8 @@ public final class P3VariableIndex implements Disposable {
 						structuralVisible.ownerClass,
 						file,
 						structuralVisible.offset,
-						structuralVisible.columns,
-						structuralVisible.columnShape,
+						shape.columns(),
+						shape.columnShape(),
 						shape.effectiveSourceVarKey(),
 						structuralVisible.methodName,
 						structuralVisible.targetClassName,
@@ -15638,8 +18192,8 @@ public final class P3VariableIndex implements Disposable {
 				structuralVisible.ownerClass,
 				file,
 				structuralVisible.offset,
-				structuralVisible.columns,
-				structuralVisible.columnShape,
+				shape.columns(),
+				shape.columnShape(),
 				shape.effectiveSourceVarKey(),
 				structuralVisible.methodName,
 				structuralVisible.targetClassName,
@@ -15694,8 +18248,8 @@ public final class P3VariableIndex implements Disposable {
 						structuralVisible.ownerClass,
 						file,
 						structuralVisible.offset,
-						structuralVisible.columns,
-						structuralVisible.columnShape,
+						shape.columns(),
+						shape.columnShape(),
 						shape.effectiveSourceVarKey(),
 						structuralVisible.methodName,
 						structuralVisible.targetClassName,
@@ -15804,7 +18358,19 @@ public final class P3VariableIndex implements Disposable {
 			boolean resolveStructuredShapes,
 			@NotNull String completionPrefix
 	) {
-		return getClassVariableResolvedElements(className, visibleFiles, false, resolveStructuredShapes, completionPrefix);
+		return getClassVariableCompletionElements(className, visibleFiles, resolveStructuredShapes,
+				completionPrefix, java.util.Collections.emptySet());
+	}
+
+	private @NotNull List<P3ResolvedElement> getClassVariableCompletionElements(
+			@NotNull String className,
+			@NotNull List<VirtualFile> visibleFiles,
+			boolean resolveStructuredShapes,
+			@NotNull String completionPrefix,
+			@NotNull Set<String> excludedNames
+	) {
+		return getClassVariableResolvedElements(className, visibleFiles, false, resolveStructuredShapes,
+				completionPrefix, excludedNames);
 	}
 
 	private @NotNull List<P3ResolvedElement> getClassVariableResolvedElements(
@@ -15821,6 +18387,18 @@ public final class P3VariableIndex implements Disposable {
 			boolean resolveShapes,
 			boolean resolveStructuredShapes,
 			@NotNull String completionPrefix
+	) {
+		return getClassVariableResolvedElements(className, visibleFiles, resolveShapes, resolveStructuredShapes,
+				completionPrefix, java.util.Collections.emptySet());
+	}
+
+	private @NotNull List<P3ResolvedElement> getClassVariableResolvedElements(
+			@NotNull String className,
+			@NotNull List<VirtualFile> visibleFiles,
+			boolean resolveShapes,
+			boolean resolveStructuredShapes,
+			@NotNull String completionPrefix,
+			@NotNull Set<String> excludedNames
 	) {
 		long t0 = DEBUG_PERF ? System.currentTimeMillis() : 0;
 		Map<String, P3ResolvedElement> result = new java.util.LinkedHashMap<>();
@@ -15840,9 +18418,12 @@ public final class P3VariableIndex implements Disposable {
 
 		while (currentClassName != null && !visitedClasses.contains(currentClassName)) {
 			visitedClasses.add(currentClassName);
+			List<P3ClassDeclaration> classes = classIndex.findInFiles(currentClassName, visibleFiles);
+			Set<VirtualFile> declarationFiles = classes.stream().map(P3ClassDeclaration::getFile)
+					.collect(java.util.stream.Collectors.toSet());
 
 			for (VirtualFile file : visibleFiles) {
-				if (!file.isValid()) continue;
+				if (!file.isValid() || !declarationFiles.contains(file)) continue;
 
 				var fileData = index.getFileData(P3VariableFileIndex.NAME, file, project);
 				if (fileData.isEmpty()) continue;
@@ -15869,6 +18450,8 @@ public final class P3VariableIndex implements Disposable {
 						continue;
 					}
 					if (result.containsKey(cleanName)) continue;
+					// Getter или метод уже выиграл выбор элемента: поле не попадёт в итоговый список.
+					if (excludedNames.contains(cleanName)) continue;
 					if (!matchesCompletionPrefix(cleanName, completionPrefix)) continue;
 
 					VisibleVariable raw = new VisibleVariable(
@@ -15878,8 +18461,8 @@ public final class P3VariableIndex implements Disposable {
 							structuralVisible.ownerClass,
 							file,
 							structuralVisible.offset,
-							structuralVisible.columns,
-							structuralVisible.columnShape,
+							shape.columns(),
+							shape.columnShape(),
 							shape.effectiveSourceVarKey(),
 							structuralVisible.methodName,
 							structuralVisible.targetClassName,
@@ -15925,7 +18508,6 @@ public final class P3VariableIndex implements Disposable {
 				}
 			}
 
-			List<P3ClassDeclaration> classes = classIndex.findInFiles(currentClassName, visibleFiles);
 			if (!classes.isEmpty()) {
 				currentClassName = classes.get(classes.size() - 1).getBaseClassName();
 			} else {
@@ -15956,9 +18538,12 @@ public final class P3VariableIndex implements Disposable {
 
 		while (currentClassName != null && !visitedClasses.contains(currentClassName)) {
 			visitedClasses.add(currentClassName);
+			List<P3ClassDeclaration> classes = classIndex.findInFiles(currentClassName, visibleFiles);
+			Set<VirtualFile> declarationFiles = classes.stream().map(P3ClassDeclaration::getFile)
+					.collect(java.util.stream.Collectors.toSet());
 
 			for (VirtualFile file : visibleFiles) {
-				if (!file.isValid()) continue;
+				if (!file.isValid() || !declarationFiles.contains(file)) continue;
 
 				var fileData = index.getFileData(P3VariableFileIndex.NAME, file, project);
 				if (fileData.isEmpty()) continue;
@@ -15991,7 +18576,6 @@ public final class P3VariableIndex implements Disposable {
 				}
 			}
 
-			List<P3ClassDeclaration> classes = classIndex.findInFiles(currentClassName, visibleFiles);
 			if (!classes.isEmpty()) {
 				currentClassName = classes.get(classes.size() - 1).getBaseClassName();
 			} else {
@@ -16337,111 +18921,92 @@ public final class P3VariableIndex implements Disposable {
 		return -1;
 	}
 
-	private static @Nullable ArgumentRange findMethodCallArgumentRange(
+	private static @NotNull Map<String, List<MethodArgumentBinding>> buildMethodArgumentBindings(
 			@NotNull String text,
-			@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo,
-			int argumentIndex
+			@NotNull P3ImplicitBindingSemantics.ScopeIndex bindingScopes,
+			@NotNull List<Parser3ClassUtils.ClassBoundary> classBoundaries,
+			@NotNull List<Parser3ClassUtils.MethodBoundary> methodBoundaries
 	) {
-		int openBracket = findMethodCallOpenBracket(text, callInfo);
-		if (openBracket < 0) {
-			return null;
-		}
-		char open = text.charAt(openBracket);
-		int closeBracket = P3VariableParser.findMatchingBracket(text, openBracket, text.length(), open);
-		if (closeBracket < 0) {
-			return null;
-		}
-		return findTopLevelArgumentRange(text, openBracket + 1, closeBracket, argumentIndex);
-	}
+		if (text.isEmpty()) return java.util.Collections.emptyMap();
+		Map<String, List<P3MethodCallFileIndex.MethodCallInfo>> calls =
+				P3MethodCallFileIndex.parseCallsFromText(text);
+		if (calls.isEmpty()) return java.util.Collections.emptyMap();
 
-	private static int findMethodCallOpenBracket(
-			@NotNull String text,
-			@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo
-	) {
-		char open = callInfo.bracketType.getOpen().charAt(0);
-		int limit = Math.min(text.length(), callInfo.offset + 2048);
-		for (int i = Math.max(0, callInfo.offset); i < limit; i++) {
-			if (text.charAt(i) == open) {
-				return i;
-			}
-		}
-		return -1;
-	}
-
-	private static @Nullable ArgumentRange findTopLevelArgumentRange(
-			@NotNull String text,
-			int from,
-			int to,
-			int argumentIndex
-	) {
-		int currentIndex = 0;
-		int argumentStart = from;
-		int depth = 0;
-		boolean inSingleQuote = false;
-		boolean inDoubleQuote = false;
-		for (int i = from; i <= to; i++) {
-			boolean atEnd = i == to;
-			char c = atEnd ? ';' : text.charAt(i);
-			if (!atEnd && ru.artlebedev.parser3.lexer.Parser3LexerUtils.isEscapedByCaret(text, i)) {
-				continue;
-			}
-			if (!atEnd && c == '\'' && !inDoubleQuote) {
-				inSingleQuote = !inSingleQuote;
-				continue;
-			}
-			if (!atEnd && c == '"' && !inSingleQuote) {
-				inDoubleQuote = !inDoubleQuote;
-				continue;
-			}
-			if (!inSingleQuote && !inDoubleQuote) {
-				if (!atEnd && (c == '[' || c == '(' || c == '{')) {
-					depth++;
-				} else if (!atEnd && (c == ']' || c == ')' || c == '}')) {
-					depth = Math.max(0, depth - 1);
+		Map<String, List<MethodArgumentBinding>> result = new LinkedHashMap<>();
+		for (Map.Entry<String, List<P3MethodCallFileIndex.MethodCallInfo>> entry : calls.entrySet()) {
+			for (P3MethodCallFileIndex.MethodCallInfo callInfo : entry.getValue()) {
+				ProgressManager.checkCanceled();
+				if (callInfo.isInComment) continue;
+				int openBracket = P3MethodCallArgumentSupport.findOpenBracket(text, callInfo);
+				if (openBracket < 0) continue;
+				Parser3ClassUtils.MethodBoundary ownerMethod =
+						Parser3ClassUtils.findOwnerMethod(callInfo.offset, methodBoundaries);
+				String ownerClass = ownerMethod != null
+						? ownerMethod.ownerClass
+						: callInfo.callerClassName;
+				String ownerMethodName = ownerMethod != null ? ownerMethod.name : null;
+				int ownerMethodStart = ownerMethod != null ? ownerMethod.start : -1;
+				List<P3MethodCallArgumentSupport.ArgumentRange> ranges =
+						P3MethodCallArgumentSupport.findConsecutiveArgumentRanges(
+						text,
+						openBracket);
+				for (int argumentIndex = 0; argumentIndex < ranges.size(); argumentIndex++) {
+					P3MethodCallArgumentSupport.ArgumentRange range = ranges.get(argumentIndex);
+					if (range.start >= range.end) continue;
+					P3ResolvedValue value = P3VariableParser.parseArgumentResolvedValueContent(
+							text, range);
+					if (value.sourceVarKey == null || value.sourceVarKey.isEmpty()) continue;
+					P3VariableAccessExpression sourceExpression =
+							P3VariableAccessExpression.parse(value.sourceVarKey);
+					if (sourceExpression.segments.isEmpty()) continue;
+					String rootName = extractPureVarName(sourceExpression.root);
+					boolean sourceRootLocal = ownerMethod != null
+							&& sourceExpression.root.equals(rootName)
+							&& P3VariableFileIndex.computeIsLocal(
+									null,
+									rootName,
+									ownerClass,
+									ownerMethod,
+									text,
+									classBoundaries);
+					P3IteratorBindingOperation binding = bindingScopes.find(
+							ownerClass,
+							ownerMethodName,
+							rootName,
+							range.start);
+					result.computeIfAbsent(rootName, ignored -> new ArrayList<>()).add(
+							new MethodArgumentBinding(
+									entry.getKey(),
+									callInfo,
+									argumentIndex,
+									sourceExpression,
+									range.start,
+									ownerClass,
+									ownerMethodName,
+									sourceRootLocal,
+									ownerMethodStart,
+									binding != null ? binding.bindingStartOffset : -1));
 				}
 			}
-			if ((atEnd || (c == ';' && depth == 0 && !inSingleQuote && !inDoubleQuote))) {
-				if (currentIndex == argumentIndex) {
-					return trimArgumentRange(text, argumentStart, i);
-				}
-				currentIndex++;
-				argumentStart = i + 1;
-			}
 		}
-		return null;
-	}
-
-	private static @NotNull ArgumentRange trimArgumentRange(
-			@NotNull String text,
-			int from,
-			int to
-	) {
-		while (from < to && Character.isWhitespace(text.charAt(from))) {
-			from++;
+		if (result.isEmpty()) return java.util.Collections.emptyMap();
+		Map<String, List<MethodArgumentBinding>> immutableResult = new LinkedHashMap<>(result.size());
+		for (Map.Entry<String, List<MethodArgumentBinding>> entry : result.entrySet()) {
+			entry.getValue().sort(Comparator
+					.comparingInt((MethodArgumentBinding binding) -> binding.callInfo.offset)
+					.thenComparingInt(binding -> binding.argumentIndex));
+			immutableResult.put(entry.getKey(), List.copyOf(entry.getValue()));
 		}
-		while (to > from && Character.isWhitespace(text.charAt(to - 1))) {
-			to--;
-		}
-		return new ArgumentRange(from, to);
+		return java.util.Collections.unmodifiableMap(immutableResult);
 	}
 
 	private @Nullable String findParameterType(@NotNull String varName, @NotNull VirtualFile file, int offset) {
-		String text = readFileTextSmart(file);
-		if (text == null) return null;
-
-		List<Parser3ClassUtils.ClassBoundary> cb = Parser3ClassUtils.findClassBoundaries(text);
-		List<Parser3ClassUtils.MethodBoundary> mb = Parser3ClassUtils.findMethodBoundaries(text, cb);
-		Parser3ClassUtils.MethodBoundary currentMethod = Parser3ClassUtils.findOwnerMethod(offset, mb);
-		if (currentMethod == null) return null;
-
-		P3MethodIndex methodIndex = P3MethodIndex.getInstance(project);
-		List<ru.artlebedev.parser3.model.P3MethodDeclaration> methods = methodIndex.findInFile(file);
-		for (ru.artlebedev.parser3.model.P3MethodDeclaration method : methods) {
-			if (method.getName().equals(currentMethod.name) && method.getOffset() == currentMethod.start) {
-				String paramType = method.getParamType(varName);
-				if (paramType != null) return paramType;
-				break;
-			}
+		CursorContext cursor = buildCursorContext(file, offset);
+		if (cursor.text == null || cursor.method == null) return null;
+		P3MethodDoc doc = P3MethodDoc.parseFromText(cursor.text, cursor.method.start);
+		if (doc == null) return null;
+		for (var parameter : doc.getParameters()) {
+			if (varName.equals(parameter.getName())) return parameter.getType();
 		}
 		return null;
 	}
@@ -16655,6 +19220,16 @@ public final class P3VariableIndex implements Disposable {
 	}
 
 	private @Nullable String readFileTextSmart(@NotNull VirtualFile file) {
-		return Parser3FileTextUtils.readTextForEditorOffsets(file);
+		ResolveRequestCache cache = RESOLVE_REQUEST_CACHE.get();
+		if (cache.depth <= 0) return Parser3FileTextUtils.readTextForEditorOffsets(file);
+		long stamp = getFileContentStampForCache(file);
+		CachedFileText cached = cache.fileTexts.get(file);
+		if (cached != null && cached.stamp() == stamp) {
+			P3CompletionPerfLog.recordCache("fileText", "requestHit");
+			return cached.text();
+		}
+		String text = Parser3FileTextUtils.readTextForEditorOffsets(file);
+		if (stamp == getFileContentStampForCache(file)) cache.fileTexts.put(file, new CachedFileText(stamp, text));
+		return text;
 	}
 }

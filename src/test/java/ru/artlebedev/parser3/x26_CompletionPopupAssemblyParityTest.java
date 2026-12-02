@@ -70,8 +70,8 @@ public final class x26_CompletionPopupAssemblyParityTest extends Parser3TestCase
 		assertEquals("Несовпавший пользовательский prefix не должен создавать builtin lookup: " + metrics,
 				0L,
 				(long) metrics.getOrDefault("lookup.allocated.builtinCaret", 0L));
-		assertEquals("Один completion invocation должен построить semantic scope только один раз: " + metrics,
-				1L,
+		assertEquals("Typed-prefix fast-path не должен строить semantic scope: " + metrics,
+				0L,
 				(long) metrics.getOrDefault("stage.P3ScopeContext.total.calls", 0L));
 		assertEquals(1L, (long) metrics.getOrDefault("stage.P3CoreCompletion.total.calls", 0L));
 		assertEquals(1L, (long) metrics.getOrDefault("stage.P3MethodCompletion.total.calls", 0L));

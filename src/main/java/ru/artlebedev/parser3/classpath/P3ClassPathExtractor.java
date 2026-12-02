@@ -3,6 +3,10 @@ package ru.artlebedev.parser3.classpath;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.tree.IElementType;
+import com.intellij.openapi.util.Key;
+import com.intellij.psi.util.CachedValue;
+import com.intellij.psi.util.CachedValueProvider;
+import com.intellij.psi.util.CachedValuesManager;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.Parser3TokenTypes;
 
@@ -21,6 +25,8 @@ import java.util.regex.Pattern;
  * - APPEND: ^CLASS_PATH.append{...} — adds to existing CLASS_PATH
  */
 public final class P3ClassPathExtractor {
+	private static final Key<CachedValue<List<ClassPathOperation>>> OPERATIONS_CACHE =
+			Key.create("parser3.classPath.fileOperations");
 
 	// Присваивание простой строки: $CLASS_PATH[/path] или $MAIN:CLASS_PATH[/path]
 	private static final Pattern STRING_ASSIGNMENT = Pattern.compile(
@@ -46,6 +52,13 @@ public final class P3ClassPathExtractor {
 	 * Извлекает все операции над CLASS_PATH из файла, отсортированные по позиции.
 	 */
 	public static @NotNull List<ClassPathOperation> extractOperations(@NotNull PsiFile file) {
+		return CachedValuesManager.getManager(file.getProject()).getCachedValue(file, OPERATIONS_CACHE,
+				() -> CachedValueProvider.Result.create(List.copyOf(extractFileOperations(file)), file), false);
+	}
+
+	private static @NotNull List<ClassPathOperation> extractFileOperations(@NotNull PsiFile file) {
+		CharSequence source = file.getViewProvider().getContents();
+		if (!mayContainClassPath(source)) return List.of();
 		List<ClassPathOperation> operations = new ArrayList<>();
 
 		// Collect text only from non-comments
@@ -114,6 +127,36 @@ public final class P3ClassPathExtractor {
 			paths.addAll(op.getPaths());
 		}
 		return paths;
+	}
+
+	/** Имя непрерывно либо прерывается блоком rem; проверка допускает только лишний разбор. */
+	private static boolean mayContainClassPath(@NotNull CharSequence source) {
+		String name = "CLASS_PATH";
+		int[] suffixStarts = null;
+		for (int start = 0; start < source.length(); start++) {
+			if (source.charAt(start) != 'C') continue;
+			int matched = 1;
+			int cursor = start + 1;
+			while (matched < name.length() && cursor < source.length()
+					&& source.charAt(cursor) == name.charAt(matched)) {
+				matched++;
+				cursor++;
+			}
+			if (matched == name.length()) return true;
+			if (cursor + 4 > source.length() || source.charAt(cursor) != '^'
+					|| source.charAt(cursor + 1) != 'r' || source.charAt(cursor + 2) != 'e'
+					|| source.charAt(cursor + 3) != 'm') continue;
+			if (suffixStarts == null) {
+				suffixStarts = new int[name.length()];
+				java.util.Arrays.fill(suffixStarts, -1);
+				int suffix = name.length() - 1;
+				for (int i = source.length() - 1; i >= 0 && suffix >= 0; i--) {
+					if (source.charAt(i) == name.charAt(suffix)) suffixStarts[suffix--] = i;
+				}
+			}
+			if (suffixStarts[matched] >= cursor + 4) return true;
+		}
+		return false;
 	}
 
 	private static void collectNonCommentText(@NotNull PsiElement element, @NotNull StringBuilder builder) {

@@ -1,0 +1,26 @@
+@field_2085[field_24;field_2086][locals]
+$f[^curl:load[
+	$.field_24[$field_24]
+	$.field_39(20)
+	$.field_38(false)
+	$.field_49[field_56]
+	$.field_51[field_57#field_58]
+]]
+$result[$f.text]
+^if(def $field_2086){
+	^return[$result]
+}
+^try{
+	$text[$f.text]
+	$text[^text.replace[\field_2087;]]
+	$result[^json:parse[^taint[as-is][$text]]]
+}{
+	^field_44[
+		$.field_687[
+			$.field_24[$field_24]
+			$.status[$f.status]
+			$.text[$f.text]
+			$.field_46[$field_46]
+		]
+	]
+}

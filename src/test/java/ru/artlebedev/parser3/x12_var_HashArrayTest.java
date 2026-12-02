@@ -4,17 +4,24 @@ import com.intellij.codeInsight.completion.CompletionType;
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction;
 import com.intellij.codeInsight.lookup.Lookup;
 import com.intellij.codeInsight.lookup.LookupElement;
+import com.intellij.codeInsight.lookup.LookupElementPresentation;
 import com.intellij.codeInsight.lookup.LookupManager;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiDocumentManager;
+import com.intellij.psi.PsiFile;
+import ru.artlebedev.parser3.index.P3HashEntry;
 import ru.artlebedev.parser3.index.P3MethodDocTypeResolver;
+import ru.artlebedev.parser3.index.P3MethodFileIndex;
+import ru.artlebedev.parser3.index.P3MethodResultResolver;
+import ru.artlebedev.parser3.index.P3ResolvedMethodResult;
 import ru.artlebedev.parser3.index.P3ResolvedValue;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
+import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 import ru.artlebedev.parser3.visibility.P3VisibilityService;
 
 import java.util.Arrays;
@@ -192,6 +199,95 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 		P3VariableFileIndex.VariableRecord info = parsed.get("prompt").get(parsed.get("prompt").size() - 1);
 		assertEquals("Экранированная точка с запятой не должна превращать строку в array",
 				"string", info.className);
+	}
+
+	public void testClosingQuoteAtEndOfRemDoesNotHideFollowingAssignments() {
+		String content = "@auto[]\n" +
+				"$label[text] ^rem{comment \"question?\"}\n" +
+				"$target[value]\n" +
+				"$marker(1) ^rem{comment \"next\"}\n";
+
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed =
+				P3VariableFileIndex.parseVariablesFromText(content);
+
+		assertNotNull("Переменная перед первым ^rem должна сохраняться", parsed.get("label"));
+		assertNotNull("Закрывающая кавычка перед } не должна растягивать ^rem на следующие строки",
+				parsed.get("target"));
+		assertNotNull("Следующее присваивание после целевой переменной должно сохраняться",
+				parsed.get("marker"));
+	}
+
+	public void testHtmlStringWithUnmatchedClosingParenthesisAndNestedForDoesNotInferArray() throws Exception {
+		String source = "@render[]\n" +
+				"^if($enabled){\n" +
+				"\t$rendered[<!-- ^;-) -->\n" +
+				"\t\t<div>^for[i](1;2){item $i}</div>\n" +
+				"\t]\n" +
+				"}{\n" +
+				"\t$rendered[<!-- empty -->]\n" +
+				"}\n";
+
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed =
+				P3VariableFileIndex.parseVariablesFromText(source);
+		assertNotNull("Переменная rendered должна быть распознана", parsed.get("rendered"));
+		assertFalse("HTML-строка с сырой закрывающей скобкой не должна превращаться в array",
+				parsed.get("rendered").stream().anyMatch(info -> "array".equals(info.className)));
+		assertTrue("Все HTML-ветки должны распознаваться как string",
+				parsed.get("rendered").stream().allMatch(info -> "string".equals(info.className)));
+
+		setDocumentRoot("html_string_nested_for/www");
+		createParser3FileInDir("html_string_nested_for/www/auto.p", source);
+		setMainAuto("html_string_nested_for/www/auto.p");
+		createParser3FileInDir("html_string_nested_for/www/module/api/auto.p",
+				"@probe[]\n" +
+						"$rend<caret>\n");
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+
+		VirtualFile nestedAuto = myFixture.findFileInTempDir("html_string_nested_for/www/module/api/auto.p");
+		myFixture.configureFromExistingVirtualFile(nestedAuto);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Completion должен найти rendered из главного auto.p", elements);
+		LookupElement rendered = Arrays.stream(elements)
+				.filter(element -> "rendered".equals(element.getLookupString()))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Строковая переменная должна предлагаться без точки: " +
+				Arrays.stream(elements).map(LookupElement::getLookupString).collect(Collectors.toList()), rendered);
+		assertFalse("Строковая переменная не должна дублироваться как rendered.",
+				Arrays.stream(elements).anyMatch(element -> "rendered.".equals(element.getLookupString())));
+		assertEquals("Completion должен сохранять точный строковый тип HTML-значения",
+				"string", LookupElementPresentation.renderElement(rendered).getTypeText());
+		Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+		assertNotNull("Completion popup должен быть открыт", lookup);
+		assertEquals("Первый lookup должен быть выбран автоматически", elements[0], lookup.getCurrentItem());
+	}
+
+	public void testArrayWithUnmatchedClosingParenthesisKeepsTopLevelElementsAndOffsets() {
+		String source = "@main[]\n" +
+				"$values[$.text[<!-- ^;-) -->^for[i](1;2){$i}];^hash::create[];^table::create{name}]\n";
+
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed =
+				P3VariableFileIndex.parseVariablesFromText(source);
+		assertNotNull("Переменная values должна быть распознана", parsed.get("values"));
+		P3VariableFileIndex.VariableRecord values = parsed.get("values").get(0);
+		assertEquals("Верхнеуровневые разделители должны сохранить тип array", "array", values.className);
+		assertNotNull("Типы элементов массива должны быть сохранены", values.hashKeys);
+		assertEquals("Вложенный ; внутри ^for не должен создавать лишний элемент", 3, values.hashKeys.size());
+
+		P3HashEntry first = values.hashKeys.get("0");
+		P3HashEntry second = values.hashKeys.get("1");
+		P3HashEntry third = values.hashKeys.get("2");
+		assertNotNull(first);
+		assertNotNull(second);
+		assertNotNull(third);
+		assertEquals("hash", first.className);
+		assertEquals("hash", second.className);
+		assertEquals("table", third.className);
+		assertEquals(source.indexOf("$.text"), first.offset);
+		assertEquals(source.indexOf("^hash::create"), second.offset);
+		assertEquals(source.indexOf("^table::create"), third.offset);
 	}
 
 	public void testHash_simple_nestedTable() {
@@ -486,6 +582,220 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 
 		assertTrue("$connectData.type. должен видеть value из $result[...] метода: " + c, c.contains("value"));
 		assertTrue("$connectData.type. должен видеть extra из $result.type.extra[...] метода: " + c, c.contains("extra"));
+	}
+
+	public void testMethodResultInference_transitiveNestedSourceKeepsCalleeKeys() throws Exception {
+		setDocumentRoot("method_result_transitive_nested_source/www");
+		String functions =
+				"@loadData[email;setting][locals]\n" +
+						"$cacheData[^loadCachedData[$email;$setting]]\n" +
+						"^if($cacheData.error){failed}\n" +
+						"^cacheData.data.items.list.foreach[;value]{$value.id}\n" +
+						"$result[$cacheData.data]\n\n" +
+						"@loadCachedData[email;setting][locals]\n" +
+						"$result[\n" +
+						"\t$.updated(false)\n" +
+						"\t$.error(false)\n" +
+						"\t$.data[^hash::create[]]\n" +
+						"]\n" +
+						"$textJson[^cache[file](600){\n" +
+						"\t$result.updated(true)\n" +
+						"\t$data[^RemoteApi:load[]]\n" +
+						"\t^json:string[$data]\n" +
+						"}{\n" +
+						"\t$result.updated(true)\n" +
+						"\t$result.error(true)\n" +
+						"\t$exception.handled[cache]\n" +
+						"}]\n" +
+						"$data[^json:parse[{}]]\n" +
+						"^if($data.user_ids){\n" +
+						"\t$data.user_ids[^data.user_ids.select[;value]($value.id > 0)]\n" +
+						"}\n" +
+						"$profileData[^loadProfileData[\n" +
+						"\t$.email[$email]\n" +
+						"\t$.user_ids[$data.user_ids]\n" +
+						"]]\n" +
+						"$data.profile_data[$profileData]\n" +
+						"$result.data[$data]\n\n" +
+						"@loadProfileData[setting][locals]\n" +
+						"$result[$.summary[test]]\n" +
+						"^if(!$setting.email){^return[$result]}\n" +
+						"$textJson[^cache[file](600){\n" +
+						"\t$remoteData[^RemoteApi:load[]]\n" +
+						"\t^json:string[$remoteData]\n" +
+						"}{\n" +
+						"\t$exception.handled[cache]\n" +
+						"}]\n" +
+						"^if(def $textJson){\n" +
+						"\t$result[^json:parse[^taint[as-is][$textJson]]]\n" +
+						"}\n";
+		VirtualFile functionsFile = createParser3FileInDir(
+				"method_result_transitive_nested_source/www/functions.p",
+				functions);
+
+		List<Parser3ClassUtils.MethodBoundary> methods = Parser3ClassUtils.findMethodBoundaries(
+				functions,
+				Parser3ClassUtils.findClassBoundaries(functions)
+		);
+		Parser3ClassUtils.MethodBoundary cachedBoundary = methods.stream()
+				.filter(method -> "loadCachedData".equals(method.name))
+				.findFirst()
+				.orElse(null);
+		Parser3ClassUtils.MethodBoundary outerBoundary = methods.stream()
+				.filter(method -> "loadData".equals(method.name))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Fixture должен распознать @loadCachedData", cachedBoundary);
+		assertNotNull("Fixture должен распознать @loadData", outerBoundary);
+		P3ResolvedValue cachedResult = P3MethodResultResolver.inferResult(functions, cachedBoundary);
+		assertNotNull("Внутренний метод должен вернуть result", cachedResult);
+		assertNotNull("Внутренний result должен сохранить data", cachedResult.hashKeys);
+		assertNotNull("Внутренний result должен сохранить key data", cachedResult.hashKeys.get("data"));
+		assertNotNull("Внутренний result.data должен материализовать локальный source $data",
+				cachedResult.hashKeys.get("data").nestedKeys);
+		assertTrue("Внутренний result.data должен сохранить profile_data: "
+						+ cachedResult.hashKeys.get("data").nestedKeys,
+				cachedResult.hashKeys.get("data").nestedKeys.containsKey("profile_data"));
+		assertTrue("Внутренний result.data должен сохранить user_ids: "
+						+ cachedResult.hashKeys.get("data").nestedKeys,
+				cachedResult.hashKeys.get("data").nestedKeys.containsKey("user_ids"));
+
+		P3ResolvedValue outerResult = P3MethodResultResolver.inferResult(functions, outerBoundary);
+		assertNotNull("Внешний метод должен вернуть result", outerResult);
+		assertNotNull("Внешний result должен сохранить hashKeys", outerResult.hashKeys);
+		assertTrue("Внешний result должен перенести profile_data: " + outerResult.hashKeys,
+				outerResult.hashKeys.containsKey("profile_data"));
+		assertTrue("Внешний result должен перенести user_ids: " + outerResult.hashKeys,
+				outerResult.hashKeys.containsKey("user_ids"));
+		int expectedProfileSourceOffset = functions.indexOf("$profileData[^loadProfileData[");
+		assertEquals("Прямой resolver должен сохранить offset источника значения profile_data",
+				expectedProfileSourceOffset, outerResult.hashKeys.get("profile_data").offset);
+
+		String caller =
+				"^use[functions.p]\n\n" +
+						"@main[][locals]\n" +
+						"$MAIN:fullData[^loadData[$user.email;$.update(true)]]\n";
+		for (String access : List.of("$fullData.", "$MAIN:fullData.")) {
+			List<String> completions = doComplete(
+					"method_result_transitive_nested_source/www/" +
+							(access.startsWith("$MAIN:") ? "main_root.p" : "plain_root.p"),
+					caller + access + "<caret>"
+			);
+			Set<String> names = completions.stream()
+					.map(name -> name.endsWith(".") ? name.substring(0, name.length() - 1) : name)
+					.collect(Collectors.toSet());
+			assertTrue(access + " должен сохранить items из внешнего read-chain: " + completions,
+					names.contains("items"));
+			assertTrue(access + " должен перенести profile_data из локального source внутреннего метода: " + completions,
+					names.contains("profile_data"));
+			assertTrue(access + " должен перенести user_ids из локального source внутреннего метода: " + completions,
+					names.contains("user_ids"));
+		}
+
+		List<String> prefixed = doComplete(
+				"method_result_transitive_nested_source/www/plain_prefix.p",
+				caller + "$fullData.pro<caret>"
+		);
+		assertTrue("Partial-prefix должен вернуть полный structured item profile_data.: " + prefixed,
+				prefixed.contains("profile_data."));
+		Lookup lookup = myFixture.getLookup();
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Partial-prefix должен открыть lookup", lookup);
+		assertNotNull("Partial-prefix должен иметь lookup items", elements);
+		assertTrue("Partial-prefix должен иметь хотя бы один item", elements.length > 0);
+		assertEquals("Первый lookup item должен быть выбран автоматически",
+				elements[0], lookup.getCurrentItem());
+
+		for (String access : List.of("$fullData.profile_data.", "$MAIN:fullData.profile_data.")) {
+			List<String> nestedCompletions = doComplete(
+					"method_result_transitive_nested_source/www/" +
+							(access.startsWith("$MAIN:") ? "main_nested.p" : "plain_nested.p"),
+					caller + access + "<caret>"
+			);
+			assertTrue(access + " должен сохранить summary вложенного метода: " + nestedCompletions,
+					nestedCompletions.contains("summary"));
+			assertFalse(access + " не должен получать родительский error: " + nestedCompletions,
+					nestedCompletions.contains("error"));
+			assertFalse(access + " не должен получать родительский updated: " + nestedCompletions,
+					nestedCompletions.contains("updated"));
+			assertFalse(access + " не должен получать родительский data: " + nestedCompletions,
+					nestedCompletions.contains("data"));
+		}
+
+		for (String access : List.of("$fullData.profile_data.er", "$MAIN:fullData.profile_data.er")) {
+			List<String> typedNestedCompletions = doComplete(
+					"method_result_transitive_nested_source/www/" +
+							(access.startsWith("$MAIN:") ? "main_nested_typed.p" : "plain_nested_typed.p"),
+					caller + access + "<caret>"
+			);
+			assertFalse(access + " не должен превращать текущий read-chain в несуществующий error: "
+						+ typedNestedCompletions,
+					typedNestedCompletions.contains("error"));
+		}
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		com.intellij.openapi.project.DumbService.getInstance(getProject()).waitForSmartMode();
+		P3ResolvedMethodResult indexedOuter = P3MethodDocTypeResolver.getInstance(getProject())
+				.getMethodResolveResultByIndexQuery("loadData", null, java.util.Set.of(functionsFile));
+		assertNotNull("Method-index должен вернуть @loadData", indexedOuter);
+		assertNotNull("Method-index @loadData должен сохранить hashKeys", indexedOuter.valueRef.shape.hashKeys);
+		assertNotNull("Method-index @loadData должен сохранить profile_data",
+				indexedOuter.valueRef.shape.hashKeys.get("profile_data"));
+		assertEquals("Method-index должен сохранить offset источника значения profile_data",
+				expectedProfileSourceOffset, indexedOuter.valueRef.shape.hashKeys.get("profile_data").offset);
+
+		String navigationContent = caller + "$MAIN:fullData.profile_data\n";
+		VirtualFile navigationFile = createParser3FileInDir(
+				"method_result_transitive_nested_source/www/navigation.p",
+				navigationContent
+		);
+		myFixture.configureFromExistingVirtualFile(navigationFile);
+		int clickOffset = navigationContent.indexOf("$MAIN:fullData.profile_data")
+				+ "$MAIN:fullData.".length();
+		myFixture.getEditor().getCaretModel().moveToOffset(clickOffset);
+		PsiElement[] targets = GotoDeclarationAction.findAllTargetElements(
+				getProject(), myFixture.getEditor(), clickOffset);
+		boolean foundRealSource = false;
+		if (targets != null) {
+			for (PsiElement target : targets) {
+				if (target.getContainingFile() == null
+						|| target.getContainingFile().getVirtualFile() == null
+						|| !target.getContainingFile().getVirtualFile().equals(functionsFile)) {
+					continue;
+				}
+				int targetOffset = target.getTextOffset();
+				if (targetOffset >= expectedProfileSourceOffset
+						&& targetOffset <= expectedProfileSourceOffset + "$profileData".length()) {
+					foundRealSource = true;
+					break;
+				}
+			}
+		}
+		assertTrue("Навигация по profile_data должна вести к источнику $profileData: "
+						+ describeTargets(targets),
+				foundRealSource);
+
+		for (String access : List.of("$fullData.profile_data.error", "$MAIN:fullData.profile_data.error")) {
+			String invalidNavigationContent = caller + access + "\n";
+			VirtualFile invalidNavigationFile = createParser3FileInDir(
+					"method_result_transitive_nested_source/www/" +
+							(access.startsWith("$MAIN:") ? "main_invalid_navigation.p" : "plain_invalid_navigation.p"),
+					invalidNavigationContent
+			);
+			myFixture.configureFromExistingVirtualFile(invalidNavigationFile);
+			int invalidKeyOffset = invalidNavigationContent.indexOf(access)
+					+ access.length() - "error".length();
+			myFixture.getEditor().getCaretModel().moveToOffset(invalidKeyOffset);
+			PsiElement[] invalidTargets = GotoDeclarationAction.findAllTargetElements(
+					getProject(), myFixture.getEditor(), invalidKeyOffset);
+			assertTrue("Несуществующий error не должен вести к synthetic read-chain: "
+							+ describeTargets(invalidTargets),
+					invalidTargets == null || invalidTargets.length == 0);
+		}
+	}
+
+	public void testMethodResultIndexVersionInvalidatesNestedSourceMaterialization() {
+		assertTrue("Изменение materialization вложенного result должно перестроить сохранённый индекс методов",
+				new P3MethodFileIndex().getVersion() > 45);
 	}
 
 	public void testMethodResultInference_resultDotChainCreatesHashWithoutLiteral() {
@@ -1045,6 +1355,20 @@ public class x12_var_HashArrayTest extends Parser3TestCase {
 			}
 		}
 		assertTrue(message + ", targets=" + Arrays.toString(targets), found);
+	}
+
+	private String describeTargets(PsiElement[] targets) {
+		if (targets == null) return "<null>";
+		StringBuilder result = new StringBuilder();
+		for (PsiElement target : targets) {
+			PsiFile targetFile = target.getContainingFile();
+			result.append('[');
+			result.append(targetFile != null && targetFile.getVirtualFile() != null
+					? targetFile.getVirtualFile().getPath()
+					: "<no-file>");
+			result.append(':').append(target.getTextOffset()).append(" '").append(target.getText()).append("']");
+		}
+		return result.toString();
 	}
 
 	public void testMethodResultInference_resultCopiesLocalSourceAndThenAddsDotChain() {

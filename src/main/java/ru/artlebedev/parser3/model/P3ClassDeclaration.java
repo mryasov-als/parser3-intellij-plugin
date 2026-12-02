@@ -7,6 +7,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * Represents a class declaration in Parser3 code.
@@ -23,7 +24,8 @@ public final class P3ClassDeclaration {
 	private final int endOffset;    // Position of next @CLASS or EOF
 	private final @Nullable String baseClassName;  // From @BASE directive
 	private final @NotNull List<String> options;  // From @OPTIONS: static, dynamic, locals, partial
-	private final @NotNull List<P3MethodDeclaration> methods;
+	private volatile @Nullable List<P3MethodDeclaration> methods;
+	private @Nullable Supplier<List<P3MethodDeclaration>> methodLoader;
 	private final boolean isMainClass;  // true if implicit MAIN (no @CLASS)
 	private final @Nullable PsiElement element;  // PSI element for @CLASS token
 
@@ -47,6 +49,24 @@ public final class P3ClassDeclaration {
 		this.methods = new ArrayList<>(methods);
 		this.isMainClass = isMainClass;
 		this.element = element;
+	}
+
+	/** Контексту класса достаточно заголовка; методы загружаются при первом обращении. */
+	public static @NotNull P3ClassDeclaration withLazyMethods(
+			@NotNull String name,
+			@NotNull VirtualFile file,
+			int startOffset,
+			int endOffset,
+			@Nullable String baseClassName,
+			@NotNull List<String> options,
+			@NotNull Supplier<List<P3MethodDeclaration>> methodLoader,
+			boolean isMainClass
+	) {
+		P3ClassDeclaration declaration = new P3ClassDeclaration(name, file, startOffset, endOffset,
+				baseClassName, options, List.of(), isMainClass, null);
+		declaration.methods = null;
+		declaration.methodLoader = methodLoader;
+		return declaration;
 	}
 
 	public @NotNull String getName() {
@@ -94,7 +114,20 @@ public final class P3ClassDeclaration {
 	}
 
 	public @NotNull List<P3MethodDeclaration> getMethods() {
-		return new ArrayList<>(methods);
+		List<P3MethodDeclaration> loaded = methods;
+		if (loaded == null) {
+			synchronized (this) {
+				loaded = methods;
+				if (loaded == null) {
+					List<P3MethodDeclaration> available = methodLoader.get();
+					if (available == null) return new ArrayList<>();
+					loaded = List.copyOf(available);
+					methods = loaded;
+					methodLoader = null;
+				}
+			}
+		}
+		return new ArrayList<>(loaded);
 	}
 
 	public boolean isMainClass() {
@@ -122,7 +155,7 @@ public final class P3ClassDeclaration {
 				", endOffset=" + endOffset +
 				", baseClass='" + baseClassName + '\'' +
 				", options=" + options +
-				", methodCount=" + methods.size() +
+				", methodCount=" + (methods != null ? methods.size() : "отложено") +
 				", isMain=" + isMainClass +
 				'}';
 	}

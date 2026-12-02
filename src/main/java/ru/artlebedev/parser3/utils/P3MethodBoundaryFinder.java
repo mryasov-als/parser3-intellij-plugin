@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.utils;
 
+import com.intellij.openapi.progress.ProgressManager;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -20,6 +21,12 @@ public final class P3MethodBoundaryFinder {
 	private P3MethodBoundaryFinder() {
 	}
 
+	private static void checkCanceledPeriodically(int offset) {
+		if ((offset & 1023) == 0) {
+			ProgressManager.checkCanceled();
+		}
+	}
+
 	/**
 	 * Ищет позицию начала строки с ближайшим @method выше указанного offset.
 	 * Возвращает 0 если не найдено.
@@ -33,6 +40,7 @@ public final class P3MethodBoundaryFinder {
 		int pos = Math.min(offset, text.length());
 
 		while (pos > 0) {
+			ProgressManager.checkCanceled();
 			// Ищем начало текущей строки
 			int lineStart = findLineStart(text, pos - 1);
 			int lineEnd = findLineEnd(text, lineStart);
@@ -76,6 +84,7 @@ public final class P3MethodBoundaryFinder {
 		}
 
 		while (pos < length) {
+			ProgressManager.checkCanceled();
 			int lineStart = pos;
 			int lineEnd = findLineEnd(text, lineStart);
 
@@ -107,6 +116,7 @@ public final class P3MethodBoundaryFinder {
 	 */
 	private static int findLineStart(@NotNull CharSequence text, int pos) {
 		while (pos > 0 && text.charAt(pos) != '\n') {
+			checkCanceledPeriodically(pos);
 			pos--;
 		}
 		if (pos > 0 || (pos == 0 && text.length() > 0 && text.charAt(0) == '\n')) {
@@ -121,6 +131,7 @@ public final class P3MethodBoundaryFinder {
 	private static int findLineEnd(@NotNull CharSequence text, int pos) {
 		int length = text.length();
 		while (pos < length && text.charAt(pos) != '\n') {
+			checkCanceledPeriodically(pos);
 			pos++;
 		}
 		return pos;
@@ -132,6 +143,7 @@ public final class P3MethodBoundaryFinder {
 	private static int skipWhitespace(@NotNull CharSequence text, int start, int end) {
 		int pos = start;
 		while (pos < end) {
+			checkCanceledPeriodically(pos);
 			char c = text.charAt(pos);
 			if (c != ' ' && c != '\t') {
 				break;
@@ -149,6 +161,7 @@ public final class P3MethodBoundaryFinder {
 		int start = atPos + 1;
 		int end = start;
 		while (end < lineEnd && Character.isLetter(text.charAt(end))) {
+			checkCanceledPeriodically(end);
 			end++;
 		}
 
@@ -169,8 +182,11 @@ public final class P3MethodBoundaryFinder {
 	private static boolean isInsideRemBlock(@NotNull CharSequence text, int pos) {
 		int remDepth = 0;
 		int i = 0;
+		int cancellationStep = 0;
 
 		while (i < pos) {
+			// ^rem{ сдвигает позицию на пять символов и может перескочить кратные 1024 позиции.
+			checkCanceledPeriodically(cancellationStep++);
 			// Ищем ^rem{
 			if (i + 5 <= pos && text.charAt(i) == '^' &&
 					text.charAt(i + 1) == 'r' &&

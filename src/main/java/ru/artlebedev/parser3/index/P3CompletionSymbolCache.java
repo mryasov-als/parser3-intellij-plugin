@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -119,6 +120,7 @@ public final class P3CompletionSymbolCache implements Disposable {
 	private long dirtyGeneration;
 	private long offsetGeneration;
 	private long variableRootGeneration;
+	private long refreshComputationGeneration;
 
 	public P3CompletionSymbolCache(@NotNull Project project) {
 		this.project = project;
@@ -242,8 +244,38 @@ public final class P3CompletionSymbolCache implements Disposable {
 	@TestOnly
 	public void setRefreshPausedForTests(boolean paused) {
 		testRefreshPaused = paused;
-		if (!paused) {
+		if (paused) {
+			cancelAndAwaitRefreshWorkerForTests();
+		} else {
 			scheduleRefresh(0L);
+		}
+	}
+
+	private void cancelAndAwaitRefreshWorkerForTests() {
+		long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+		synchronized (refreshScheduleLock) {
+			ScheduledFuture<?> scheduled = scheduledRefresh;
+			if (scheduled != null) scheduled.cancel(true);
+			if (!refreshWorkerRunning) {
+				scheduledRefreshTaskId = 0L;
+				refreshTaskSequence++;
+				scheduledRefresh = null;
+				scheduledRefreshDeadlineNanos = Long.MAX_VALUE;
+				scheduledRefreshPostponable = false;
+				refreshScheduled.set(false);
+				return;
+			}
+			while (refreshWorkerRunning && System.nanoTime() < deadlineNanos) {
+				try {
+					TimeUnit.MILLISECONDS.timedWait(refreshScheduleLock, 10L);
+				} catch (InterruptedException exception) {
+					Thread.currentThread().interrupt();
+					throw new ProcessCanceledException(exception);
+				}
+			}
+			if (refreshWorkerRunning) {
+				throw new IllegalStateException("Фоновое обновление кеша не остановилось");
+			}
 		}
 	}
 
@@ -269,15 +301,25 @@ public final class P3CompletionSymbolCache implements Disposable {
 			long generation;
 			long currentOffsetGeneration;
 			long currentVariableRootGeneration;
+			long currentRefreshComputationGeneration;
 			synchronized (cacheLock) {
 				generation = dirtyGeneration;
 				currentOffsetGeneration = offsetGeneration;
 				currentVariableRootGeneration = variableRootGeneration;
+				currentRefreshComputationGeneration = ++refreshComputationGeneration;
+				fullRefreshRequested = false;
 				variableRootRefreshRequested = false;
 			}
 			FullRefreshState computed = dumbService.tryRunReadActionInSmartMode(
 					() -> buildFullRefreshState(null), null);
-			if (computed == null) return false;
+			if (computed == null) {
+				synchronized (cacheLock) {
+					fullRefreshRequested = true;
+					if (variableRootState == null) variableRootRefreshRequested = true;
+				}
+				return false;
+			}
+			if (!isRefreshComputationCurrent(currentRefreshComputationGeneration)) return false;
 			boolean installed = installFullState(
 					computed.catalog, generation, currentOffsetGeneration);
 			installVariableRootState(computed.variableRoots, currentVariableRootGeneration);
@@ -879,6 +921,17 @@ public final class P3CompletionSymbolCache implements Disposable {
 			dirty = dirtyFiles.containsKey(file);
 		}
 		return dirty ? buildCurrentFileSymbols(file) : buildFileSymbols(file);
+	}
+
+	public @Nullable List<ClassDescriptor> getReadyClassDeclarations(
+			@NotNull String className
+	) {
+		CatalogState current = getReadyStateForFiles(List.of());
+		if (current == null || !current.fullProject) return null;
+		synchronized (cacheLock) {
+			if (state != current || fullRefreshRequested || hasDirtyFilesLocked(List.of(), true)) return null;
+		}
+		return current.classesByName.getOrDefault(className, List.of());
 	}
 
 	public @Nullable List<ClassDescriptor> getReadyClassDeclarations(
@@ -1716,12 +1769,17 @@ public final class P3CompletionSymbolCache implements Disposable {
 			checkRefreshWorkerCanceled();
 			DumbService dumbService = DumbService.getInstance(project);
 			while (!disposed && !project.isDisposed()) {
+				if (dumbService.isDumb()) {
+					coldFullRefreshDeferred = true;
+					break;
+				}
 				boolean refreshAll;
 				boolean refreshVariableRoots;
 				Map<VirtualFile, Long> files;
 				long fullGeneration;
 				long currentOffsetGeneration;
 				long currentVariableRootGeneration;
+				long currentRefreshComputationGeneration;
 				VariableRootState readyVariableRoots;
 				synchronized (cacheLock) {
 					refreshAll = fullRefreshRequested;
@@ -1732,12 +1790,19 @@ public final class P3CompletionSymbolCache implements Disposable {
 					fullGeneration = dirtyGeneration;
 					currentOffsetGeneration = offsetGeneration;
 					currentVariableRootGeneration = variableRootGeneration;
+					currentRefreshComputationGeneration = refreshComputationGeneration;
 					readyVariableRoots = variableRootState;
 				}
 				if (!refreshAll && !refreshVariableRoots && files.isEmpty()) break;
 				if (refreshAll && refreshVariableRoots && variableRootState == null) {
-					VariableRootState computed = dumbService.runReadActionInSmartMode(
+					VariableRootState computed = runBackgroundReadAction(
 							this::buildVariableRootState);
+					if (computed == null) {
+						restoreRefreshDemand(refreshAll, refreshVariableRoots);
+						coldFullRefreshDeferred = true;
+						break;
+					}
+					if (!isRefreshComputationCurrent(currentRefreshComputationGeneration)) break;
 					installVariableRootState(computed, currentVariableRootGeneration);
 					synchronized (cacheLock) {
 						if (!disposed) fullRefreshRequested = true;
@@ -1746,17 +1811,23 @@ public final class P3CompletionSymbolCache implements Disposable {
 					break;
 				}
 				if (refreshAll) {
+					synchronized (cacheLock) {
+						fullGeneration = dirtyGeneration;
+						currentOffsetGeneration = offsetGeneration;
+						currentVariableRootGeneration = variableRootGeneration;
+					}
+					VariableRootState reusableRoots = refreshVariableRoots
+							? null
+							: readyVariableRoots;
+					FullRefreshState computed = runBackgroundReadAction(
+							() -> buildFullRefreshState(reusableRoots));
+					if (computed == null) {
+						restoreRefreshDemand(refreshAll, refreshVariableRoots);
+						coldFullRefreshDeferred = true;
+						break;
+					}
+					if (!isRefreshComputationCurrent(currentRefreshComputationGeneration)) break;
 					synchronized (fullRefreshLock) {
-						synchronized (cacheLock) {
-							fullGeneration = dirtyGeneration;
-							currentOffsetGeneration = offsetGeneration;
-							currentVariableRootGeneration = variableRootGeneration;
-						}
-						VariableRootState reusableRoots = refreshVariableRoots
-								? null
-								: readyVariableRoots;
-						FullRefreshState computed = dumbService.runReadActionInSmartMode(
-								() -> buildFullRefreshState(reusableRoots));
 						installFullState(
 								computed.catalog, fullGeneration, currentOffsetGeneration);
 						installVariableRootState(
@@ -1764,15 +1835,26 @@ public final class P3CompletionSymbolCache implements Disposable {
 					}
 				} else {
 					if (refreshVariableRoots) {
-						VariableRootState computed = dumbService.runReadActionInSmartMode(
+						VariableRootState computed = runBackgroundReadAction(
 								this::buildVariableRootState);
+						if (computed == null) {
+							restoreRefreshDemand(refreshAll, refreshVariableRoots);
+							coldFullRefreshDeferred = true;
+							break;
+						}
+						if (!isRefreshComputationCurrent(currentRefreshComputationGeneration)) break;
 						installVariableRootState(computed, currentVariableRootGeneration);
 					}
 					if (!files.isEmpty()) {
+						Map<VirtualFile, FileRefresh> computed =
+								runBackgroundReadAction(
+										() -> buildFileRefreshes(files));
+						if (computed == null) {
+							coldFullRefreshDeferred = true;
+							break;
+						}
+						if (!isRefreshComputationCurrent(currentRefreshComputationGeneration)) break;
 						synchronized (fullRefreshLock) {
-							Map<VirtualFile, FileRefresh> computed =
-									dumbService.runReadActionInSmartMode(
-											() -> buildFileRefreshes(files));
 							installFileRefreshBatch(computed);
 						}
 					}
@@ -1790,6 +1872,7 @@ public final class P3CompletionSymbolCache implements Disposable {
 					refreshScheduled.set(false);
 					releasedSchedule = true;
 				}
+				refreshScheduleLock.notifyAll();
 			}
 			if (releasedSchedule) {
 				boolean hasPending;
@@ -1799,11 +1882,61 @@ public final class P3CompletionSymbolCache implements Disposable {
 							|| !dirtyFiles.isEmpty();
 				}
 				if (hasPending && !disposed) {
-					scheduleRefresh(coldFullRefreshDeferred
+					schedulePendingRefresh(coldFullRefreshDeferred
 							? COLD_FULL_REFRESH_DELAY_MS
 							: EDIT_REFRESH_DELAY_MS);
 				}
 			}
+		}
+	}
+
+	private void restoreRefreshDemand(boolean refreshAll, boolean refreshVariableRoots) {
+		synchronized (cacheLock) {
+			if (disposed) return;
+			if (refreshAll) fullRefreshRequested = true;
+			if (refreshVariableRoots) variableRootRefreshRequested = true;
+		}
+	}
+
+	private boolean isRefreshComputationCurrent(long generation) {
+		synchronized (cacheLock) {
+			return !disposed && refreshComputationGeneration == generation;
+		}
+	}
+
+	private void schedulePendingRefresh(long delayMs) {
+		DumbService dumbService = DumbService.getInstance(project);
+		if (dumbService.isDumb()) {
+			dumbService.runWhenSmart(() -> {
+				if (!disposed && !project.isDisposed()) scheduleRefresh(delayMs);
+			});
+			return;
+		}
+		scheduleRefresh(delayMs);
+	}
+
+	private <T> @Nullable T runBackgroundReadAction(@NotNull Callable<? extends T> action) {
+		DumbService dumbService = DumbService.getInstance(project);
+		AtomicBoolean dumbModeEntered = new AtomicBoolean(dumbService.isDumb());
+		if (dumbModeEntered.get()) return null;
+		try {
+			return ReadAction.nonBlocking(action)
+					.inSmartMode(project)
+					.expireWith(this)
+					.expireWhen(() -> {
+						boolean dumb = dumbService.isDumb();
+						if (dumb) dumbModeEntered.set(true);
+						return dumb;
+					})
+					.executeSynchronously();
+		} catch (ProcessCanceledException exception) {
+			if (dumbModeEntered.get()
+					&& !disposed
+					&& !project.isDisposed()
+					&& !Thread.currentThread().isInterrupted()) {
+				return null;
+			}
+			throw exception;
 		}
 	}
 

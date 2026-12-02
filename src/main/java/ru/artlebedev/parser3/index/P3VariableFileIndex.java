@@ -141,6 +141,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		public final @Nullable java.util.Map<String, P3HashEntry> hashKeys; // Ключи хеша (для hash-литералов)
 		public final @Nullable java.util.List<String> hashSourceVars; // Переменные-источники ключей ($data2[$data $.key[...]])
 		public final boolean isAdditive; // true for $data.key[...], ^data.add[...]
+		public final boolean isConditional; // true для полной записи внутри ветки ^if
 
 		/**
 		 * Маркер для типа, определяемого из вызова метода.
@@ -214,7 +215,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 								@Nullable java.util.List<String> hashSourceVars, boolean isAdditive,
 								@Nullable String receiverVarKey) {
 			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal,
-					columns, null, sourceVarKey, hashKeys, hashSourceVars, isAdditive, receiverVarKey);
+					columns, null, sourceVarKey, hashKeys, hashSourceVars, isAdditive, false, receiverVarKey);
 		}
 
 		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
@@ -223,6 +224,16 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
 								@Nullable java.util.List<String> hashSourceVars, boolean isAdditive,
 								@Nullable String receiverVarKey) {
+			this(offset, className, ownerClass, ownerMethod, methodName, targetClassName, varPrefix, isLocal,
+					columns, columnShape, sourceVarKey, hashKeys, hashSourceVars, isAdditive, false, receiverVarKey);
+		}
+
+		public VariableRecord(int offset, @NotNull String className, @Nullable String ownerClass, @Nullable String ownerMethod,
+								@Nullable String methodName, @Nullable String targetClassName, @Nullable String varPrefix, boolean isLocal,
+								@Nullable List<String> columns, @Nullable String columnShape, @Nullable String sourceVarKey,
+								@Nullable java.util.Map<String, P3HashEntry> hashKeys,
+								@Nullable java.util.List<String> hashSourceVars, boolean isAdditive,
+								boolean isConditional, @Nullable String receiverVarKey) {
 			this.offset = offset;
 			this.className = className;
 			this.ownerClass = normalizeOwnerClass(ownerClass, varPrefix);
@@ -238,6 +249,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			this.hashKeys = (hashKeys != null && hashKeys.isEmpty()) ? null : hashKeys;
 			this.hashSourceVars = (hashSourceVars != null && hashSourceVars.isEmpty()) ? null : hashSourceVars;
 			this.isAdditive = isAdditive;
+			this.isConditional = isConditional;
 		}
 
 		private static @Nullable String normalizeOwnerClass(
@@ -279,6 +291,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					hashKeys,
 					hashSourceVars,
 					isAdditive,
+					isConditional,
 					receiverVarKey
 			);
 		}
@@ -353,10 +366,15 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	@Override
 	public DataIndexer<String, List<VariableRecord>, FileContent> getIndexer() {
 		return inputData -> {
-			String text = inputData.getContentAsText().toString();
-			// Бинарный файл — не индексируем
-			if (isBinaryContent(text)) return java.util.Collections.emptyMap();
-			return parseVariablesFromText(text);
+			try {
+				P3MethodFileAnalysisContext analysis = P3MethodFileAnalysisContext.forFileContent(inputData);
+				if (isBinaryContent(analysis.text())) return java.util.Collections.emptyMap();
+				return analysis.variablesForIndexing();
+			} catch (Exception exception) {
+				P3IndexExceptionUtil.rethrowIfControlFlow(exception);
+				System.out.println("[P3VariableFileIndex.DEBUG] Ошибка общего разбора переменных: " + exception);
+				return java.util.Collections.emptyMap();
+			}
 		};
 	}
 
@@ -1193,6 +1211,8 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		if (ownerMethod == null) return false;
 		// $result — всегда локальна в пределах метода (возвращаемое значение метода)
 		if ("result".equals(varName)) return true;
+		// Параметры и локальные имена метода не требуют повторного разбора OPTIONS.
+		if (ownerMethod.isVariableLocal(varName)) return true;
 		// Проверяем @OPTIONS locals для контекста (класса или MAIN)
 		int methodStart = ownerMethod.start;
 		if (ownerClass == null) {
@@ -1205,8 +1225,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 				}
 			}
 		}
-		// Проверяем [locals] или [varName] у метода
-		return ownerMethod.isVariableLocal(varName);
+		return false;
 	}
 
 	/**
@@ -1636,6 +1655,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					out.writeUTF(info.varPrefix != null ? info.varPrefix : "");
 					out.writeBoolean(info.isLocal);
 					out.writeBoolean(info.isAdditive);
+					out.writeBoolean(info.isConditional);
 					// Колонки таблицы
 					if (info.columns != null && !info.columns.isEmpty()) {
 						out.writeInt(info.columns.size());
@@ -1678,6 +1698,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 					String varPrefix = in.readUTF();
 					boolean isLocal = in.readBoolean();
 					boolean isAdditive = in.readBoolean();
+					boolean isConditional = in.readBoolean();
 					// Колонки таблицы
 					int colCount = in.readInt();
 					List<String> columns = null;
@@ -1717,6 +1738,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 							hashKeys,
 							hashSourceVars,
 							isAdditive,
+							isConditional,
 							receiverVarKey.isEmpty() ? null : receiverVarKey
 					));
 				}
@@ -1829,59 +1851,73 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 			@NotNull Map<String, List<VariableRecord>> variables,
 			@Nullable VirtualFile file
 	) {
-		List<P3VariableOccurrence> result = new ArrayList<>();
-		Set<VariableInfoKey> usedCompatibilityInfos = new HashSet<>();
-		for (P3ParserOperation operation : operations) {
-			CompatibilityInfo compatibilityInfo = findCompatibilityInfoForOperation(operation, variables);
-			if (compatibilityInfo != null) {
-				usedCompatibilityInfos.add(new VariableInfoKey(compatibilityInfo.varKey, compatibilityInfo.info.offset));
-			}
-			String varKey = occurrenceVarKey(operation, compatibilityInfo);
-			if (!(operation instanceof P3IteratorBindingOperation iteratorOperation)
-					|| !iteratorOperation.receiverSegments.isEmpty()) {
-				result.add(P3VariableOccurrence.fromOperation(
-						operation,
-						varKey,
-						compatibilityInfo != null ? compatibilityInfo.info : null,
-						file
-				));
-			}
-			if (operation instanceof P3IteratorBindingOperation iteratorOperation) {
-				P3VariableOccurrence keyBinding = P3VariableOccurrence.fromIteratorKeyBinding(iteratorOperation, file);
-				if (keyBinding != null) {
-					result.add(keyBinding);
-				}
-				P3VariableOccurrence valueBinding = P3VariableOccurrence.fromIteratorValueBinding(iteratorOperation, file);
-				if (valueBinding != null) {
-					result.add(valueBinding);
+		return new OccurrenceBuilder(variables, file).build(operations);
+	}
+
+	/** Переиспользует неизменяемые occurrences одного снимка при разных наборах iterator-ов. */
+	static final class OccurrenceBuilder {
+		private final @Nullable VirtualFile file;
+		private final Map<Integer, List<CompatibilityInfo>> compatibilityInfosByOffset = new HashMap<>();
+		private final List<CompatibilityInfo> compatibilityInfos = new ArrayList<>();
+		private final Map<P3ParserOperation, OperationOccurrences> operationOccurrences = new java.util.IdentityHashMap<>();
+		private final Map<CompatibilityInfo, P3VariableOccurrence> variableOccurrences = new java.util.IdentityHashMap<>();
+
+		OccurrenceBuilder(@NotNull Map<String, List<VariableRecord>> variables, @Nullable VirtualFile file) {
+			this.file = file;
+			for (Map.Entry<String, List<VariableRecord>> entry : variables.entrySet()) {
+				for (VariableRecord info : entry.getValue()) {
+					CompatibilityInfo compatibility = new CompatibilityInfo(entry.getKey(), info);
+					compatibilityInfos.add(compatibility);
+					compatibilityInfosByOffset.computeIfAbsent(info.offset, ignored -> new ArrayList<>()).add(compatibility);
 				}
 			}
 		}
-		for (Map.Entry<String, List<VariableRecord>> entry : variables.entrySet()) {
-			for (VariableRecord info : entry.getValue()) {
-				VariableInfoKey key = new VariableInfoKey(entry.getKey(), info.offset);
-				if (usedCompatibilityInfos.contains(key)) {
-					continue;
+
+		@NotNull List<P3VariableOccurrence> build(@NotNull List<P3ParserOperation> operations) {
+			List<P3VariableOccurrence> result = new ArrayList<>(Math.max(operations.size(), compatibilityInfos.size()));
+			Set<VariableInfoKey> usedCompatibilityInfos = new HashSet<>();
+			for (P3ParserOperation operation : operations) {
+				OperationOccurrences cached = operationOccurrences.computeIfAbsent(operation, this::buildOperationOccurrences);
+				if (cached.compatibilityKey() != null) usedCompatibilityInfos.add(cached.compatibilityKey());
+				result.addAll(cached.occurrences());
+			}
+			for (CompatibilityInfo compatibility : compatibilityInfos) {
+				if (usedCompatibilityInfos.contains(compatibility.key)) continue;
+				result.add(variableOccurrences.computeIfAbsent(compatibility, info ->
+						P3VariableOccurrence.fromVariableRecord(info.varKey, info.info, file)));
+			}
+			P3ImplicitBindingSemantics.ScopeIndex scopeIndex = P3ImplicitBindingSemantics.scopeIndex(operations);
+			for (int index = 0; index < result.size(); index++) {
+				P3VariableOccurrence occurrence = result.get(index);
+				P3IteratorBindingOperation binding = scopeIndex.find(occurrence.ownerClass,
+						occurrence.ownerMethod, occurrence.varKey, occurrence.bindingOffset);
+				if (binding != null && P3ImplicitBindingSemantics.isBindingMethodLocal(binding)) {
+					result.set(index, occurrence.withLocal(true));
 				}
-				result.add(P3VariableOccurrence.fromVariableRecord(entry.getKey(), info, file));
 			}
+			result.sort(java.util.Comparator.comparingInt(occurrence -> occurrence.offset));
+			return result;
 		}
-		P3ImplicitBindingSemantics.ScopeIndex scopeIndex =
-				P3ImplicitBindingSemantics.scopeIndex(operations);
-		for (int index = 0; index < result.size(); index++) {
-			P3VariableOccurrence occurrence = result.get(index);
-			P3IteratorBindingOperation binding = scopeIndex.find(
-					occurrence.ownerClass,
-					occurrence.ownerMethod,
-					occurrence.varKey,
-					occurrence.bindingOffset);
-			if (binding != null
-					&& P3ImplicitBindingSemantics.isBindingMethodLocal(binding)) {
-				result.set(index, occurrence.withLocal(true));
+
+		private @NotNull OperationOccurrences buildOperationOccurrences(@NotNull P3ParserOperation operation) {
+			CompatibilityInfo compatibility = findCompatibilityInfoForOperation(operation,
+					compatibilityInfosByOffset.getOrDefault(operation.startOffset, List.of()));
+			List<P3VariableOccurrence> result = new ArrayList<>(3);
+			if (!(operation instanceof P3IteratorBindingOperation iterator) || !iterator.receiverSegments.isEmpty()) {
+				result.add(P3VariableOccurrence.fromOperation(operation, occurrenceVarKey(operation, compatibility),
+						compatibility != null ? compatibility.info : null, file));
 			}
+			if (operation instanceof P3IteratorBindingOperation iterator) {
+				P3VariableOccurrence key = P3VariableOccurrence.fromIteratorKeyBinding(iterator, file);
+				if (key != null) result.add(key);
+				P3VariableOccurrence value = P3VariableOccurrence.fromIteratorValueBinding(iterator, file);
+				if (value != null) result.add(value);
+			}
+			return new OperationOccurrences(compatibility != null ? compatibility.key : null, List.copyOf(result));
 		}
-		result.sort(java.util.Comparator.comparingInt(occurrence -> occurrence.offset));
-		return result;
+	}
+
+	private record OperationOccurrences(@Nullable VariableInfoKey compatibilityKey, @NotNull List<P3VariableOccurrence> occurrences) {
 	}
 
 	public static List<P3VariableOccurrence> buildOccurrencesFromVariables(
@@ -1916,18 +1952,12 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 	private static @Nullable CompatibilityInfo findCompatibilityInfoForOperation(
 			@NotNull P3ParserOperation operation,
-			@NotNull Map<String, List<VariableRecord>> variables
+			@NotNull List<CompatibilityInfo> candidates
 	) {
 		CompatibilityInfo best = null;
-		for (Map.Entry<String, List<VariableRecord>> entry : variables.entrySet()) {
-			for (VariableRecord info : entry.getValue()) {
-				if (info.offset != operation.startOffset) {
-					continue;
-				}
-				CompatibilityInfo candidate = new CompatibilityInfo(entry.getKey(), info);
-				if (best == null || isBetterCompatibilityInfo(operation, candidate, best)) {
-					best = candidate;
-				}
+		for (CompatibilityInfo candidate : candidates) {
+			if (best == null || isBetterCompatibilityInfo(operation, candidate, best)) {
+				best = candidate;
 			}
 		}
 		return best;
@@ -1955,6 +1985,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 	private static final class CompatibilityInfo {
 		final @NotNull String varKey;
 		final @NotNull VariableRecord info;
+		final @NotNull VariableInfoKey key;
 
 		CompatibilityInfo(
 				@NotNull String varKey,
@@ -1962,6 +1993,7 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 		) {
 			this.varKey = varKey;
 			this.info = info;
+			this.key = new VariableInfoKey(varKey, info.offset);
 		}
 	}
 
@@ -1986,13 +2018,13 @@ public final class P3VariableFileIndex extends FileBasedIndexExtension<String, L
 
 		@Override
 		public int hashCode() {
-			return java.util.Objects.hash(varKey, offset);
+			return 31 * varKey.hashCode() + offset;
 		}
 	}
 
 	@Override
 	public int getVersion() {
-		return 59; // v59: системный ^for и типизированные iterator-binding пересобираются корректно
+		return 64; // v64: закрывающая кавычка в ^rem не растягивает комментарий
 	}
 
 	@Override

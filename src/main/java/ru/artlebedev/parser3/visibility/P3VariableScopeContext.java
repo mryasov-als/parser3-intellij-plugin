@@ -34,6 +34,28 @@ public final class P3VariableScopeContext {
 	private final @NotNull Map<VirtualFile, Boolean> inheritedMainLocalsFallbackCache = new HashMap<>();
 	private final @NotNull Map<VirtualFile, Integer> sourceMaxOffsetMap;
 
+	/** Контекст точечного запроса текущего файла без вычисления внешней видимости. */
+	public static @NotNull P3VariableScopeContext forCurrentFileOnly(
+			@NotNull Project project, @NotNull VirtualFile currentFile, int cursorOffset
+	) {
+		return new P3VariableScopeContext(project, currentFile, cursorOffset);
+	}
+
+	private P3VariableScopeContext(@NotNull Project project, @NotNull VirtualFile currentFile, int cursorOffset) {
+		this.scopeContext = null;
+		this.project = project;
+		this.currentFile = currentFile;
+		this.cursorOffset = cursorOffset;
+		this.allMethodsMode = Parser3ProjectSettings.getInstance(project).getMethodCompletionMode()
+				== Parser3ProjectSettings.MethodCompletionMode.ALL_METHODS;
+		this.searchFiles = List.of(currentFile);
+		this.useOffsetMap = Map.of();
+		this.positionallyVisibleFiles = Set.of(currentFile);
+		this.explicitVariableUseOffsetFiles = Set.of();
+		this.inheritedMainLocalsMap = Map.of(currentFile, false);
+		this.sourceMaxOffsetMap = Map.of();
+	}
+
 	public P3VariableScopeContext(
 			@NotNull Project project,
 			@NotNull VirtualFile currentFile,

@@ -16,6 +16,7 @@ import ru.artlebedev.parser3.index.P3SegmentAccessKind;
 import ru.artlebedev.parser3.index.P3VariableAccessExpression;
 import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.lexer.Parser3LexerCore;
+import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 import ru.artlebedev.parser3.utils.Parser3VariableTailUtils;
 
 /**
@@ -24,12 +25,112 @@ import ru.artlebedev.parser3.utils.Parser3VariableTailUtils;
 public final class P3CompletionUtils {
 
 	private P3CompletionUtils() {}
+	private static final int MAX_HTML_CSS_AUTO_POPUP_LOOKBACK = 65536;
 
 	private static final String[] SQL_KEYWORDS = {
 			"SELECT", "FROM", "WHERE", "AND", "OR", "ORDER", "GROUP", "BY", "HAVING", "LIMIT",
 			"JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "IN", "IS", "NOT", "NULL",
 			"AS", "INSERT", "UPDATE", "DELETE", "VALUES", "SET"
 	};
+
+	public static boolean isHtmlAutoPopupContext(@NotNull CharSequence text, int offset) {
+		return isFirstHtmlIdentifierCharacter(text, offset) && isInsideHtmlTag(text, offset);
+	}
+
+	public static boolean isHtmlAutoPopupPrefixContext(@NotNull CharSequence text, int offset) {
+		return hasLetterBeforeOffset(text, offset) && isInsideHtmlTag(text, offset);
+	}
+
+	public static boolean isCssAutoPopupContext(@NotNull CharSequence text, int offset) {
+		return isFirstCssIdentifierCharacter(text, offset) && isInsideStyleBlock(text, offset);
+	}
+
+	public static boolean isCssAutoPopupPrefixContext(@NotNull CharSequence text, int offset) {
+		return hasLetterBeforeOffset(text, offset);
+	}
+
+	public static boolean isFirstCssIdentifierCharacter(@NotNull CharSequence text, int offset) {
+		int typedOffset = offset - 1;
+		if (typedOffset < 0 || typedOffset >= text.length()
+				|| !Character.isLetter(text.charAt(typedOffset))) {
+			return false;
+		}
+		if (typedOffset == 0) {
+			return true;
+		}
+		char previous = text.charAt(typedOffset - 1);
+		return !Character.isLetterOrDigit(previous) && previous != '_' && previous != '-';
+	}
+
+	private static boolean isFirstHtmlIdentifierCharacter(@NotNull CharSequence text, int offset) {
+		int typedOffset = offset - 1;
+		if (!hasLetterBeforeOffset(text, offset)) {
+			return false;
+		}
+		return typedOffset == 0 || !isHtmlTagNameCharacter(text.charAt(typedOffset - 1));
+	}
+
+	private static boolean hasLetterBeforeOffset(@NotNull CharSequence text, int offset) {
+		int typedOffset = offset - 1;
+		return typedOffset >= 0 && typedOffset < text.length()
+				&& Character.isLetter(text.charAt(typedOffset));
+	}
+
+	private static boolean isInsideHtmlTag(@NotNull CharSequence text, int offset) {
+		int start = Math.max(0, offset - MAX_HTML_CSS_AUTO_POPUP_LOOKBACK);
+		char quote = 0;
+		for (int i = Math.min(offset - 2, text.length() - 1); i >= start; i--) {
+			char c = text.charAt(i);
+			if (quote != 0) {
+				if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) {
+					quote = 0;
+				}
+			} else if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (c == '>') {
+				return false;
+			} else if (c == '<') {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isHtmlTagNameCharacter(char c) {
+		return Character.isLetterOrDigit(c) || c == '-' || c == ':';
+	}
+
+	private static boolean isInsideStyleBlock(@NotNull CharSequence text, int offset) {
+		int start = Math.max(0, offset - MAX_HTML_CSS_AUTO_POPUP_LOOKBACK);
+		for (int i = Math.min(offset - 1, text.length() - 1); i >= start; i--) {
+			if (text.charAt(i) != '<') {
+				continue;
+			}
+			if (regionMatchesIgnoreCase(text, i, "</style")) {
+				return false;
+			}
+			if (regionMatchesIgnoreCase(text, i, "<style")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean regionMatchesIgnoreCase(
+			@NotNull CharSequence text,
+			int offset,
+			@NotNull String expected
+	) {
+		if (offset < 0 || offset + expected.length() > text.length()) {
+			return false;
+		}
+		for (int i = 0; i < expected.length(); i++) {
+			if (Character.toLowerCase(text.charAt(offset + i)) != expected.charAt(i)) {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	public static boolean isSqlKeywordAutoPopupContext(@NotNull CharSequence text, int offset) {
 		return isInsideSqlInjectionCallBody(text, offset)
@@ -216,7 +317,8 @@ public final class P3CompletionUtils {
 		if (start > 0 && text.charAt(start - 1) == '^') return false;
 
 		String receiver = text.subSequence(start + 1, receiverEnd).toString();
-		if (receiver.isEmpty()) return false;
+		// $. начинает inline hash: тот же триггер нужен до ввода первого символа ключа.
+		if (receiver.isEmpty()) return true;
 		if (receiver.contains("IntellijIdeaRulezzz")) return false;
 		if (receiver.endsWith(".")) return false;
 
@@ -282,10 +384,11 @@ public final class P3CompletionUtils {
 	}
 
 	/**
-	 * Проверяет получатель встроенного класса перед вставкой двоеточия:
-	 * $form, ${form и ^form.
+	 * Проверяет статический receiver перед вставкой двоеточия.
+	 * Для `$Class` достаточно синтаксического контекста; `^Class` остаётся ограничен встроенными свойствами,
+	 * потому что пользовательские методы обрабатывает отдельный method completion.
 	 */
-	public static boolean shouldScheduleBuiltinStaticPropertyAutoPopupBeforeInsert(
+	public static boolean shouldScheduleStaticPropertyAutoPopupBeforeInsert(
 			@NotNull CharSequence text,
 			int offset,
 			char typedChar
@@ -296,7 +399,43 @@ public final class P3CompletionUtils {
 		while (classStart > 0 && isVarIdentChar(text.charAt(classStart - 1))) {
 			classStart--;
 		}
+		if (isDollarStaticPropertyReceiver(text, classStart, safeOffset)) {
+			return true;
+		}
 		return isBuiltinStaticPropertyReceiver(text, classStart, safeOffset);
+	}
+
+	public static boolean isDollarStaticPropertyPrefixCompletionContext(
+			@NotNull CharSequence text,
+			int offset
+	) {
+		int safeOffset = Math.max(0, Math.min(offset, text.length()));
+		int propertyStart = safeOffset;
+		while (propertyStart > 0 && isVarIdentChar(text.charAt(propertyStart - 1))) {
+			propertyStart--;
+		}
+		if (propertyStart <= 0 || text.charAt(propertyStart - 1) != ':') return false;
+
+		int classEnd = propertyStart - 1;
+		int classStart = classEnd;
+		while (classStart > 0 && isVarIdentChar(text.charAt(classStart - 1))) {
+			classStart--;
+		}
+		return isDollarStaticPropertyReceiver(text, classStart, classEnd);
+	}
+
+	private static boolean isDollarStaticPropertyReceiver(
+			@NotNull CharSequence text,
+			int classStart,
+			int classEnd
+	) {
+		if (classStart >= classEnd || classStart <= 0) return false;
+		int receiverStart = classStart - 1;
+		char receiverChar = text.charAt(receiverStart);
+		return receiverChar == '$'
+				|| receiverChar == '{'
+				&& receiverStart > 0
+				&& text.charAt(receiverStart - 1) == '$';
 	}
 
 	/**
@@ -446,7 +585,8 @@ public final class P3CompletionUtils {
 		if (receiver.startsWith("{")) {
 			receiver = receiver.substring(1);
 		}
-		if (receiver.isEmpty() || receiver.contains("IntellijIdeaRulezzz")) return false;
+		if (receiver.isEmpty()) return true;
+		if (receiver.contains("IntellijIdeaRulezzz")) return false;
 		return isValidDollarVariableReceiver(receiver);
 	}
 
@@ -523,8 +663,19 @@ public final class P3CompletionUtils {
 		}
 		if (normalized.isEmpty()) return false;
 		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(normalized);
+		if (expression.hasStaticReceiver()
+				&& !isValidStaticReceiverName(expression.staticReceiverName)) {
+			return false;
+		}
 		for (int index = 0; index < expression.segments.size(); index++) {
 			String segment = expression.segments.get(index);
+			if (index == 0 && expression.hasStaticReceiver()) {
+				int colonOffset = segment.indexOf(':');
+				if (colonOffset <= 0 || colonOffset >= segment.length() - 1) {
+					return false;
+				}
+				segment = segment.substring(colonOffset + 1);
+			}
 			P3SegmentAccessKind kind = expression.segmentAccessKinds.get(index);
 			if (segment.isEmpty() || "*".equals(segment) || kind == P3SegmentAccessKind.DYNAMIC_KEY) {
 				return false;
@@ -533,6 +684,19 @@ public final class P3CompletionUtils {
 				if (!isVarIdentChar(segment.charAt(i))) {
 					return false;
 				}
+			}
+		}
+		return true;
+	}
+
+	private static boolean isValidStaticReceiverName(@Nullable String className) {
+		if (className == null || className.isEmpty()
+				|| !Parser3IdentifierUtils.isIdentifierStart(className.charAt(0))) {
+			return false;
+		}
+		for (int i = 1; i < className.length(); i++) {
+			if (!Parser3IdentifierUtils.isIdentifierChar(className.charAt(i))) {
+				return false;
 			}
 		}
 		return true;
@@ -820,6 +984,9 @@ public final class P3CompletionUtils {
 	 * после ^, $, точки, ${...}, @ в начале строки или []-аргумента.
 	 */
 	public static boolean isParser3AutoPopupPrefixContext(@NotNull CharSequence text, int offset) {
+		if (isDirectiveDeclarationPrefixContext(text, offset)) {
+			return true;
+		}
 		int safeOffset = Math.max(0, Math.min(offset, text.length()));
 		int i = safeOffset - 1;
 		while (i >= 0) {
@@ -844,6 +1011,29 @@ public final class P3CompletionUtils {
 			return false;
 		}
 		return false;
+	}
+
+	public static boolean isDirectiveDeclarationPrefixContext(@NotNull CharSequence text, int offset) {
+		int i = Math.max(0, Math.min(offset, text.length())) - 1;
+		while (i >= 0 && Parser3IdentifierUtils.isVariableIdentifierChar(text.charAt(i))) {
+			i--;
+		}
+		if (i < 0 || text.charAt(i) != '@') {
+			return false;
+		}
+		return i == 0 || text.charAt(i - 1) == '\n' || text.charAt(i - 1) == '\r';
+	}
+
+	public static boolean shouldScheduleDirectiveDeclarationAutoPopupBeforeInsert(
+			@NotNull CharSequence text,
+			int offset,
+			char typedChar
+	) {
+		if (Character.isLetter(typedChar)
+				|| (!Character.isDigit(typedChar) && typedChar != '_' && typedChar != '-')) {
+			return false;
+		}
+		return isDirectiveDeclarationPrefixContext(text, offset);
 	}
 
 	/**

@@ -25,6 +25,9 @@ public final class P3VariableAccessExpression {
 	public final @NotNull String leaf;
 	public final @NotNull String lookupName;
 	public final @Nullable String parentChain;
+	public final @Nullable String staticReceiverName;
+	public final int lookupStartOffset;
+	public final int lookupEndOffset;
 
 	private P3VariableAccessExpression(
 			@NotNull String text,
@@ -38,7 +41,10 @@ public final class P3VariableAccessExpression {
 			@NotNull String root,
 			@NotNull String leaf,
 			@NotNull String lookupName,
-			@Nullable String parentChain
+			@Nullable String parentChain,
+			@Nullable String staticReceiverName,
+			int lookupStartOffset,
+			int lookupEndOffset
 	) {
 		this.text = text;
 		this.syntacticSource = syntacticSource;
@@ -52,6 +58,9 @@ public final class P3VariableAccessExpression {
 		this.leaf = leaf;
 		this.lookupName = lookupName;
 		this.parentChain = parentChain;
+		this.staticReceiverName = staticReceiverName;
+		this.lookupStartOffset = lookupStartOffset;
+		this.lookupEndOffset = lookupEndOffset;
 	}
 
 	public static @NotNull P3VariableAccessExpression parse(@NotNull String chain) {
@@ -71,6 +80,13 @@ public final class P3VariableAccessExpression {
 		String lookupName = lookupName(leaf);
 		int lastDot = Parser3ChainUtils.findLastTopLevelDot(chain);
 		String parentChain = lastDot > 0 ? chain.substring(0, lastDot) : null;
+		StaticRoot staticRoot = staticRoot(root, normalized.offsets, normalized.endOffsets);
+		int lookupStartOffset = staticRoot != null
+				? staticRoot.propertyStartOffset
+				: normalized.offsets.get(normalized.offsets.size() - 1);
+		int lookupEndOffset = staticRoot != null
+				? staticRoot.propertyEndOffset
+				: normalized.endOffsets.get(normalized.endOffsets.size() - 1);
 		return new P3VariableAccessExpression(
 				chain,
 				chain,
@@ -83,7 +99,46 @@ public final class P3VariableAccessExpression {
 				root,
 				leaf,
 				lookupName,
-				parentChain
+				parentChain,
+				staticRoot != null ? staticRoot.receiverName : null,
+				lookupStartOffset,
+				lookupEndOffset
+		);
+	}
+
+	/**
+	 * Возвращает true только для статического поля пользовательского или встроенного класса.
+	 * Специальные области MAIN/BASE остаются обычными Parser3 root-переменными.
+	 */
+	public boolean hasStaticReceiver() {
+		return staticReceiverName != null;
+	}
+
+	public boolean isStaticPropertyOffset(int absoluteOffset) {
+		return hasStaticReceiver()
+				&& absoluteOffset >= lookupStartOffset
+				&& absoluteOffset < lookupEndOffset;
+	}
+
+	private static @Nullable StaticRoot staticRoot(
+			@NotNull String root,
+			@NotNull List<Integer> offsets,
+			@NotNull List<Integer> endOffsets
+	) {
+		if (offsets.isEmpty() || endOffsets.isEmpty()
+				|| root.startsWith("MAIN:") || root.startsWith("BASE:")) {
+			return null;
+		}
+		int colon = root.indexOf(':');
+		if (colon <= 0 || colon >= root.length() - 1
+				|| root.charAt(colon + 1) == ':') {
+			return null;
+		}
+		int rootOffset = offsets.get(0);
+		return new StaticRoot(
+				root.substring(0, colon),
+				rootOffset + colon + 1,
+				endOffsets.get(0)
 		);
 	}
 
@@ -254,6 +309,13 @@ public final class P3VariableAccessExpression {
 		@NotNull ParsedSegment withKind(@NotNull P3SegmentAccessKind newKind) {
 			return new ParsedSegment(segment, offset, endOffset, newKind, source);
 		}
+	}
+
+	private record StaticRoot(
+			@NotNull String receiverName,
+			int propertyStartOffset,
+			int propertyEndOffset
+	) {
 	}
 
 	private static final class ParsedSegments {

@@ -651,7 +651,8 @@ public final class P3VariableUsageService {
 								rootStart,
 								rootEnd,
 								operation.kind,
-								operation.lookupMode
+								operation.lookupMode,
+								operation.expression.startsWith("^") ? operation.expression : operation.root
 						)
 				);
 			}
@@ -2025,6 +2026,7 @@ public final class P3VariableUsageService {
 		private final int endOffset;
 		private final @NotNull P3OperationFileIndex.OperationKind operationKind;
 		private final @NotNull P3LookupMode lookupMode;
+		private final @Nullable String rootUsageText;
 
 		public VariableUsage(
 				@NotNull VirtualFile file,
@@ -2033,11 +2035,23 @@ public final class P3VariableUsageService {
 				@NotNull P3OperationFileIndex.OperationKind operationKind,
 				@NotNull P3LookupMode lookupMode
 		) {
+			this(file, startOffset, endOffset, operationKind, lookupMode, null);
+		}
+
+		private VariableUsage(
+				@NotNull VirtualFile file,
+				int startOffset,
+				int endOffset,
+				@NotNull P3OperationFileIndex.OperationKind operationKind,
+				@NotNull P3LookupMode lookupMode,
+				@Nullable String rootUsageText
+		) {
 			this.file = file;
 			this.startOffset = startOffset;
 			this.endOffset = endOffset;
 			this.operationKind = operationKind;
 			this.lookupMode = lookupMode;
+			this.rootUsageText = rootUsageText;
 		}
 
 		public @NotNull VirtualFile getFile() {
@@ -2058,6 +2072,13 @@ public final class P3VariableUsageService {
 
 		public @NotNull P3LookupMode getLookupMode() {
 			return lookupMode;
+		}
+
+		/**
+		 * Имя корневой переменной или полное имя вызова через неё. Для ключей хеша не задано.
+		 */
+		public @Nullable String getRootUsageText() {
+			return rootUsageText;
 		}
 	}
 

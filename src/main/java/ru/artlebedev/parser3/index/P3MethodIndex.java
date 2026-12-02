@@ -15,7 +15,6 @@ import ru.artlebedev.parser3.model.P3MethodParameter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 /**
@@ -250,42 +249,19 @@ public final class P3MethodIndex {
 	}
 
 	/**
-	 * Проверяет наличие MAIN-метода одним scoped index query. Это сохраняет
-	 * точную область файлов и не запускает getFileData отдельно для каждого файла.
+	 * Проверяет заголовки MAIN-методов из общего структурного кеша.
+	 * Вопрос о наличии метода не требует индексации возвращаемых значений всего файла.
 	 */
 	public boolean hasTopLevelMethodInFiles(
 			@NotNull String name,
 			@NotNull List<VirtualFile> visibleFiles
 	) {
-		if (visibleFiles.isEmpty()) return false;
-		P3CompletionSymbolCache symbolCache =
-				project.getServiceIfCreated(P3CompletionSymbolCache.class);
-		List<P3CompletionSymbolCache.MethodDescriptor> cached = symbolCache == null
-				? null
-				: symbolCache.getReadyMethodDeclarations(name, visibleFiles);
-		if (cached != null) {
-			for (P3CompletionSymbolCache.MethodDescriptor descriptor : cached) {
-				if (isTopLevelMethod(descriptor.info)) return true;
-			}
+		var snapshots = ru.artlebedev.parser3.visibility.P3ScopeSnapshotCache.getInstance(project);
+		for (VirtualFile file : visibleFiles) {
+			if (file.isValid() && ru.artlebedev.parser3.utils.Parser3FileUtils.isParser3File(file)
+					&& snapshots.getTopLevelMethodNames(file).contains(name)) return true;
 		}
-		AtomicBoolean found = new AtomicBoolean();
-		P3CompletionPerfLog.recordIndexAccess(
-				"processValuesAutouse", "parser3.methods");
-		FileBasedIndex.getInstance().processValues(
-				P3MethodFileIndex.NAME,
-				name,
-				null,
-				(file, infos) -> {
-					for (P3MethodFileIndex.MethodInfo info : infos) {
-						if (isTopLevelMethod(info)) {
-							found.set(true);
-							return false;
-						}
-					}
-					return true;
-				},
-				GlobalSearchScope.filesScope(project, visibleFiles));
-		return found.get();
+		return false;
 	}
 
 	private static boolean isTopLevelMethod(

@@ -12,12 +12,15 @@ import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.icons.Parser3Icons;
+import ru.artlebedev.parser3.index.P3HashEntry;
+import ru.artlebedev.parser3.index.P3MethodCallFileIndex;
 import ru.artlebedev.parser3.index.P3ResolveResult;
 import ru.artlebedev.parser3.index.P3ResolverContext;
 import ru.artlebedev.parser3.index.P3ResolvedElement;
 import ru.artlebedev.parser3.index.P3ResolvedShape;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
+import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 import ru.artlebedev.parser3.settings.Parser3PseudoHashCompletionService;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.utils.Parser3ChainUtils;
@@ -108,7 +111,7 @@ public final class P3PseudoHashCompletionRegistry {
 					+ " file=" + currentFile.getName()
 					+ " resolved=" + (scope != null));
 		}
-		if (scope == null) {
+		if (scope == null && rawScope == null) {
 			if (DEBUG) {
 				System.out.println("[P3PseudoHashCompletion] scope not found at offset=" + cursorOffset);
 			}
@@ -121,13 +124,19 @@ public final class P3PseudoHashCompletionRegistry {
 			return false;
 		}
 
-		List<String> fullPath = new ArrayList<>(scope.path);
+		List<String> fullPath = new ArrayList<>(rawScope.path);
 		if (varCtx.varKey != null && !varCtx.varKey.isEmpty()) {
 			fullPath.addAll(splitPath(varCtx.varKey));
 		}
 
 		long paramsStart = DEBUG_PERF ? System.currentTimeMillis() : 0;
-		List<ParamSpec> params = getParams(project, scope.className, scope.callableKind, scope.callableName, scope.targetType, fullPath);
+		List<ParamSpec> params = scope != null
+				? getParams(project, scope.className, scope.callableKind, scope.callableName, scope.targetType, fullPath)
+				: List.of();
+		if (params.isEmpty()) {
+			params = getMethodArgumentParams(project, currentFile, rawScope, fullPath);
+		}
+		if (scope == null) scope = rawScope;
 		if (DEBUG_PERF) {
 			System.out.println("[P3PseudoHashCompletion.PERF] addCompletions getParams: "
 					+ (System.currentTimeMillis() - paramsStart) + "ms"
@@ -400,6 +409,35 @@ public final class P3PseudoHashCompletionRegistry {
 		return !values.isEmpty();
 	}
 
+	private static @NotNull List<ParamSpec> getMethodArgumentParams(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			@NotNull ScopeContext scope,
+			@NotNull List<String> path
+	) {
+		if (scope.callInfo == null || scope.className != null && Parser3BuiltinMethods.isBuiltinClass(scope.className)) return List.of();
+		Map<String, P3HashEntry> keys = P3VariableIndex.getInstance(project).resolveMethodArgumentReadContract(
+				scope.callableName, scope.callInfo, scope.argumentIndex, currentFile);
+		for (String segment : path) {
+			P3HashEntry entry = keys != null ? keys.get(segment) : null;
+			keys = entry != null ? entry.nestedKeys : null;
+		}
+		return paramsFromHashKeys(keys);
+	}
+
+	private static @NotNull List<ParamSpec> paramsFromHashKeys(@Nullable Map<String, P3HashEntry> keys) {
+		if (keys == null || keys.isEmpty()) return List.of();
+		List<ParamSpec> result = new ArrayList<>(keys.size());
+		for (Map.Entry<String, P3HashEntry> key : keys.entrySet()) {
+			// Wildcard описывает неизвестное runtime-имя, а не буквальный ключ для вставки.
+			if ("*".equals(key.getKey())) continue;
+			P3HashEntry entry = key.getValue();
+			result.add(new ParamSpec(key.getKey(), "[]", entry.description,
+					paramsFromHashKeys(entry.nestedKeys), List.of()));
+		}
+		return result;
+	}
+
 	private static @NotNull String buildTextWithTypedChar(@NotNull String editorText, int cursorOffset, char typeChar) {
 		int safeOffset = Math.max(0, Math.min(cursorOffset, editorText.length()));
 		return editorText.substring(0, safeOffset) + typeChar + editorText.substring(safeOffset);
@@ -420,6 +458,11 @@ public final class P3PseudoHashCompletionRegistry {
 		}
 
 		if (scope.receiverVarKey == null || scope.receiverVarKey.isBlank()) {
+			return null;
+		}
+
+		if (!getRegistryData(project).callableKeys.contains(
+				key(ANY_CLASS, scope.callableKind, scope.callableName, scope.targetType))) {
 			return null;
 		}
 
@@ -852,7 +895,9 @@ public final class P3PseudoHashCompletionRegistry {
 							closed.receiverVarKey,
 							closed.callableKind,
 							closed.callableName,
-							closed.groupIndex + 1
+							closed.groupIndex + 1,
+							closed.argumentBase + closed.semicolonCount + 1,
+							closed.callInfo
 					);
 				} else if (closed != null && closed.type != ItemType.GENERIC) {
 					pendingCallSegment = null;
@@ -870,16 +915,15 @@ public final class P3PseudoHashCompletionRegistry {
 				continue;
 			}
 			TargetType targetType = resolveTargetType(item);
-			if (targetType == TargetType.UNSUPPORTED) {
-				continue;
-			}
 			return new ScopeContext(
 					item.className,
 					item.receiverVarKey,
 					item.callableKind,
 					item.callableName,
 					targetType,
-					collectPath(items, i)
+					collectPath(items, i),
+					item.callInfo,
+					item.argumentBase + item.semicolonCount
 			);
 		}
 		return null;
@@ -1008,7 +1052,16 @@ public final class P3PseudoHashCompletionRegistry {
 			return null;
 		}
 
-		return new ParsedCall(className, receiverVarKey, callableKind, callableName, i, text.charAt(i));
+		P3MethodCallFileIndex.CallType callType = switch (callableKind) {
+			case STATIC_METHOD -> "MAIN".equals(className) ? P3MethodCallFileIndex.CallType.MAIN
+					: "BASE".equals(className) ? P3MethodCallFileIndex.CallType.BASE : P3MethodCallFileIndex.CallType.CLASS_STATIC;
+			case CONSTRUCTOR -> "BASE".equals(className) ? P3MethodCallFileIndex.CallType.BASE : P3MethodCallFileIndex.CallType.CLASS_CONSTRUCTOR;
+			case DYNAMIC_METHOD -> "self".equals(receiverVarKey) ? P3MethodCallFileIndex.CallType.SELF : P3MethodCallFileIndex.CallType.OBJECT;
+			default -> P3MethodCallFileIndex.CallType.SIMPLE;
+		};
+		P3MethodCallFileIndex.MethodCallInfo callInfo = new P3MethodCallFileIndex.MethodCallInfo(caretPos,
+				callType, className, null, receiverVarKey, P3MethodCallFileIndex.BracketType.fromChar(text.charAt(i)), false);
+		return new ParsedCall(className, receiverVarKey, callableKind, callableName, i, text.charAt(i), callInfo);
 	}
 
 	private static @Nullable ParsedPseudo parsePseudo(@NotNull CharSequence text, int dollarPos, int limit) {
@@ -1551,7 +1604,10 @@ public final class P3PseudoHashCompletionRegistry {
 		final @Nullable CallableKind callableKind;
 		final @Nullable String callableName;
 		final @Nullable String pseudoName;
+		// Нумерация JSON-конфига не совпадает со сквозным ordinal параметров метода.
 		final int groupIndex;
+		final int argumentBase;
+		final @Nullable P3MethodCallFileIndex.MethodCallInfo callInfo;
 		int semicolonCount;
 
 		private ScopeItem(
@@ -1564,7 +1620,9 @@ public final class P3PseudoHashCompletionRegistry {
 				@Nullable CallableKind callableKind,
 				@Nullable String callableName,
 				@Nullable String pseudoName,
-				int groupIndex
+				int groupIndex,
+				int argumentBase,
+				@Nullable P3MethodCallFileIndex.MethodCallInfo callInfo
 		) {
 			this.type = type;
 			this.openBracket = openBracket;
@@ -1576,6 +1634,8 @@ public final class P3PseudoHashCompletionRegistry {
 			this.callableName = callableName;
 			this.pseudoName = pseudoName;
 			this.groupIndex = groupIndex;
+			this.argumentBase = argumentBase;
+			this.callInfo = callInfo;
 		}
 
 		static @NotNull ScopeItem callSegment(@NotNull ParsedCall call, int groupIndex) {
@@ -1589,7 +1649,9 @@ public final class P3PseudoHashCompletionRegistry {
 					call.callableKind,
 					call.callableName,
 					null,
-					groupIndex
+					groupIndex,
+					0,
+					call.callInfo
 			);
 		}
 
@@ -1604,12 +1666,14 @@ public final class P3PseudoHashCompletionRegistry {
 					pendingCallSegment.callableKind,
 					pendingCallSegment.callableName,
 					null,
-					pendingCallSegment.groupIndex
+					pendingCallSegment.groupIndex,
+					pendingCallSegment.argumentBase,
+					pendingCallSegment.callInfo
 			);
 		}
 
 		static @NotNull ScopeItem pseudo(@NotNull ParsedPseudo pseudo) {
-			return new ScopeItem(ItemType.PSEUDO, pseudo.openBracket, pseudo.openBracketChar, getCloseBracket(pseudo.openBracketChar), null, null, null, null, pseudo.name, -1);
+			return new ScopeItem(ItemType.PSEUDO, pseudo.openBracket, pseudo.openBracketChar, getCloseBracket(pseudo.openBracketChar), null, null, null, null, pseudo.name, -1, -1, null);
 		}
 
 		static @NotNull ScopeItem builtinProperty(@NotNull ParsedBuiltinProperty property) {
@@ -1623,12 +1687,14 @@ public final class P3PseudoHashCompletionRegistry {
 					CallableKind.BUILTIN_PROPERTY,
 					property.propertyName,
 					null,
-					0
+					0,
+					0,
+					null
 			);
 		}
 
 		static @NotNull ScopeItem generic(int openBracket, char openBracketChar) {
-			return new ScopeItem(ItemType.GENERIC, openBracket, openBracketChar, getCloseBracket(openBracketChar), null, null, null, null, null, -1);
+			return new ScopeItem(ItemType.GENERIC, openBracket, openBracketChar, getCloseBracket(openBracketChar), null, null, null, null, null, -1, -1, null);
 		}
 	}
 
@@ -1639,6 +1705,7 @@ public final class P3PseudoHashCompletionRegistry {
 		final @NotNull String callableName;
 		final int openBracket;
 		final char openBracketChar;
+		final @NotNull P3MethodCallFileIndex.MethodCallInfo callInfo;
 
 		ParsedCall(
 				@Nullable String className,
@@ -1646,7 +1713,8 @@ public final class P3PseudoHashCompletionRegistry {
 				@NotNull CallableKind callableKind,
 				@NotNull String callableName,
 				int openBracket,
-				char openBracketChar
+				char openBracketChar,
+				@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo
 		) {
 			this.className = className;
 			this.receiverVarKey = receiverVarKey;
@@ -1654,6 +1722,7 @@ public final class P3PseudoHashCompletionRegistry {
 			this.callableName = callableName;
 			this.openBracket = openBracket;
 			this.openBracketChar = openBracketChar;
+			this.callInfo = callInfo;
 		}
 	}
 
@@ -1695,6 +1764,8 @@ public final class P3PseudoHashCompletionRegistry {
 		final @NotNull String callableName;
 		final @NotNull TargetType targetType;
 		final @NotNull List<String> path;
+		final @Nullable P3MethodCallFileIndex.MethodCallInfo callInfo;
+		final int argumentIndex;
 
 		ScopeContext(
 				@Nullable String className,
@@ -1702,7 +1773,9 @@ public final class P3PseudoHashCompletionRegistry {
 				@NotNull CallableKind callableKind,
 				@NotNull String callableName,
 				@NotNull TargetType targetType,
-				@NotNull List<String> path
+				@NotNull List<String> path,
+				@Nullable P3MethodCallFileIndex.MethodCallInfo callInfo,
+				int argumentIndex
 		) {
 			this.className = className;
 			this.receiverVarKey = receiverVarKey;
@@ -1710,17 +1783,19 @@ public final class P3PseudoHashCompletionRegistry {
 			this.callableName = callableName;
 			this.targetType = targetType;
 			this.path = path;
+			this.callInfo = callInfo;
+			this.argumentIndex = argumentIndex;
 		}
 
 		@NotNull ScopeContext withResolvedClassName(@NotNull String resolvedClassName) {
-			return new ScopeContext(resolvedClassName, receiverVarKey, callableKind, callableName, targetType, path);
+			return new ScopeContext(resolvedClassName, receiverVarKey, callableKind, callableName, targetType, path, callInfo, argumentIndex);
 		}
 
 		@NotNull String getPresentableTarget() {
 			return switch (callableKind) {
 				case STATIC_METHOD -> className + ":" + callableName;
 				case CONSTRUCTOR -> className + "::" + callableName;
-				case DYNAMIC_METHOD -> className + "." + callableName;
+				case DYNAMIC_METHOD -> (className != null ? className : receiverVarKey) + "." + callableName;
 				case OPERATOR -> callableName;
 				case BUILTIN_PROPERTY -> "$" + className + ":" + callableName;
 			};
@@ -1729,9 +1804,15 @@ public final class P3PseudoHashCompletionRegistry {
 
 	private static final class RegistryData {
 		final @NotNull Map<String, MethodSpec> methodsByKey;
+		final @NotNull Set<String> callableKeys;
 
 		RegistryData(@NotNull Map<String, MethodSpec> methodsByKey) {
 			this.methodsByKey = methodsByKey;
+			Set<String> keys = new LinkedHashSet<>();
+			for (MethodSpec method : methodsByKey.values()) {
+				keys.add(key(ANY_CLASS, method.callableKind, method.callableName, method.targetType));
+			}
+			this.callableKeys = Set.copyOf(keys);
 		}
 	}
 
@@ -1785,19 +1866,25 @@ public final class P3PseudoHashCompletionRegistry {
 		final @NotNull CallableKind callableKind;
 		final @NotNull String callableName;
 		final int groupIndex;
+		final int argumentBase;
+		final @Nullable P3MethodCallFileIndex.MethodCallInfo callInfo;
 
 		PendingCallSegment(
 				@Nullable String className,
 				@Nullable String receiverVarKey,
 				@NotNull CallableKind callableKind,
 				@NotNull String callableName,
-				int groupIndex
+				int groupIndex,
+				int argumentBase,
+				@Nullable P3MethodCallFileIndex.MethodCallInfo callInfo
 		) {
 			this.className = className;
 			this.receiverVarKey = receiverVarKey;
 			this.callableKind = callableKind;
 			this.callableName = callableName;
 			this.groupIndex = groupIndex;
+			this.argumentBase = argumentBase;
+			this.callInfo = callInfo;
 		}
 	}
 

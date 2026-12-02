@@ -12,20 +12,31 @@ import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.project.DumbService;
+import com.intellij.openapi.roots.ModuleRootManager;
+import com.intellij.openapi.roots.ProjectFileIndex;
+import com.intellij.openapi.vfs.VfsUtil;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiDocumentManager;
 import com.intellij.testFramework.IndexingTestUtil;
+import com.intellij.testFramework.PsiTestUtil;
 import com.intellij.testFramework.TestModeFlags;
+import com.intellij.util.indexing.FileBasedIndex;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.completion.P3VariableMethodCompletionContributor;
 import ru.artlebedev.parser3.index.P3CompletionSymbolCache;
 import ru.artlebedev.parser3.index.P3ResolvedElement;
+import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.index.P3VariableIndex;
+import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
+import ru.artlebedev.parser3.visibility.P3AutoChainService;
 import ru.artlebedev.parser3.visibility.P3EffectiveScopeService;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
+import ru.artlebedev.parser3.visibility.P3VisibilityService;
+import ru.artlebedev.parser3.utils.Parser3FileUtils;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,6 +44,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class x24_RootVariableCompletionCacheParityTest extends Parser3TestCase {
 
@@ -459,6 +471,337 @@ public final class x24_RootVariableCompletionCacheParityTest extends Parser3Test
 		assertEquals(items.get(0), lookup.getCurrentItem());
 	}
 
+	public void testMethodParameterCallSiteHashAutoPopupAddsDotForPartialPrefix() throws Exception {
+		setDocumentRoot("www");
+		createParser3FileInDir(
+				"www/partial_parameter/auto.p",
+				"@auto[]\n"
+						+ "^use[functions.p]\n\n"
+						+ "@main[]\n"
+						+ "$result[^getData[test@example.com;\n"
+						+ "\t$.update(true)\n"
+						+ "]]\n");
+		VirtualFile functionFile = createParser3FileInDir(
+				"www/partial_parameter/functions.p",
+				"@getData[email;setting][locals]\n<caret>\n");
+		myFixture.configureFromExistingVirtualFile(functionFile);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type("$se");
+			lookupHolder[0] = waitForActiveLookupWithItems();
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("После обычного набора $se должен открыться popup", lookup);
+		List<? extends LookupElement> items = lookup.getItems();
+		assertTrue("Параметр с call-site hash shape должен предлагаться как setting.: "
+					+ items.stream().map(LookupElement::getLookupString).toList(),
+				items.stream().anyMatch(item -> "setting.".equals(item.getLookupString())));
+		assertNotNull("Первый item должен быть выбран", lookup.getCurrentItem());
+		assertEquals(items.get(0), lookup.getCurrentItem());
+	}
+
+	public void testCallerArgumentReadContractAutoPopupAddsDotForPartialPrefix() {
+		VirtualFile file = createParser3FileInDir(
+				"www/caller_contract_autopopup.p",
+				"@main[]\n"
+						+ "$value[test]\n"
+						+ "^inspectAutoContract[$value]\n"
+						+ "<caret>\n\n"
+						+ "@inspectAutoContract[data]\n"
+						+ "$result[$data.created_at]\n");
+		myFixture.configureFromExistingVirtualFile(file);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type("$va");
+			lookupHolder[0] = waitForActiveLookupWithItems();
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("После обычного набора $va должен открыться popup", lookup);
+		List<? extends LookupElement> items = lookup.getItems();
+		assertTrue("Caller-контракт должен добавить точку в auto-popup: "
+						+ items.stream().map(LookupElement::getLookupString).toList(),
+				items.stream().anyMatch(item -> "value.".equals(item.getLookupString())));
+		assertNotNull("Первый item должен быть выбран", lookup.getCurrentItem());
+		assertEquals(items.get(0), lookup.getCurrentItem());
+	}
+
+	public void testMethodParameterEmptyPrefixPopupRestartsForPartialPrefixShape() throws Exception {
+		setDocumentRoot("www");
+		createParser3FileInDir(
+				"www/partial_parameter_body/auto.p",
+				"@auto[]\n"
+						+ "^use[functions.p]\n\n"
+						+ "@page[][locals]\n"
+						+ "$MAIN:pageData[^loadData[$user.email;$.update(true) $.delete(true)]]\n");
+		VirtualFile functionFile = createParser3FileInDir(
+				"www/partial_parameter_body/functions.p",
+				"@loadData[email;setting][locals]\n"
+						+ "<caret>\n"
+						+ "$cacheData[^loadCachedData[$email;$setting]]\n"
+						+ "$result[$cacheData.data]\n\n"
+						+ "@loadCachedData[email;setting][locals]\n"
+						+ "^if(!($setting is 'hash')){$setting[^hash::create[]]}\n"
+						+ "^if($setting.update){$result.updated(true)}\n");
+		myFixture.configureFromExistingVirtualFile(functionFile);
+
+		myFixture.type("$");
+		myFixture.complete(CompletionType.BASIC);
+		assertNotNull("После ввода $ должен открыться быстрый root popup", myFixture.getLookup());
+		myFixture.type("s");
+
+		Lookup lookup = waitForActiveLookupWithItem("setting.");
+		assertNotNull("После первого символа popup должен пересчитаться", lookup);
+		List<? extends LookupElement> items = lookup.getItems();
+		assertTrue("Popup, открытый на $, должен получить call-site shape после первого символа: "
+					+ items.stream().map(LookupElement::getLookupString).toList(),
+				items.stream().anyMatch(item -> "setting.".equals(item.getLookupString())));
+		assertNotNull("Первый item должен быть выбран", lookup.getCurrentItem());
+		assertEquals(items.get(0), lookup.getCurrentItem());
+	}
+
+	public void testParentAutoMainGlobalSurvivesEmptyPrefixPopupRestart() throws Exception {
+		setDocumentRoot("parent_auto_popup/www");
+		createParser3FileInDir(
+				"parent_auto_popup/www/auto.p",
+				"@auto[]\n"
+						+ "$TABS_USED[yes]\n");
+		createParser3FileInDir(
+				"parent_auto_popup/www/42/auto.p",
+				"@auto[]\n"
+						+ "^service.disableCache[\n"
+						+ "\t$.yes(true)\n"
+						+ "]\n"
+						+ "$service.hidden(true)\n"
+						+ "^service.configure[]\n"
+						+ "$AGE(42)\n"
+						+ "$TABLE_NAME[items_$AGE]\n");
+		VirtualFile childAuto = createParser3FileInDir(
+				"parent_auto_popup/www/42/pages/detail/auto.p",
+				"@auto[]\r\n"
+						+ "$CURRENT_VALUE[test]\r\n"
+						+ "\r\n"
+						+ "@handler[][locals]\r\n"
+						+ "<caret>\r\n");
+		myFixture.configureFromExistingVirtualFile(childAuto);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type("$MAIN:");
+			myFixture.complete(CompletionType.BASIC);
+			assertNotNull("После $MAIN: должен открыться пустой root popup", myFixture.getLookup());
+			myFixture.type("T");
+			lookupHolder[0] = waitForActiveLookupWithItem("TABLE_NAME");
+			myFixture.type("AB");
+			lookupHolder[0] = waitForActiveLookupWithItem("TABLE_NAME");
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("После обычного набора $MAIN:TAB должен остаться popup", lookup);
+		List<? extends LookupElement> items = lookup.getItems();
+		assertTrue("Popup после перезапуска должен содержать TABLE_NAME из родительского auto.p: "
+						+ items.stream().map(LookupElement::getLookupString).toList(),
+				items.stream().anyMatch(item -> "TABLE_NAME".equals(item.getLookupString())));
+		assertTrue("Popup должен сохранять второй совпадающий глобальный кандидат: "
+						+ items.stream().map(LookupElement::getLookupString).toList(),
+				items.stream().anyMatch(item -> "TABS_USED".equals(item.getLookupString())));
+		assertNotNull("Первый item должен быть выбран", lookup.getCurrentItem());
+		assertEquals(items.get(0), lookup.getCurrentItem());
+	}
+
+	public void testParentAutoGlobalAfterQuotedRemKeepsCompletionAndSource() throws Exception {
+		setDocumentRoot("parent_auto_quoted_rem/www");
+		VirtualFile parentAuto = createParser3FileInDir(
+				"parent_auto_quoted_rem/www/section/auto.p",
+				"@auto[]\n"
+						+ "$label[text] ^rem{comment \"question?\"}\n"
+						+ "$TABLE_NAME[items]\n"
+						+ "$marker(1) ^rem{comment \"next\"}\n");
+		VirtualFile childAuto = createParser3FileInDir(
+				"parent_auto_quoted_rem/www/section/pages/detail/auto.p",
+				"@auto[]\n\n"
+						+ "@handler[][locals]\n"
+						+ "$MAIN:TAB<caret>\n");
+		myFixture.configureFromExistingVirtualFile(childAuto);
+
+		LookupElement[] elements = completeCurrent();
+		LookupElement tableName = find(elements, "TABLE_NAME");
+		assertNotNull("$MAIN:TAB должен видеть переменную после ^rem с закрывающей кавычкой: "
+					+ Arrays.toString(elements), tableName);
+		assertVariableCompletionSource(tableName, parentAuto);
+	}
+
+	public void testParentAutoMainGlobalOutsideContentRootKeepsCompletionParity() throws Exception {
+		VirtualFile baseDir = getProject().getBaseDir();
+		assertNotNull("У тестового проекта должен быть baseDir", baseDir);
+		boolean restoreBaseContentRoot = Arrays.asList(
+				ModuleRootManager.getInstance(getModule()).getContentRoots()).contains(baseDir);
+		if (restoreBaseContentRoot) {
+			PsiTestUtil.removeContentEntry(getModule(), baseDir);
+		}
+		try {
+			doTestParentAutoMainGlobalOutsideContentRootKeepsCompletionParity();
+		} finally {
+			if (restoreBaseContentRoot) {
+				PsiTestUtil.addContentRoot(getModule(), baseDir);
+			}
+		}
+	}
+
+	private void doTestParentAutoMainGlobalOutsideContentRootKeepsCompletionParity() throws Exception {
+		setMethodCompletionMode(Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		getSettings().setMainAutoPath(null);
+		VirtualFile parentAuto = createProjectBaseParser3File(
+				"outside_content_parent_auto/www/42/auto.p",
+				"@auto[]\n"
+						+ "$TABLE_NAME[items]\n");
+		VirtualFile mainPrefixFile = createProjectBaseParser3File(
+				"outside_content_parent_auto/www/42/pages/detail/main.p",
+				"@auto[]\n"
+						+ "$TABS_USED[test]\n"
+						+ "@handler[][locals]\n"
+						+ "$MAIN:TAB<caret>\n");
+		VirtualFile plainPrefixFile = createProjectBaseParser3File(
+				"outside_content_parent_auto/www/42/pages/detail/plain.p",
+				"@auto[]\n"
+						+ "@handler[][locals]\n"
+						+ "$TAB<caret>\n");
+		VirtualFile unrelatedAuto = createProjectBaseParser3File(
+				"outside_content_parent_auto/www/other/auto.p",
+				"@auto[]\n"
+						+ "$TABLE_TEST[unrelated]\n");
+		VirtualFile documentRoot = parentAuto.getParent().getParent();
+		assertNotNull(documentRoot);
+		getSettings().setDocumentRoot(documentRoot);
+		DumbService.getInstance(getProject()).waitForSmartMode();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+
+		assertFalse("Родительский auto.p должен воспроизводить файл вне content root",
+				ProjectFileIndex.getInstance(getProject()).isInContent(parentAuto));
+		assertTrue("Родительский auto.p должен оставаться Parser3-файлом",
+				Parser3FileUtils.isParser3File(parentAuto));
+		assertTrue("Родительский auto.p должен находиться внутри project base",
+				Parser3FileUtils.isProjectIndexableParser3File(getProject(), parentAuto));
+		P3CompletionSymbolCache symbolCache = P3CompletionSymbolCache.getInstance(getProject());
+		symbolCache.setRefreshPausedForTests(true);
+		Map<String, Long> catalogMetrics;
+		try {
+			symbolCache.clearStateForTests();
+			P3CompletionPerfLog.resetMetrics();
+			assertTrue("Полный completion-каталог должен построиться", symbolCache.refreshNow());
+			catalogMetrics = P3CompletionPerfLog.snapshotMetrics();
+		} finally {
+			symbolCache.setRefreshPausedForTests(false);
+		}
+		long outsideContentParses = catalogMetrics.getOrDefault(
+				"externalVariableFileData.outsideContentRootParse", 0L);
+		assertTrue("Холодный каталог должен один раз разобрать файлы вне content root: "
+						+ catalogMetrics, outsideContentParses > 0L);
+		assertTrue("Prefix-каталог должен содержать глобальные TABLE_NAME/TABS_USED",
+				symbolCache.hasVariableRootNamePrefix("TAB"));
+		myFixture.configureFromExistingVirtualFile(mainPrefixFile);
+		assertTrue("Физическая auto-chain должна содержать родительский auto.p: "
+						+ P3AutoChainService.getInstance(getProject()).buildChain(mainPrefixFile),
+				P3AutoChainService.getInstance(getProject()).buildChain(mainPrefixFile).contains(parentAuto));
+		assertTrue("Общая visibility должна содержать родительский auto.p: "
+						+ P3VisibilityService.getInstance(getProject()).getVisibleFiles(mainPrefixFile),
+				P3VisibilityService.getInstance(getProject()).getVisibleFiles(mainPrefixFile).contains(parentAuto));
+		P3ScopeContext scopeContext = new P3ScopeContext(
+				getProject(), mainPrefixFile, myFixture.getCaretOffset());
+		assertTrue("Родительский auto.p должен оставаться в Parser3 variable scope: "
+						+ scopeContext.getVariableSearchFiles(),
+				scopeContext.getVariableSearchFiles().contains(parentAuto));
+		assertFalse("Соседний auto.p не должен попадать в Parser3 variable scope: "
+						+ scopeContext.getVariableSearchFiles(),
+				scopeContext.getVariableSearchFiles().contains(unrelatedAuto));
+		assertTrue("Обычный FileBasedIndex не должен содержать данные файла вне content root",
+				FileBasedIndex.getInstance()
+						.getFileData(P3VariableFileIndex.NAME, parentAuto, getProject())
+						.isEmpty());
+		P3VariableIndex variableIndex = P3VariableIndex.getInstance(getProject());
+		P3VariableIndex.VisibleVariable mainVariable = variableIndex.findVariable(
+				"MAIN:TABLE_NAME",
+				scopeContext.getVariableSearchFiles(),
+				mainPrefixFile,
+				myFixture.getCaretOffset());
+		assertNotNull("Общий resolver должен найти MAIN:TABLE_NAME вне content root", mainVariable);
+		assertEquals("Resolver должен сохранить реальный source из родительского auto.p",
+				parentAuto, mainVariable.file);
+
+		LookupElement[] mainElements = completeCurrent();
+		LookupElement mainItem = find(mainElements, "TABLE_NAME");
+		assertNotNull("$MAIN:TAB должен видеть TABLE_NAME из родительского auto.p вне content root: "
+						+ Arrays.toString(mainElements),
+				mainItem);
+		assertVariableCompletionSource(mainItem, parentAuto);
+		assertNull("$MAIN:TAB не должен видеть переменную из соседней auto-chain: "
+						+ Arrays.toString(mainElements),
+				find(mainElements, "TABLE_TEST"));
+
+		myFixture.configureFromExistingVirtualFile(plainPrefixFile);
+		P3ScopeContext plainScopeContext = new P3ScopeContext(
+				getProject(), plainPrefixFile, myFixture.getCaretOffset());
+		P3VariableIndex.VisibleVariable plainVariable = variableIndex.findVariable(
+				"TABLE_NAME",
+				plainScopeContext.getVariableSearchFiles(),
+				plainPrefixFile,
+				myFixture.getCaretOffset());
+		assertNotNull("Общий resolver должен найти голый TABLE_NAME внутри [locals]", plainVariable);
+		assertEquals("Голый TABLE_NAME должен иметь тот же source из родительского auto.p",
+				parentAuto, plainVariable.file);
+		LookupElement[] plainElements = completeCurrent();
+		LookupElement plainItem = find(plainElements, "TABLE_NAME");
+		assertNotNull("$TAB внутри [locals] должен видеть TABLE_NAME из родительского auto.p: "
+						+ Arrays.toString(plainElements),
+				plainItem);
+		assertVariableCompletionSource(plainItem, parentAuto);
+		assertNull("$TAB не должен видеть переменную из соседней auto-chain: "
+						+ Arrays.toString(plainElements),
+				find(plainElements, "TABLE_TEST"));
+		Map<String, Long> completionMetrics = P3CompletionPerfLog.snapshotMetrics();
+		assertEquals("Горячий completion не должен повторно разбирать файлы вне content root: "
+						+ completionMetrics,
+				outsideContentParses,
+				(long) completionMetrics.getOrDefault(
+						"externalVariableFileData.outsideContentRootParse", 0L));
+	}
+
+	public void testConditionalParameterResetKeepsTransitiveShapeInAutoPopup() throws Exception {
+		setDocumentRoot("www");
+		createParser3FileInDir(
+				"www/conditional_parameter_popup/auto.p",
+				"@auto[]\n"
+						+ "^use[functions.p]\n\n"
+						+ "@main[]\n"
+						+ "$result[^loadData[$.update[1] $.delete[1]]]\n");
+		VirtualFile functionFile = createParser3FileInDir(
+				"www/conditional_parameter_popup/functions.p",
+				"@loadData[option][locals]\n"
+						+ "$result[^loadCachedData[$option]]\n\n"
+						+ "@loadCachedData[option][locals]\n"
+						+ "^if(!($option is 'hash')){$option[^hash::create[]]}\n"
+						+ "<caret>\n");
+		myFixture.configureFromExistingVirtualFile(functionFile);
+
+		Lookup[] lookupHolder = new Lookup[1];
+		TestModeFlags.runWithFlag(CompletionAutoPopupHandler.ourTestingAutopopup, Boolean.TRUE, () -> {
+			myFixture.type("$op");
+			lookupHolder[0] = waitForActiveLookupWithItems();
+		});
+
+		Lookup lookup = lookupHolder[0];
+		assertNotNull("После обычного набора $op должен открыться popup", lookup);
+		List<? extends LookupElement> items = lookup.getItems();
+		assertTrue("Условный reset не должен убирать точку у параметра с транзитивной формой: "
+						+ items.stream().map(LookupElement::getLookupString).toList(),
+				items.stream().anyMatch(item -> "option.".equals(item.getLookupString())));
+		assertNotNull("Первый item должен быть выбран", lookup.getCurrentItem());
+		assertEquals(items.get(0), lookup.getCurrentItem());
+	}
+
 	public void testMethodResultRootAutoPopupKeepsResolvedTableTypeAndDot() {
 		setSqlInjections("^self.oSql.table");
 		createParser3FileInDir(
@@ -554,6 +897,23 @@ public final class x24_RootVariableCompletionCacheParityTest extends Parser3Test
 		return LookupManager.getActiveLookup(myFixture.getEditor());
 	}
 
+	private Lookup waitForActiveLookupWithItem(@NotNull String lookupString) {
+		for (int i = 0; i < 30; i++) {
+			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+			Lookup lookup = LookupManager.getActiveLookup(myFixture.getEditor());
+			if (lookup != null && lookup.getItems().stream()
+					.anyMatch(item -> lookupString.equals(item.getLookupString()))) {
+				return lookup;
+			}
+			try {
+				AutoPopupController.getInstance(getProject()).waitForDelayedActions(100, TimeUnit.MILLISECONDS);
+			} catch (java.util.concurrent.TimeoutException ignored) {
+			}
+		}
+		com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
+		return LookupManager.getActiveLookup(myFixture.getEditor());
+	}
+
 	private @NotNull LookupElement completeAndFind(
 			@NotNull String path,
 			@NotNull String content,
@@ -591,6 +951,45 @@ public final class x24_RootVariableCompletionCacheParityTest extends Parser3Test
 				.filter(element -> lookup.equals(element.getLookupString()))
 				.findFirst()
 				.orElse(null);
+	}
+
+	private @NotNull VirtualFile createProjectBaseParser3File(
+			@NotNull String path,
+			@NotNull String text
+	) {
+		VirtualFile baseDir = getProject().getBaseDir();
+		assertNotNull("У тестового проекта должен быть baseDir", baseDir);
+		AtomicReference<VirtualFile> result = new AtomicReference<>();
+		ApplicationManager.getApplication().runWriteAction(() -> {
+			try {
+				int separator = path.lastIndexOf('/');
+				String parentPath = separator < 0 ? "" : path.substring(0, separator);
+				String fileName = separator < 0 ? path : path.substring(separator + 1);
+				VirtualFile parent = parentPath.isEmpty()
+						? baseDir
+						: VfsUtil.createDirectoryIfMissing(baseDir, parentPath);
+				if (parent == null) throw new IOException("Не удалось создать " + parentPath);
+				VirtualFile file = parent.findChild(fileName);
+				if (file == null) file = parent.createChildData(this, fileName);
+				VfsUtil.saveText(file, text);
+				result.set(file);
+			} catch (IOException exception) {
+				throw new RuntimeException(exception);
+			}
+		});
+		assertNotNull("Не удалось создать Parser3-файл внутри project base", result.get());
+		return result.get();
+	}
+
+	private void assertVariableCompletionSource(
+			@NotNull LookupElement item,
+			@NotNull VirtualFile expectedFile
+	) {
+		P3ResolvedElement source = item.getUserData(
+				P3VariableMethodCompletionContributor.RESOLVED_ELEMENT_KEY);
+		assertNotNull("Completion item должен сохранять resolved source", source);
+		assertEquals("Completion item должен вести к реальному определению",
+				expectedFile, source.navigationFile);
 	}
 
 	private void assertRootHashItem(@NotNull LookupElement element) {

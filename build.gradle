@@ -38,18 +38,15 @@ intellijPlatform {
 		description = 'Parser3 language support for IntelliJ IDEA: syntax highlighting, code completion, navigation, quick documentation, formatting, folding, HTML/CSS/JavaScript/SQL injections, and safe refactoring for @USE and ^use[] paths.<br /><br /><em>Requires IntelliJ IDEA 2026.1 or newer.</em>'
 		changeNotes = '''
 			<ul>
-				<li>Significantly improved completion performance on large projects: added caches for scopes, classes, methods, resolver context, and repeated chains; reduced repeated autouse and visible-file scans.</li>
-				<li>Improved navigation and Find Usages for variables, hash keys, parameters, methods, and classes: added precise Find Usages, reverse navigation, and fast Parser3 structure navigation.</li>
-				<li>Added a fast Parser3 class and method structure for file navigation.</li>
-				<li>Fixed and improved completion and navigation for MAIN, self, BASE, read-chain, aliases, getters, nested object chains, and hash-key scenarios.</li>
-				<li>Improved method result resolution: hash/table/array shapes, foreach values, method parameters, alternative ^return[] branches, source refs, and wildcard keys are preserved more accurately.</li>
-				<li>Improved support for @OPTIONS locals, @USE/^use[], $.main in ^use, and autouse/auto-chain visibility.</li>
-				<li>Improved SQL support: restored SQL keyword completion in multiline queries; fixed nested SQL auto-popup, SQL WHERE, typed SQL calls, and hash::sql container/row handling.</li>
-				<li>Improved HTML/CSS/JS injections: fixed HTML/CSS completion in multiline blocks, HTML form fields, injected editor handling, and protection of HTML templates from corrupting tag tails.</li>
-				<li>Fixed completion insertion issues: extra dots, {} / [] bracket selection, object-method insertion, scoped variables, braced values, and Parser3 substitutions.</li>
-				<li>Added and refined builtin hints: env, form, request.document-root, file:list, status, date, trim, unknown receivers, and MAIN service methods.</li>
-				<li>Fixed parser and editor edge cases: Enter between HTML tags, Enter before Parser3 variables in SQL, auto-formatting of closing brackets in injected editors, multiline OPTIONS, CRLF offsets, and comments with brackets.</li>
-				<li>Fixed freezes and crashes: resolver recursion, indexing loops, stale injected editors, Find Usages in files of other languages, and navigation in CRLF files.</li>
+				<li>Added hash key completion inside arguments to user-defined methods. After <code>$.</code>, the plugin suggests keys the method reads from the corresponding parameter, including nested keys.</li>
+				<li>When you type <code>@</code>, the plugin suggests declarations for methods called in the current file that have not yet been declared, and fills in their parameters.</li>
+				<li>Added completion and navigation for static fields and getters of user-defined classes, including access via <code>$Class:CLASS</code>.</li>
+				<li>Improved inference of types, hash keys, and table columns in method arguments and return values, including in call chains, loops, and conditional assignments.</li>
+				<li>Improved completion speed for variables, hash keys, and object properties in large projects, including immediately after typing. The plugin repeats fewer type calculations and analyzes fewer methods unrelated to the current suggestion.</li>
+				<li>Restored completion for global variables from parent <code>auto.p</code> files. Fixed indexing of variables after <code>^rem</code> blocks containing quotes.</li>
+				<li>Fixed conflicts in HTML and CSS highlighting and completion, a crash on incomplete code, and HTML strings being incorrectly inferred as arrays.</li>
+				<li>When navigating to variable usages via <code>Ctrl+Click</code>, the list now shows the variable or call name, the file path, and the line number.</li>
+				<li>Sped up indexing of large methods. Fixed editor freezes during background indexing and indent detection.</li>
 			</ul>
 		'''
 		vendor {

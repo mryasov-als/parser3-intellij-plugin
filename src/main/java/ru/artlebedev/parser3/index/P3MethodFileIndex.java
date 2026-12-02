@@ -175,7 +175,8 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 		return inputData -> {
 			Map<String, List<MethodInfo>> result = new HashMap<>();
 			try {
-				indexText(inputData.getContentAsText().toString(), result, null, null);
+				P3MethodFileAnalysisContext analysis = P3MethodFileAnalysisContext.forFileContent(inputData);
+				indexText(analysis.text(), result, null, null, analysis);
 			} catch (Exception e) {
 				P3IndexExceptionUtil.rethrowIfControlFlow(e);
 				LOG.error("[Parser3Index] Error indexing methods in file: " + inputData.getFileName(), e);
@@ -216,6 +217,25 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 		return result.isEmpty() ? List.of() : List.copyOf(result);
 	}
 
+	/** Возвращает имена MAIN-методов тем же разбором заголовков, без вывода результатов. */
+	public static @NotNull Set<String> collectTopLevelMethodNames(@NotNull String text) {
+		if (P3VariableFileIndex.isBinaryContent(text)) return Set.of();
+		List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
+		Set<String> result = new LinkedHashSet<>();
+		Matcher matcher = METHOD_PATTERN.matcher(text);
+		int declarationIndex = 0;
+		while (matcher.find()) {
+			if ((declarationIndex++ & 127) == 0) ProgressManager.checkCanceled();
+			String name = matcher.group(2);
+			if (!isIndexableMethodName(name)) continue;
+			int offset = text.charAt(matcher.start()) == '^' ? matcher.start() + 1 : matcher.start();
+			String owner = Parser3ClassUtils.findOwnerClass(offset, classes);
+			if (owner != null && !"MAIN".equals(owner)) continue;
+			result.add(name.startsWith("GET_") ? name.substring(4) : name);
+		}
+		return Set.copyOf(result);
+	}
+
 	static @NotNull List<WriteRange> parseSemanticWriteRanges(@NotNull String text) {
 		if (P3VariableFileIndex.isBinaryContent(text)) return List.of();
 		List<Parser3ClassUtils.ClassBoundary> classes = Parser3ClassUtils.findClassBoundaries(text);
@@ -240,6 +260,16 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 			@Nullable List<WriteRange> semanticWriteRanges,
 			@Nullable Set<String> variableKeys
 	) {
+		indexText(text, result, semanticWriteRanges, variableKeys, null);
+	}
+
+	private static void indexText(
+			@NotNull String text,
+			@NotNull Map<String, List<MethodInfo>> result,
+			@Nullable List<WriteRange> semanticWriteRanges,
+			@Nullable Set<String> variableKeys,
+			@Nullable P3MethodFileAnalysisContext sharedAnalysis
+	) {
 		if (P3VariableFileIndex.isBinaryContent(text)) return;
 		Matcher matcher = METHOD_PATTERN.matcher(text);
 		int declarationIndex = 0;
@@ -260,7 +290,8 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 		matcher.reset();
 
 		long analysisStart = P3CompletionPerfLog.now();
-		P3MethodFileAnalysisContext analysisContext = P3MethodFileAnalysisContext.create(text);
+		P3MethodFileAnalysisContext analysisContext = sharedAnalysis != null
+				? sharedAnalysis : P3MethodFileAnalysisContext.create(text);
 		P3CompletionPerfLog.recordStage("P3MethodFileIndex", "stage=createAnalysis",
 				P3CompletionPerfLog.now() - analysisStart);
 		List<Parser3ClassUtils.ClassBoundary> classes = analysisContext.classes();
@@ -539,7 +570,7 @@ public final class P3MethodFileIndex extends FileBasedIndexExtension<String, Lis
 
 	@Override
 	public int getVersion() {
-		return 45; // v45: result-effect использует нормализованные iterator-операции
+		return 47; // v47: результат с HTML и вложенным ; сохраняет корректную форму значения
 	}
 
 	@Override

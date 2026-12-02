@@ -3,6 +3,7 @@ package ru.artlebedev.parser3.utils;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.index.P3ClassIndex;
 import ru.artlebedev.parser3.index.P3MethodCallFileIndex;
 import ru.artlebedev.parser3.index.P3MethodIndex;
@@ -11,6 +12,8 @@ import ru.artlebedev.parser3.index.P3ResolvedElement;
 import ru.artlebedev.parser3.index.P3ResolvedSegment;
 import ru.artlebedev.parser3.index.P3ResolverContext;
 import ru.artlebedev.parser3.index.P3VariableIndex;
+import ru.artlebedev.parser3.index.P3VariableAccessExpression;
+import ru.artlebedev.parser3.lang.Parser3BuiltinMethods;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.psi.P3PsiExtractor;
@@ -18,7 +21,9 @@ import ru.artlebedev.parser3.visibility.P3ScopeContext;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Общий resolver объявлений методов для вызовов Parser3.
@@ -26,6 +31,22 @@ import java.util.List;
 public final class P3MethodCallResolver {
 
 	private P3MethodCallResolver() {
+	}
+
+	public static boolean hasKnownBuiltinReceiver(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo
+	) {
+		if (callInfo.callType != P3MethodCallFileIndex.CallType.OBJECT
+				|| callInfo.receiverVarKey == null
+				|| P3VariableAccessExpression.parse(callInfo.receiverVarKey).isNested()) return false;
+		P3ResolveResult receiver = P3VariableIndex.getInstance(project).resolveChainResult(
+				callInfo.receiverVarKey,
+				new P3ResolverContext(project, currentFile, callInfo.offset, List.of(currentFile),
+						P3ResolverContext.Mode.TYPE_INFERENCE, P3ResolverContext.LookupMode.READ, false)
+						.withClassOnly(true));
+		return receiver != null && Parser3BuiltinMethods.isBuiltinClass(receiver.currentShape.className);
 	}
 
 	public static @NotNull List<P3MethodDeclaration> resolveDeclarations(
@@ -174,6 +195,62 @@ public final class P3MethodCallResolver {
 					scopeContext.getClassSearchFiles()
 			);
 		};
+	}
+
+	/**
+	 * Возвращает декларацию, которая реально выигрывает для вызова.
+	 * Polyvariant-список остаётся доступен навигации отдельно.
+	 */
+	public static @Nullable P3MethodDeclaration resolveEffectiveIndexedDeclaration(
+			@NotNull Project project,
+			@NotNull VirtualFile currentFile,
+			@NotNull String methodName,
+			@NotNull P3MethodCallFileIndex.MethodCallInfo callInfo,
+			@NotNull P3ScopeContext scopeContext
+	) {
+		List<P3MethodDeclaration> declarations = resolveIndexedDeclarations(
+				project,
+				currentFile,
+				methodName,
+				callInfo,
+				scopeContext);
+		if (declarations.isEmpty()) return null;
+		if (declarations.size() == 1 || declarations.get(0).getOwnerClass() != null) {
+			return declarations.get(0);
+		}
+		return resolveEffectiveMainDeclaration(currentFile, declarations, scopeContext);
+	}
+
+	private static @NotNull P3MethodDeclaration resolveEffectiveMainDeclaration(
+			@NotNull VirtualFile currentFile,
+			@NotNull List<P3MethodDeclaration> declarations,
+			@NotNull P3ScopeContext scopeContext
+	) {
+		Map<VirtualFile, P3MethodDeclaration> latestByFile = new HashMap<>();
+		for (P3MethodDeclaration declaration : declarations) {
+			P3MethodDeclaration previous = latestByFile.get(declaration.getFile());
+			if (previous == null || declaration.getOffset() > previous.getOffset()) {
+				latestByFile.put(declaration.getFile(), declaration);
+			}
+		}
+
+		P3MethodDeclaration currentFileDeclaration = latestByFile.get(currentFile);
+		if (currentFileDeclaration != null) return currentFileDeclaration;
+
+		List<VirtualFile> positionallyVisibleFiles = scopeContext.getPositionallyVisibleFiles();
+		for (int i = positionallyVisibleFiles.size() - 1; i >= 0; i--) {
+			P3MethodDeclaration declaration = latestByFile.get(positionallyVisibleFiles.get(i));
+			if (declaration != null) return declaration;
+		}
+
+		if (scopeContext.isAllMethodsMode()) {
+			for (VirtualFile file : scopeContext.getMethodSearchFiles()) {
+				P3MethodDeclaration declaration = latestByFile.get(file);
+				if (declaration != null) return declaration;
+			}
+		}
+
+		return declarations.get(0);
 	}
 
 	private static @NotNull List<P3MethodDeclaration> resolveObjectMethodDeclarations(

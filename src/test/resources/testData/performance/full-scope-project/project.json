@@ -1,0 +1,238 @@
+{
+	"documentRoot": "www",
+	"mainAuto": "cgi/auto.p",
+	"focusFile": "www/app/auto.p",
+	"rootMarker": "# Проверка корневого списка",
+	"hashMarker": "# Проверка ключей хеша",
+	"objectMarker": "# Проверка свойств объекта",
+	"rootProbe": "$it",
+	"hashProbe": "$item.",
+	"objectProbe": "$TestReport.",
+	"files": [
+		{
+			"file": "data/classes/TestType_22.p",
+			"declarations": 10,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/TestApi.p",
+			"declarations": 4,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/reports/TestReport.p",
+			"declarations": 12,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/TestDebug.p",
+			"declarations": 37,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_380.p",
+			"declarations": 16,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_30.p",
+			"declarations": 9,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/TestType_673.p",
+			"declarations": 11,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_718/field_719.p",
+			"declarations": 9,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_718/field_1158.p",
+			"declarations": 4,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_718/field_1170.p",
+			"declarations": 4,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_718/field_1543.p",
+			"declarations": 19,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_718/field_1726.p",
+			"declarations": 4,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_718/field_1738.p",
+			"declarations": 7,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_1756/field_1757.p",
+			"declarations": 17,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_1756/TestType_1811.p",
+			"declarations": 15,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_1756/TestType_1853.p",
+			"declarations": 34,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_1756/TestType_1854.p",
+			"declarations": 18,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/field_1961.p",
+			"declarations": 10,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "data/classes/TestType_2012.p",
+			"declarations": 11,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_1801/auto.p",
+			"declarations": 1,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_1801/field_2088.p",
+			"declarations": 54,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_1801/field_2495/auto.p",
+			"declarations": 3,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_1801/field_2095.p",
+			"declarations": 1,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_1801/field_2492.p",
+			"declarations": 17,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_50/field_2798/auto.p",
+			"declarations": 5,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_50/files/auto.p",
+			"declarations": 2,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_50/log.p",
+			"declarations": 0,
+			"dataPlaceholder": true
+		},
+		{
+			"file": "www/field_50/item/auto.p",
+			"declarations": 1,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_50/field_2710/auto.p",
+			"declarations": 1,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_50/stat/auto.p",
+			"declarations": 4,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_50/field_848/field_2867/auto.p",
+			"declarations": 1,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/app/field_2870.p",
+			"declarations": 4,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/app/auto.p",
+			"declarations": 39,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/app/field_2127.p",
+			"declarations": 14,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/app/field_2392.p",
+			"declarations": 9,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/app/field_3683.p",
+			"declarations": 3,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/auto.p",
+			"declarations": 6,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/files/json/field_2532/9/field_3792.json.p",
+			"declarations": 0,
+			"dataPlaceholder": true
+		},
+		{
+			"file": "www/files/json/field_2417/4/field_3793.json.p",
+			"declarations": 0,
+			"dataPlaceholder": true
+		},
+		{
+			"file": "www/files/json/field_2360/4/field_3793.json.p",
+			"declarations": 0,
+			"dataPlaceholder": true
+		},
+		{
+			"file": "www/files/json/field_2360/9/field_3792.json.p",
+			"declarations": 0,
+			"dataPlaceholder": true
+		},
+		{
+			"file": "www/field_3794.p",
+			"declarations": 2,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/field_2387.p",
+			"declarations": 1,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/stat/auto.p",
+			"declarations": 26,
+			"dataPlaceholder": false
+		},
+		{
+			"file": "www/stat/field_694/auto.p",
+			"declarations": 12,
+			"dataPlaceholder": false
+		}
+	]
+}

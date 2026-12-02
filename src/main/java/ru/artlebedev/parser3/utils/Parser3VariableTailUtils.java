@@ -76,6 +76,7 @@ public final class Parser3VariableTailUtils {
 
 		char ch = text.charAt(pos);
 		if (hasHorizontalWhitespaceTerminator && !hasLineBreak) return true;
+		if (ch == '-') return true;
 		if (isTailStopChar(ch)) return true;
 		if (!Parser3IdentifierUtils.isIdentifierStart(ch)) return false;
 

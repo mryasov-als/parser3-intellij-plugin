@@ -49,25 +49,17 @@ public class Parser3HtmlInjector implements MultiHostInjector {
 			return;
 		}
 
-		boolean firstHost = InjectorUtils.isFirstHostInRange(
+		// Completion-копия может первой запросить поздний host. Ей нужен тот же полный набор ranges,
+		// иначе IntelliJ свяжет её с другим injected-root, чем у исходного файла.
+		boolean completionCopy = InjectorUtils.isCompletionCopyHost(host);
+		if (!completionCopy && !InjectorUtils.isFirstHostInRange(
 				Parser3HtmlBlock.class,
 				file,
 				null,
 				boundary.startOffset,
 				boundary.endOffset,
 				host
-		);
-		if (!firstHost) {
-			InjectorUtils.InjectionPart<Parser3HtmlBlock> focusedPart =
-					InjectorUtils.createFocusedHtmlPart(host);
-			registrar.startInjecting(html);
-			registrar.addPlace(
-					focusedPart.prefix,
-					focusedPart.suffix,
-					focusedPart.host,
-					new TextRange(0, focusedPart.host.getTextLength())
-			);
-			registrar.doneInjecting();
+		)) {
 			return;
 		}
 
@@ -78,8 +70,11 @@ public class Parser3HtmlInjector implements MultiHostInjector {
 		if (parts.isEmpty()) {
 			return;
 		}
-
-		if (!InjectorUtils.isFirstInjectionHost(parts, host)) {
+		if (completionCopy) {
+			if (!InjectorUtils.containsInjectionHost(parts, host)) {
+				return;
+			}
+		} else if (!InjectorUtils.isFirstInjectionHost(parts, host)) {
 			return;
 		}
 

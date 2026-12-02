@@ -648,7 +648,8 @@ public class x18_VariableResolverRedesignTest extends Parser3TestCase {
 						"\t\t\t@NotNull List<VirtualFile> visibleFiles,\n" +
 						"\t\t\tboolean resolveShapes,\n" +
 						"\t\t\tboolean resolveStructuredShapes,\n" +
-						"\t\t\t@NotNull String completionPrefix");
+						"\t\t\t@NotNull String completionPrefix,\n" +
+						"\t\t\t@NotNull Set<String> excludedNames");
 
 		Path completionSource = Paths.get(
 				System.getProperty("user.dir"),
@@ -704,7 +705,8 @@ public class x18_VariableResolverRedesignTest extends Parser3TestCase {
 						"\t\t\t@NotNull List<VirtualFile> visibleFiles,\n" +
 						"\t\t\tboolean resolveShapes,\n" +
 						"\t\t\tboolean resolveStructuredShapes,\n" +
-						"\t\t\t@NotNull String completionPrefix");
+						"\t\t\t@NotNull String completionPrefix,\n" +
+						"\t\t\t@NotNull Set<String> excludedNames");
 		String guardBody = extractMethodBody(text, "private static boolean canUseRawClassVariableInfo(");
 
 		assertTrue("Targeted class property lookup должен иметь raw shortcut до analyzeResolvedVariable",
@@ -748,7 +750,12 @@ public class x18_VariableResolverRedesignTest extends Parser3TestCase {
 				"P3VariableIndex.java"
 		);
 		String text = Files.readString(source, StandardCharsets.UTF_8);
-		String body = extractMethodBody(text, "private @Nullable VisibleVariable findRawVisibleVariable(");
+		String body = extractMethodBody(text, "private @Nullable VisibleVariable findRawVisibleVariable(\n" +
+				"\t\t\t@NotNull String varKey,\n" +
+				"\t\t\t@NotNull List<VirtualFile> visibleFiles,\n" +
+				"\t\t\t@NotNull VirtualFile currentFile,\n" +
+				"\t\t\tint currentOffset,\n" +
+				"\t\t\tboolean inferCallSiteShape");
 		int currentFileLookup = body.indexOf("findVariableInCurrentFileRaw(");
 		int indexLookup = body.indexOf("findVariableByIndexQuery(");
 		int snapshotLookup = body.indexOf("findVariable(varKey, visibleFiles, currentFile, currentOffset)");
@@ -8542,6 +8549,130 @@ public class x18_VariableResolverRedesignTest extends Parser3TestCase {
 		);
 	}
 
+	public void testMethodParameterHashShapeUsesPseudoHashArgumentFromReverseUseCaller() throws Exception {
+		setDocumentRoot("www");
+		String callerContent =
+				"@auto[]\n" +
+						"^use[functions.p]\n" +
+						"\n" +
+						"@main[]\n" +
+						"$result[^getData[test@example.com;\n" +
+						"\t$.update(true)\n" +
+						"]]\n";
+		VirtualFile callerFile = createParser3FileInDir("www/app/auto.p", callerContent);
+		String completionContent =
+				"@getData[email;setting][locals]\n" +
+						"$setting.<caret>\n";
+		List<String> completions = completeKeepingLookup("www/app/functions.p", completionContent);
+
+		assertTrue("$setting. должен видеть update из reverse-use caller-а: " + completions,
+				completions.contains("update"));
+		assertEquals("update не должен дублироваться: " + completions,
+				1, java.util.Collections.frequency(completions, "update"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+		hideLookupAndCommit();
+
+		VirtualFile functionFile = myFixture.findFileInTempDir("www/app/functions.p");
+		assertNotNull("functions.p должен быть создан", functionFile);
+		int completionOffset = completionContent.indexOf("$setting.") + "$setting".length();
+		P3ScopeContext scopeContext = new P3ScopeContext(getProject(), functionFile, completionOffset);
+		assertTrue("Regression должен реально видеть auto.p через reverse-use scope",
+				scopeContext.getVariableSearchFiles().contains(callerFile));
+
+		String navigationContent =
+				"@getData[email;setting][locals]\n" +
+						"$setting.update\n";
+		functionFile = replaceParser3FileInDir("www/app/functions.p", navigationContent);
+		assertNavigationTarget(
+				functionFile,
+				navigationContent.indexOf("$setting.update") + "$setting.".length(),
+				callerFile,
+				callerContent.indexOf("$.update") + "$.".length()
+		);
+	}
+
+	public void testMethodParameterRootCompletionAppendsDotForReverseUseCallSiteHash() throws Exception {
+		setDocumentRoot("www");
+		String callerContent =
+				"@auto[]\n" +
+						"^use[functions.p]\n" +
+						"\n" +
+						"@main[]\n" +
+						"$result[^getData[test@example.com;\n" +
+						"\t$.update(true)\n" +
+						"]]\n";
+		createParser3FileInDir("www/root_completion/auto.p", callerContent);
+		String completionContent =
+				"@getData[email;setting][locals]\n" +
+						"$setting<caret>\n";
+		VirtualFile functionFile = createParser3FileInDir(
+				"www/root_completion/functions.p",
+				completionContent
+		);
+		myFixture.configureFromExistingVirtualFile(functionFile);
+		myFixture.complete(CompletionType.BASIC);
+
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Корневой completion должен вернуть setting.", elements);
+		LookupElement settingElement = Arrays.stream(elements)
+				.filter(element -> "setting.".equals(element.getLookupString()))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Параметр с call-site hash shape должен предлагаться с точкой", settingElement);
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый пункт lookup",
+				elements[0], myFixture.getLookup().getCurrentItem());
+
+		myFixture.getLookup().setCurrentItem(settingElement);
+		myFixture.finishLookup('\n');
+		assertTrue("После выбора параметра должна вставиться точка: "
+					+ myFixture.getEditor().getDocument().getText(),
+				myFixture.getEditor().getDocument().getText().contains("$setting."));
+	}
+
+	public void testMethodParameterCallSiteHashShapePropagatesThroughParameterArgument() throws Exception {
+		setDocumentRoot("www");
+		String callerContent =
+				"@auto[]\n" +
+						"^use[functions.p]\n" +
+						"\n" +
+						"@main[]\n" +
+						"$result[^getData[test@example.com;\n" +
+						"\t$.update(true)\n" +
+						"]]\n";
+		VirtualFile callerFile = createParser3FileInDir("www/transitive/auto.p", callerContent);
+		String completionContent =
+				"@getData[email;setting][locals]\n" +
+						"$result[^getCachedData[$email;$setting]]\n" +
+						"\n" +
+						"@getCachedData[email;setting][locals]\n" +
+						"$setting.<caret>\n";
+		List<String> completions = completeKeepingLookup("www/transitive/functions.p", completionContent);
+
+		assertEquals("Транзитивный параметр должен получить update ровно один раз: " + completions,
+				1, java.util.Collections.frequency(completions, "update"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+		hideLookupAndCommit();
+
+		String navigationContent =
+				"@getData[email;setting][locals]\n" +
+						"$result[^getCachedData[$email;$setting]]\n" +
+						"\n" +
+						"@getCachedData[email;setting][locals]\n" +
+						"$setting.update\n";
+		VirtualFile functionFile = replaceParser3FileInDir("www/transitive/functions.p", navigationContent);
+		assertNavigationTarget(
+				functionFile,
+				navigationContent.indexOf("$setting.update") + "$setting.".length(),
+				callerFile,
+				callerContent.indexOf("$.update") + 2
+		);
+	}
+
 	public void testDirectResolveMethodParameterCallSiteShapeDoesNotReenterThroughObjectCallReceiver() {
 		String content =
 				"@CLASS\n" +
@@ -8574,6 +8705,764 @@ public class x18_VariableResolverRedesignTest extends Parser3TestCase {
 		} catch (StackOverflowError e) {
 			fail("Прямой resolveChainResult не должен зацикливаться через call-site shape и object-call receiver");
 		}
+	}
+
+	public void testCallerIteratorArgumentGetsCalleeParameterReadContract() {
+		String content =
+				"@main[]\n" +
+						"^items.foreach[;item]{\n" +
+						"\t$title[^formatItem[$item]]\n" +
+						"\t$item.<caret>\n" +
+						"}\n" +
+						"\n" +
+						"@formatItem[value]\n" +
+						"$result[^value.created_at.mid(0;4)]\n" +
+						"^if($value.types){\n" +
+						"\t$result[^value.types.foreach[;type_name]{$type_name}[, ]]\n" +
+						"}\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/iterator_completion.p",
+				content
+		);
+
+		assertEquals("created_at должен прийти из чтения параметра вызываемого метода: " + completions,
+				1, java.util.Collections.frequency(completions, "created_at"));
+		assertEquals("types должен прийти без точки, пока вложенные ключи не доказаны: " + completions,
+				1, java.util.Collections.frequency(completions, "types"));
+		assertFalse("Пустой foreach не должен создавать ложную вложенную форму types: " + completions,
+				completions.contains("types."));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerIteratorContractDoesNotAppendDotWithoutKnownNestedKeys() {
+		String content =
+				"@main[]\n" +
+						"^items.foreach[;item]{\n" +
+						"\t$title[^formatItem[$item]]\n" +
+						"\t^rem{Проверка формы аргумента}\n" +
+						"\t$item.<caret>\n" +
+						"}\n" +
+						"\n" +
+						"@formatItem[value]\n" +
+						"^if($value.labels){\n" +
+						"\t$result[^value.labels.foreach[;label]{$label}[, ]]\n" +
+						"}\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/scalar_iterator_value.p",
+				content
+		);
+
+		assertEquals("labels должен появиться без точки, пока вложенные ключи не доказаны: " + completions,
+				1, java.util.Collections.frequency(completions, "labels"));
+		assertFalse("Пустой iterator-контракт не должен создавать ложную вложенную форму: " + completions,
+				completions.contains("labels."));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerIteratorContractAppendsDotForKnownNestedElementKeys() {
+		String content =
+				"@main[]\n" +
+						"^items.foreach[;item]{\n" +
+						"\t$title[^formatItem[$item]]\n" +
+						"\t$item.<caret>\n" +
+						"}\n" +
+						"\n" +
+						"@formatItem[value]\n" +
+						"^value.labels.foreach[;label]{\n" +
+						"\t$result[$label.code]\n" +
+						"}\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/structured_iterator_value.p",
+				content
+		);
+
+		assertEquals("Доказанный вложенный ключ элемента должен сохранить точку у labels: " + completions,
+				1, java.util.Collections.frequency(completions, "labels."));
+		assertFalse("Структурный labels не должен дублироваться вариантом без точки: " + completions,
+				completions.contains("labels"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerIteratorContractReachesSourceCollectionElement() {
+		String content =
+				"@main[]\n" +
+						"^payload.data.items.list.foreach[;item]{\n" +
+						"\t$title[^formatItem[$item]]\n" +
+						"\t$item.extra[1]\n" +
+						"}\n" +
+						"^rem{Проверка формы элемента после iterator}\n" +
+						"$payload.data.items.list.0.<caret>\n" +
+						"\n" +
+						"@formatItem[value]\n" +
+						"$result[^value.created_at.mid(0;4)]\n" +
+						"^if($value.labels){\n" +
+						"\t$result[^value.labels.foreach[;label]{$label}[, ]]\n" +
+						"}\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/source_collection_element.p",
+				content
+		);
+
+		assertEquals("Явная запись iterator-параметра должна оставаться у элемента источника: " + completions,
+				1, java.util.Collections.frequency(completions, "extra"));
+		assertEquals("Контракт параметра метода должен вернуться в элемент коллекции: " + completions,
+				1, java.util.Collections.frequency(completions, "created_at"));
+		assertEquals("Скалярный ключ контракта должен вернуться без ложной точки: " + completions,
+				1, java.util.Collections.frequency(completions, "labels"));
+		assertFalse("Элемент коллекции не должен получать ложную вложенную форму labels: " + completions,
+				completions.contains("labels."));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+		hideLookupAndCommit();
+
+		String navigationContent = content.replace(
+				"$payload.data.items.list.0.<caret>",
+				"$payload.data.items.list.0.created_at");
+		VirtualFile navigationFile = replaceParser3FileInDir(
+				"www/caller_parameter_contract/source_collection_element.p",
+				navigationContent);
+		assertNavigationTarget(
+				navigationFile,
+				navigationContent.indexOf("$payload.data.items.list.0.created_at")
+						+ "$payload.data.items.list.0.".length(),
+				navigationFile,
+				navigationContent.lastIndexOf("value.created_at") + "value.".length()
+		);
+	}
+
+	public void testValueGraphKeepsMethodParameterReadShapeOnInitialValue() {
+		String content =
+				"@main[]\n"
+						+ "^inspect[$value]\n\n"
+						+ "@inspect[data]\n"
+						+ "$result[^data.created_at.mid(0;4)]\n"
+						+ "^data.types.foreach[;type_name]{$type_name}\n";
+		P3VariableParser.ParseResult parsed =
+				P3VariableFileIndex.parseVariablesAndOperationsFromText(content);
+		List<Parser3ClassUtils.ClassBoundary> classes =
+				Parser3ClassUtils.findClassBoundaries(content);
+		List<Parser3ClassUtils.MethodBoundary> methods =
+				Parser3ClassUtils.findMethodBoundaries(content, classes);
+		List<P3VariableOccurrence> occurrences =
+				P3VariableFileIndex.buildOccurrencesFromOperations(
+						parsed.operations,
+						parsed.variables,
+						null);
+		P3ValueGraph graph = P3ValueGraph.fromOperations(
+				parsed.operations,
+				occurrences,
+				Integer.MAX_VALUE,
+				methods);
+		P3ValueId parameterValue = graph.initialValueId(
+				"$data",
+				null,
+				"inspect",
+				true);
+
+		P3ValueGraph.ValueShape parameterShape = graph.runtimeValueShape(parameterValue);
+		assertTrue("Read-chain параметра должен остаться на его исходном runtime-значении: "
+						+ parameterShape.keyNames(),
+				parameterShape.hasKey("created_at"));
+		assertTrue("Структурный read-chain параметра должен сохранить types: "
+						+ parameterShape.keyNames(),
+				parameterShape.hasKey("types"));
+		Map<String, P3HashEntry> parameterKeys = parameterShape.toHashKeys(null);
+		assertNotNull("Runtime shape параметра должен преобразовываться в hash keys", parameterKeys);
+		P3HashEntry createdAt = parameterKeys.get("created_at");
+		assertNotNull("Runtime shape параметра должен содержать created_at", createdAt);
+		assertFalse("Вызов строкового метода не должен превращать created_at во вложенный hash: "
+						+ createdAt,
+				createdAt.hasNestedKeys());
+		P3HashEntry types = parameterKeys.get("types");
+		assertNotNull("Runtime shape параметра должен содержать types", types);
+		assertNotNull("foreach должен сохранить служебный wildcard элемента: " + types,
+				types.nestedKeys);
+		assertEquals("foreach без чтения полей элемента не должен создавать именованные вложенные ключи: "
+						+ types,
+				java.util.Collections.singleton("*"), types.nestedKeys.keySet());
+		P3HashEntry wildcard = types.nestedKeys.get("*");
+		assertNotNull("Служебный wildcard элемента должен сохраниться", wildcard);
+		assertFalse("Пустой foreach не должен приписывать wildcard вложенную форму: " + wildcard,
+				wildcard.hasNestedKeys());
+	}
+
+	public void testCallerArgumentReadContractAppendsDotInRootCompletion() {
+		String content =
+				"@main[]\n" +
+						"^items.foreach[;item]{\n" +
+						"\t$title[^formatItem[$item]]\n" +
+						"\t$item<caret>\n" +
+						"}\n" +
+						"\n" +
+						"@formatItem[value]\n" +
+						"$result[$value.created_at]\n";
+		VirtualFile file = createParser3FileInDir(
+				"www/caller_parameter_contract/root_completion.p",
+				content
+		);
+		myFixture.configureFromExistingVirtualFile(file);
+		myFixture.complete(CompletionType.BASIC);
+
+		LookupElement[] elements = myFixture.getLookupElements();
+		assertNotNull("Корневой completion должен вернуть item.", elements);
+		LookupElement itemElement = Arrays.stream(elements)
+				.filter(element -> "item.".equals(element.getLookupString()))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Аргумент с контрактом вызываемого метода должен предлагаться с точкой", itemElement);
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый пункт lookup",
+				elements[0], myFixture.getLookup().getCurrentItem());
+	}
+
+	public void testCallerArgumentReadContractKeepsParameterOrdinalAndTargetClassIsolated() {
+		String ordinalContent =
+				"@main[]\n" +
+						"$left[^hash::create[]]\n" +
+						"$right[^hash::create[]]\n" +
+						"^inspect[$left;$right]\n" +
+						"$left.<caret>\n" +
+						"\n" +
+						"@inspect[first;second]\n" +
+						"$result[$first.left_key]\n" +
+						"$result[$second.right_key]\n";
+		List<String> ordinalCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/ordinal_isolation.p",
+				ordinalContent
+		);
+		assertTrue("Первый аргумент должен получить только контракт первого параметра: " + ordinalCompletions,
+				ordinalCompletions.contains("left_key"));
+		assertFalse("Контракт второго параметра не должен попасть в первый аргумент: " + ordinalCompletions,
+				ordinalCompletions.contains("right_key"));
+		hideLookupAndCommit();
+
+		String classContent =
+				"@CLASS\n" +
+						"FirstFormatter\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.first_key]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"SecondFormatter\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.second_key]\n" +
+						"\n" +
+						"@CLASS\n" +
+						"Page\n" +
+						"\n" +
+						"@run[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^FirstFormatter:inspect[$value]\n" +
+						"$value.<caret>\n";
+		List<String> classCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/class_isolation.p",
+				classContent
+		);
+		assertTrue("Аргумент должен получить контракт выбранного класса: " + classCompletions,
+				classCompletions.contains("first_key"));
+		assertFalse("Одноимённый метод другого класса не должен протечь в контракт: " + classCompletions,
+				classCompletions.contains("second_key"));
+	}
+
+	public void testCallerArgumentReadContractRespectsValueResetAndIteratorBinding() {
+		String resetContent =
+				"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspect[$value]\n" +
+						"$value[^hash::create[]]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.required_key]\n";
+		List<String> resetCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/value_reset.p",
+				resetContent
+		);
+		assertFalse("Безусловный reset после вызова должен сбросить контракт старого значения: " + resetCompletions,
+				resetCompletions.contains("required_key"));
+		hideLookupAndCommit();
+
+		String bindingContent =
+				"@main[]\n" +
+						"^first_items.foreach[;item]{\n" +
+						"\t$title[^inspect[$item]]\n" +
+						"}\n" +
+						"^second_items.foreach[;item]{\n" +
+						"\t$item.<caret>\n" +
+						"}\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.required_key]\n";
+		List<String> bindingCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/iterator_binding_isolation.p",
+				bindingContent
+		);
+		assertFalse("Контракт первого iterator binding не должен попасть во второй: " + bindingCompletions,
+				bindingCompletions.contains("required_key"));
+	}
+
+	public void testCallerArgumentReadContractIgnoresCalleeIteratorShadow() {
+		String content =
+				"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspect[$value]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.real_key]\n" +
+						"^items.foreach[;data]{\n" +
+						"\t$result[$data.shadow_key]\n" +
+						"}\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/callee_iterator_shadow.p",
+				content
+		);
+
+		assertEquals("Чтение настоящего параметра должно попасть в контракт: " + completions,
+				1, java.util.Collections.frequency(completions, "real_key"));
+		assertFalse("Iterator с тем же именем не должен обогащать внешний аргумент: " + completions,
+				completions.contains("shadow_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerArgumentReadContractKeepsExplicitKeyNavigationAndDeduplication() {
+		String completionContent =
+				"@main[]\n" +
+						"$value[\n" +
+						"\t$.required_key[local]\n" +
+						"]\n" +
+						"^inspect[$value]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.required_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/explicit_key_completion.p",
+				completionContent
+		);
+		assertEquals("Реальный и synthetic ключ должны дедуплицироваться: " + completions,
+				1, java.util.Collections.frequency(completions, "required_key"));
+		hideLookupAndCommit();
+
+		String navigationContent = completionContent.replace("$value.<caret>", "$value.required_key");
+		VirtualFile navigationFile = createParser3FileInDir(
+				"www/caller_parameter_contract/explicit_key_navigation.p",
+				navigationContent
+		);
+		assertNavigationTarget(
+				navigationFile,
+				navigationContent.indexOf("$value.required_key") + "$value.".length(),
+				navigationFile,
+				navigationContent.indexOf("$.required_key") + "$.".length()
+		);
+	}
+
+	public void testCallerArgumentReadContractPropagatesTransitivelyWithoutCycle() {
+		String content =
+				"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^first[$value]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@first[data]\n" +
+						"^second[$data]\n" +
+						"\n" +
+						"@second[data]\n" +
+						"^first[$data]\n" +
+						"$result[$data.deep_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/transitive_cycle.p",
+				content
+		);
+
+		assertEquals("Транзитивный контракт должен пройти через цикл ровно один раз: " + completions,
+				1, java.util.Collections.frequency(completions, "deep_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerArgumentReadContractWorksAcrossVisibleFile() throws Exception {
+		setDocumentRoot("www");
+		createParser3FileInDir(
+				"www/caller_parameter_contract/external/contracts.p",
+				"@inspect[data]\n" +
+						"$result[$data.external_key]\n"
+		);
+		String content =
+				"@main[]\n" +
+						"^use[contracts.p]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspect[$value]\n" +
+						"$value.<caret>\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/external/caller.p",
+				content
+		);
+
+		assertEquals("Контракт параметра должен приходить из видимого внешнего файла: " + completions,
+				1, java.util.Collections.frequency(completions, "external_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerArgumentReadContractKeepsMainSelfAndNestedPathParity() {
+		String mainContent =
+				"@main[]\n" +
+						"$MAIN:value[^hash::create[]]\n" +
+						"^inspect[$MAIN:value]\n" +
+						"$MAIN:value.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.main_key]\n";
+		List<String> mainCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/main_alias.p",
+				mainContent
+		);
+		assertEquals("$MAIN: аргумент должен получить тот же контракт параметра: " + mainCompletions,
+				1, java.util.Collections.frequency(mainCompletions, "main_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				mainCompletions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+		hideLookupAndCommit();
+
+		String selfContent =
+				"@CLASS\n" +
+						"Page\n" +
+						"\n" +
+						"@run[]\n" +
+						"$self.value[^hash::create[]]\n" +
+						"^self.inspect[$self.value]\n" +
+						"$self.value.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.self_key]\n";
+		List<String> selfCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/self_alias.p",
+				selfContent
+		);
+		assertEquals("$self. аргумент должен получить тот же контракт параметра: " + selfCompletions,
+				1, java.util.Collections.frequency(selfCompletions, "self_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				selfCompletions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+		hideLookupAndCommit();
+
+		String nestedContent =
+				"@main[]\n" +
+						"$container[\n" +
+						"\t$.item[^hash::create[]]\n" +
+						"]\n" +
+						"^inspect[$container.item]\n" +
+						"$container.item.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.nested_key]\n";
+		List<String> nestedCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/nested_path.p",
+				nestedContent
+		);
+		assertEquals("Вложенный аргумент должен получить контракт на своём пути: " + nestedCompletions,
+				1, java.util.Collections.frequency(nestedCompletions, "nested_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				nestedCompletions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerArgumentReadContractDoesNotSurviveNestedValueReset() {
+		String content =
+				"@main[]\n" +
+						"$container[\n" +
+						"\t$.item[^hash::create[]]\n" +
+						"]\n" +
+						"^inspect[$container.item]\n" +
+						"$container.item[^hash::create[]]\n" +
+						"$container.item.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.required_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/nested_value_reset.p",
+				content
+		);
+
+		assertFalse("Контракт старого вложенного значения не должен пережить reset: " + completions,
+				completions.contains("required_key"));
+	}
+
+	public void testCallerArgumentReadContractFollowsPlainAliasValueIdentity() {
+		String content =
+				"@main[]\n" +
+						"$source[^hash::create[]]\n" +
+						"$alias[$source]\n" +
+						"^inspect[$alias]\n" +
+						"$source.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.required_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/plain_alias_identity.p",
+				content
+		);
+
+		assertEquals("Alias того же runtime-значения должен получить контракт ровно один раз: " + completions,
+				1, java.util.Collections.frequency(completions, "required_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerArgumentReadContractSurvivesConditionalWholeValueAssignment() {
+		String content =
+				"@main[flag]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspect[$value]\n" +
+						"^if($flag){\n" +
+						"\t$value[^hash::create[]]\n" +
+						"}\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.required_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/conditional_value_identity.p",
+				content
+		);
+
+		assertEquals("Условный reset должен сохранить контракт возможного старого значения: " + completions,
+				1, java.util.Collections.frequency(completions, "required_key"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testTransitiveCallSiteShapeSurvivesConditionalEmptyHashReset() throws Exception {
+		setDocumentRoot("www");
+		createParser3FileInDir(
+				"www/caller_parameter_contract/conditional_reverse_use/auto.p",
+				"@auto[]\n" +
+						"^use[functions.p]\n" +
+						"\n" +
+						"@main[]\n" +
+						"$result[^loadData[\n" +
+						"\t$.update[1]\n" +
+						"\t$.delete[1]\n" +
+						"]]\n"
+		);
+		String content =
+				"@loadData[option][locals]\n" +
+						"$result[^loadCachedData[$option]]\n" +
+						"\n" +
+						"@loadCachedData[option][locals]\n" +
+						"^rem{Форма параметра до условного присваивания}\n" +
+						"^if(!($option is 'hash')){$option[^hash::create[]]}\n" +
+						"^rem{Форма параметра после условного присваивания}\n" +
+						"$option<caret>\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/conditional_reverse_use/functions.p",
+				content
+		);
+
+		assertEquals("Условный пустой hash не должен убирать точку у параметра с транзитивными ключами: "
+						+ completions,
+				1, java.util.Collections.frequency(completions, "option."));
+		assertFalse("Параметр с доказанной формой не должен предлагаться без точки: " + completions,
+				completions.contains("option"));
+		assertNotNull("Первый lookup item должен быть выбран", myFixture.getLookup().getCurrentItem());
+		assertEquals("Выбранным должен быть первый видимый пункт lookup",
+				completions.get(0), myFixture.getLookup().getCurrentItem().getLookupString());
+	}
+
+	public void testCallerArgumentReadContractDoesNotCacheIncompleteCycleBranch() throws Exception {
+		setDocumentRoot("www");
+		createParser3FileInDir(
+				"www/caller_parameter_contract/cycle/contracts.p",
+				"@first[data]\n" +
+						"$result[$data.first_key]\n" +
+						"^second[$data]\n" +
+						"\n" +
+						"@second[data]\n" +
+						"$result[$data.second_key]\n" +
+						"^first[$data]\n"
+		);
+		String caller =
+				"@main[]\n" +
+						"^use[contracts.p]\n" +
+						"$first_value[^hash::create[]]\n" +
+						"^first[$first_value]\n" +
+						"$first_value.<caret>\n" +
+						"$second_value[^hash::create[]]\n" +
+						"^second[$second_value]\n" +
+						"$second_value.\n";
+		List<String> firstCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/cycle/caller.p",
+				caller
+		);
+		assertTrue("Первый вход в цикл должен увидеть свой ключ: " + firstCompletions,
+				firstCompletions.contains("first_key"));
+		assertTrue("Первый вход в цикл должен увидеть транзитивный ключ: " + firstCompletions,
+				firstCompletions.contains("second_key"));
+		hideLookupAndCommit();
+
+		int secondOffset = myFixture.getEditor().getDocument().getText().indexOf("$second_value.")
+				+ "$second_value.".length();
+		myFixture.getEditor().getCaretModel().moveToOffset(secondOffset);
+		myFixture.complete(CompletionType.BASIC);
+		LookupElement[] secondElements = myFixture.getLookupElements();
+		assertNotNull("Второй completion должен открыть popup", secondElements);
+		List<String> secondCompletions = Arrays.stream(secondElements)
+				.map(LookupElement::getLookupString)
+				.toList();
+		assertEquals("Второй вход не должен получить неполный контракт из cache: " + secondCompletions,
+				1, java.util.Collections.frequency(secondCompletions, "first_key"));
+		assertEquals("Собственный ключ второго входа должен остаться: " + secondCompletions,
+				1, java.util.Collections.frequency(secondCompletions, "second_key"));
+	}
+
+	public void testCallerArgumentReadContractUsesEffectiveMainMethodDeclarationOnly() {
+		String content =
+				"@inspect[data]\n" +
+						"$result[$data.old_key]\n" +
+						"\n" +
+						"@inspect[data]\n" +
+						"$result[$data.current_key]\n" +
+						"\n" +
+						"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspect[$value]\n" +
+						"$value.<caret>\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/effective_main_declaration.p",
+				content
+		);
+
+		assertEquals("Победившая декларация должна дать свой ключ ровно один раз: " + completions,
+				1, java.util.Collections.frequency(completions, "current_key"));
+		assertFalse("Ключ перекрытой декларации не должен попадать в runtime-контракт: " + completions,
+				completions.contains("old_key"));
+	}
+
+	public void testCallerArgumentReadContractUsesParser3SemicolonOrdinalInsideQuotes() {
+		String content =
+				"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspect['a;b';$value]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspect[first;second;third]\n" +
+						"$result[$second.wrong_key]\n" +
+						"$result[$third.right_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/parser3_semicolon_ordinal.p",
+				content
+		);
+
+		assertEquals("Неэкранированный ; в кавычках должен остаться разделителем Parser3: " + completions,
+				1, java.util.Collections.frequency(completions, "right_key"));
+		assertFalse("Кавычки не должны сдвигать ordinal аргумента: " + completions,
+				completions.contains("wrong_key"));
+	}
+
+	public void testCallerArgumentReadContractFlattensConsecutiveArgumentGroups() {
+		String content =
+				"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspectGrouped[fixed]($value)\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspectGrouped[first;second]\n" +
+						"$result[$second.grouped_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/consecutive_argument_groups.p",
+				content
+		);
+
+		assertEquals("Параметры последовательных групп вызова должны иметь общий ordinal: " + completions,
+				1, java.util.Collections.frequency(completions, "grouped_key"));
+	}
+
+	public void testCallerArgumentReadContractFollowsAliasInsideCalleeAcrossParameterReset() {
+		String content =
+				"@main[]\n" +
+						"$value[^hash::create[]]\n" +
+						"^inspectAliased[$value]\n" +
+						"$value.<caret>\n" +
+						"\n" +
+						"@inspectAliased[data]\n" +
+						"$alias[$data]\n" +
+						"$data[^hash::create[]]\n" +
+						"$result[$alias.alias_key]\n" +
+						"$result[$data.reset_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/callee_alias_before_reset.p",
+				content
+		);
+
+		assertEquals("Alias, захваченный до reset параметра, должен сохранить контракт исходного аргумента: "
+						+ completions,
+				1, java.util.Collections.frequency(completions, "alias_key"));
+		assertFalse("Чтение нового значения параметра после reset не должно обогащать старый аргумент: "
+						+ completions,
+				completions.contains("reset_key"));
+	}
+
+	public void testCallerArgumentReadContractKeepsMainParameterSeparateFromMainField() {
+		String fieldContent =
+				"@main[data]\n" +
+						"$MAIN:data[^hash::create[]]\n" +
+						"^inspectMainLocal[$data]\n" +
+						"$MAIN:data.<caret>\n" +
+						"\n" +
+						"@inspectMainLocal[value]\n" +
+						"$result[$value.local_key]\n";
+		List<String> fieldCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/main_parameter_field_isolation.p",
+				fieldContent
+		);
+		assertFalse("Параметр MAIN-метода не должен обогащать одноимённое поле $MAIN:: " + fieldCompletions,
+				fieldCompletions.contains("local_key"));
+		hideLookupAndCommit();
+
+		String parameterContent = fieldContent.replace("$MAIN:data.<caret>", "$data.<caret>");
+		List<String> parameterCompletions = completeKeepingLookup(
+				"www/caller_parameter_contract/main_parameter_local_value.p",
+				parameterContent
+		);
+		assertEquals("Сам параметр MAIN-метода должен получить контракт: " + parameterCompletions,
+				1, java.util.Collections.frequency(parameterCompletions, "local_key"));
+	}
+
+	public void testCallerArgumentReadContractKeepsClassParameterSeparateFromSelfField() {
+		String content =
+				"@CLASS\n" +
+						"ScopePage\n" +
+						"\n" +
+						"@run[data]\n" +
+						"$self.data[^hash::create[]]\n" +
+						"^self.inspectClassLocal[$data]\n" +
+						"$self.data.<caret>\n" +
+						"\n" +
+						"@inspectClassLocal[value]\n" +
+						"$result[$value.local_key]\n";
+		List<String> completions = completeKeepingLookup(
+				"www/caller_parameter_contract/class_parameter_field_isolation.p",
+				content
+		);
+
+		assertFalse("Параметр класса не должен обогащать одноимённое поле $self: " + completions,
+				completions.contains("local_key"));
 	}
 
 	public void testMethodParameterRootNavigationKeepsParameterWhenBaseFieldCarriesSameShape() {

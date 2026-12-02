@@ -236,20 +236,25 @@ public final class P3UseFileIndex extends FileBasedIndexExtension<String, List<P
 	}
 
 	/**
-	 * Возвращает USE из несохранённого документа или из готового индекса.
+	 * Возвращает активные USE из общего структурного кеша без индексации тел методов.
 	 */
 	public static @NotNull List<UseInfo> getUseInfosSmart(
 			@NotNull com.intellij.openapi.vfs.VirtualFile file,
 			@NotNull com.intellij.openapi.project.Project project,
 			boolean excludeComments
 	) {
+		if (!file.isValid()) return List.of();
+		boolean parserFile = ru.artlebedev.parser3.utils.Parser3FileUtils.isParser3File(file);
+		if (excludeComments && parserFile) {
+			return ru.artlebedev.parser3.visibility.P3ScopeSnapshotCache.getInstance(project).getActiveUseInfos(file);
+		}
 		com.intellij.openapi.fileEditor.FileDocumentManager documentManager =
 				com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
 		com.intellij.openapi.editor.Document document = documentManager.getCachedDocument(file);
 		if (document != null && documentManager.isDocumentUnsaved(document)) {
 			return parseUseInfosFromText(document.getText(), excludeComments);
 		}
-		if (excludeComments) return getUseInfosExcludingComments(file, project);
+		if (!parserFile) return List.of();
 
 		List<UseInfo> result = new ArrayList<>();
 		Map<String, List<UseInfo>> fileData = FileBasedIndex.getInstance()

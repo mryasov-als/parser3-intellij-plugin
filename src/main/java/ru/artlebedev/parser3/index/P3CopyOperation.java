@@ -36,8 +36,25 @@ public final class P3CopyOperation extends P3ParserOperation {
 			@Nullable String sourceExpression,
 			@Nullable P3OperationValueShape valueShape
 	) {
+		this(expression, root, segments, segmentOffsets, startOffset, endOffset,
+				ownerClass, ownerMethod, sourceExpression, valueShape, P3OperationEffect.CREATE_NEW_VALUE);
+	}
+
+	P3CopyOperation(
+			@NotNull String expression,
+			@NotNull String root,
+			@NotNull List<String> segments,
+			@NotNull List<Integer> segmentOffsets,
+			int startOffset,
+			int endOffset,
+			@Nullable String ownerClass,
+			@Nullable String ownerMethod,
+			@Nullable String sourceExpression,
+			@Nullable P3OperationValueShape valueShape,
+			@NotNull P3OperationEffect effect
+	) {
 		super(expression, root, segments, segmentOffsets, startOffset, endOffset,
-				ownerClass, ownerMethod, P3LookupMode.WRITE, P3OperationEffect.CREATE_NEW_VALUE, valueShape);
+				ownerClass, ownerMethod, P3LookupMode.WRITE, effect, valueShape);
 		this.sourceExpression = sourceExpression;
 	}
 }

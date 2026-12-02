@@ -26,6 +26,7 @@ import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiFile;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.NotNull;
+import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 import ru.artlebedev.parser3.utils.Parser3PsiUtils;
 import ru.artlebedev.parser3.utils.Parser3VariableTailUtils;
 import com.intellij.util.Alarm;
@@ -237,6 +238,18 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 				return scopedEnd;
 			}
 		}
+
+		if (prefixEnd < safeCaretOffset
+				&& Parser3IdentifierUtils.isIdentifierStart(originalText.charAt(prefixEnd))) {
+			int classEnd = prefixEnd + 1;
+			while (classEnd < safeCaretOffset
+					&& Parser3IdentifierUtils.isIdentifierChar(originalText.charAt(classEnd))) {
+				classEnd++;
+			}
+			if (classEnd < safeCaretOffset && originalText.charAt(classEnd) == ':') {
+				return classEnd + 1;
+			}
+		}
 		return prefixEnd;
 	}
 
@@ -370,6 +383,18 @@ public final class P3VariableInsertHandler implements InsertHandler<LookupElemen
 	static void showBasicCompletion(@NotNull Project project, @NotNull Editor editor) {
 		markVariableDotAutoPopup(editor);
 		PsiDocumentManager.getInstance(project).commitAllDocuments();
+		invokeBasicCompletion(project, editor);
+	}
+
+	static void showBasicCompletionWithoutEagerCommit(
+			@NotNull Project project,
+			@NotNull Editor editor
+	) {
+		markVariableDotAutoPopup(editor);
+		invokeBasicCompletion(project, editor);
+	}
+
+	private static void invokeBasicCompletion(@NotNull Project project, @NotNull Editor editor) {
 		new CodeCompletionHandlerBase(CompletionType.BASIC, false, true, false)
 				.invokeCompletion(project, editor);
 		selectFirstItemInAsyncLookup(project, editor);

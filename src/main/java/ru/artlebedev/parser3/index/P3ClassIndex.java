@@ -4,6 +4,8 @@ import com.intellij.openapi.components.Service;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
 import com.intellij.psi.search.GlobalSearchScope;
@@ -14,11 +16,15 @@ import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.visibility.P3ScopeContext;
+import ru.artlebedev.parser3.utils.Parser3FileTextUtils;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Сервис для поиска объявлений классов в Parser3 файлах.
@@ -33,6 +39,27 @@ public final class P3ClassIndex {
 
 	private final Project project;
 	private final PsiManager psiManager;
+	private final ThreadLocal<Map<String, List<P3ClassDeclaration>>> requestClassDeclarations = new ThreadLocal<>();
+	private final Map<VirtualFile, ClassFileSnapshot> classFileSnapshots = new LinkedHashMap<>(64, 0.75f, true) {
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<VirtualFile, ClassFileSnapshot> entry) {
+			return size() > 1024;
+		}
+	};
+
+	private record ClassFileRevision(long fileStamp, long documentStamp, boolean unsaved) {
+	}
+
+	private record ClassFileSnapshot(ClassFileRevision revision, Map<String, List<P3ClassFileIndex.ClassInfo>> data) {
+	}
+
+	private static @NotNull ClassFileRevision classFileRevision(@NotNull VirtualFile file) {
+		FileDocumentManager manager = FileDocumentManager.getInstance();
+		Document document = manager.getCachedDocument(file);
+		return new ClassFileRevision(file.getModificationStamp(),
+				document != null ? document.getModificationStamp() : -1L,
+				document != null && manager.isDocumentUnsaved(document));
+	}
 
 	public P3ClassIndex(@NotNull Project project) {
 		this.project = project;
@@ -43,10 +70,27 @@ public final class P3ClassIndex {
 		return project.getService(P3ClassIndex.class);
 	}
 
+	/** Объединяет повторные запросы классов внутри одного неизменного запроса resolver-а. */
+	<T> T withRequestClassCache(@NotNull Supplier<T> supplier) {
+		if (requestClassDeclarations.get() != null) return supplier.get();
+		requestClassDeclarations.set(new java.util.HashMap<>());
+		try {
+			return supplier.get();
+		} finally {
+			requestClassDeclarations.remove();
+		}
+	}
+
 	/**
 	 * Находит все объявления класса по имени.
 	 */
 	public @NotNull List<P3ClassDeclaration> findByName(@NotNull String name) {
+		Map<String, List<P3ClassDeclaration>> requestCache = requestClassDeclarations.get();
+		List<P3ClassDeclaration> cached = requestCache != null ? requestCache.get(name) : null;
+		if (cached != null) {
+			P3CompletionPerfLog.recordCache("classNameQuery", "requestHit");
+			return new ArrayList<>(cached);
+		}
 		List<P3ClassDeclaration> result = new ArrayList<>();
 		GlobalSearchScope scope = P3IndexMaintenance.getParser3IndexScope(project);
 
@@ -59,6 +103,7 @@ public final class P3ClassIndex {
 			result.addAll(findInFileByName(file, name));
 		}
 
+		if (requestCache != null) requestCache.put(name, List.copyOf(result));
 		return result;
 	}
 
@@ -280,19 +325,15 @@ public final class P3ClassIndex {
 			@NotNull String className,
 			@NotNull P3ClassFileIndex.ClassInfo info
 	) {
-		// Получаем методы этого класса из индекса (без PSI)
-		List<P3MethodDeclaration> methods = getMethodsInRange(file, info.startOffset, info.endOffset);
-
-		return new P3ClassDeclaration(
+		return P3ClassDeclaration.withLazyMethods(
 				className,
 				file,
 				info.startOffset,
 				info.endOffset,
 				info.baseClassName,
 				info.options,
-				methods,
-				"MAIN".equals(className),
-				null // PSI загружается лениво через getElement()
+				() -> getMethodsInRange(file, info.startOffset, info.endOffset),
+				"MAIN".equals(className)
 		);
 	}
 
@@ -300,7 +341,7 @@ public final class P3ClassIndex {
 	 * Получает методы в заданном диапазоне offset.
 	 * PSI element НЕ загружается — передаётся null, будет загружен лениво при навигации.
 	 */
-	private @NotNull List<P3MethodDeclaration> getMethodsInRange(
+	private @Nullable List<P3MethodDeclaration> getMethodsInRange(
 			@NotNull VirtualFile file,
 			int startOffset,
 			int endOffset
@@ -310,7 +351,7 @@ public final class P3ClassIndex {
 		// Убеждаемся что индекс актуален
 		com.intellij.openapi.project.DumbService dumbService = com.intellij.openapi.project.DumbService.getInstance(project);
 		if (dumbService.isDumb()) {
-			return result;
+			return null;
 		}
 
 		// Получаем все данные для этого файла напрямую
@@ -452,6 +493,17 @@ public final class P3ClassIndex {
 			@NotNull GlobalSearchScope scope
 	) {
 		try {
+			P3CompletionSymbolCache symbolCache = project.getServiceIfCreated(P3CompletionSymbolCache.class);
+			List<P3CompletionSymbolCache.ClassDescriptor> ready = symbolCache != null
+					? symbolCache.getReadyClassDeclarations(className) : null;
+			if (ready != null) {
+				java.util.LinkedHashSet<VirtualFile> files = new java.util.LinkedHashSet<>();
+				for (P3CompletionSymbolCache.ClassDescriptor descriptor : ready) {
+					if (descriptor.file.isValid() && scope.contains(descriptor.file)) files.add(descriptor.file);
+				}
+				P3CompletionPerfLog.recordCache("classNameQuery", "catalogHit");
+				return files;
+			}
 			P3CompletionPerfLog.recordIndexAccess("getContainingFiles", "parser3.classes");
 			return FileBasedIndex.getInstance().getContainingFiles(P3ClassFileIndex.NAME, className, scope);
 		} catch (RuntimeException e) {
@@ -470,8 +522,24 @@ public final class P3ClassIndex {
 			@NotNull VirtualFile file
 	) {
 		try {
-			P3CompletionPerfLog.recordIndexAccess("getFileData", "parser3.classes");
-			return FileBasedIndex.getInstance().getFileData(P3ClassFileIndex.NAME, file, project);
+			if (!file.isValid() || !ru.artlebedev.parser3.utils.Parser3FileUtils.isParser3File(file)) return Map.of();
+			ClassFileRevision revision = classFileRevision(file);
+			synchronized (classFileSnapshots) {
+				ClassFileSnapshot cached = classFileSnapshots.get(file);
+				if (cached != null && cached.revision.equals(revision)) {
+					P3CompletionPerfLog.recordCache("classFileFacts", "hit");
+					return cached.data;
+				}
+			}
+			String text = Parser3FileTextUtils.readTextForEditorOffsets(file);
+			if (text == null) return Map.of();
+			Map<String, List<P3ClassFileIndex.ClassInfo>> data = P3ClassFileIndex.indexText(text);
+			if (!classFileRevision(file).equals(revision)) throw new com.intellij.openapi.progress.ProcessCanceledException();
+			synchronized (classFileSnapshots) {
+				classFileSnapshots.put(file, new ClassFileSnapshot(revision, data));
+			}
+			P3CompletionPerfLog.recordCache("classFileFacts", "miss");
+			return data;
 		} catch (RuntimeException e) {
 			if (e instanceof com.intellij.openapi.progress.ProcessCanceledException) {
 				throw e;

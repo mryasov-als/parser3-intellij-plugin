@@ -237,9 +237,16 @@ public final class P3VariableParser {
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries,
 			@NotNull ru.artlebedev.parser3.utils.Parser3ClassUtils.CommentOffsetIndex commentOffsets
 	) {
+		ConditionalBranchIndex conditionalBranchIndex =
+				ConditionalBranchIndex.create(text, commentOffsets);
 		long operationsStart = P3CompletionPerfLog.now();
 		List<P3ParserOperation> operations = parseOperations(
-				text, classBoundaries, methodBoundaries, commentOffsets);
+				text,
+				classBoundaries,
+				methodBoundaries,
+				commentOffsets,
+				false,
+				conditionalBranchIndex);
 		P3CompletionPerfLog.recordStage("P3VariableParser", "stage=parseOperations",
 				P3CompletionPerfLog.now() - operationsStart);
 		long legacyStart = P3CompletionPerfLog.now();
@@ -251,7 +258,8 @@ public final class P3VariableParser {
 						classBoundaries,
 						methodBoundaries,
 						commentOffsets,
-						iteratorBindingParameterOffsets
+						iteratorBindingParameterOffsets,
+						conditionalBranchIndex
 				);
 		P3CompletionPerfLog.recordStage("P3VariableParser", "stage=parseLegacyVariables",
 				P3CompletionPerfLog.now() - legacyStart);
@@ -272,10 +280,10 @@ public final class P3VariableParser {
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries,
 			@NotNull ru.artlebedev.parser3.utils.Parser3ClassUtils.CommentOffsetIndex commentOffsets,
-			@NotNull Set<Integer> iteratorBindingParameterOffsets
+			@NotNull Set<Integer> iteratorBindingParameterOffsets,
+			@NotNull ConditionalBranchIndex conditionalBranchIndex
 	) {
 		Map<String, List<P3VariableFileIndex.VariableRecord>> result = new HashMap<>();
-		GuardedFallbackIndex guardedFallbackIndex = GuardedFallbackIndex.create(text);
 		int len = text.length();
 
 		for (int i = 0; i < len; i++) {
@@ -321,7 +329,7 @@ public final class P3VariableParser {
 							ParsedValue returnValue = parseValueContent(text, returnValuePos, len);
 							P3VariableFileIndex.VariableRecord returnInfo = makeInfoFromParsedValue(
 									caretPos, null, "result", returnValue, classBoundaries, methodBoundaries,
-									text, guardedFallbackIndex);
+									text, conditionalBranchIndex);
 							result.computeIfAbsent("result", k -> new ArrayList<>()).add(returnInfo);
 						}
 					}
@@ -739,6 +747,17 @@ public final class P3VariableParser {
 								+ " → hash addedKeys=" + addedKeys.keySet());
 
 						result.computeIfAbsent(indexKey, k -> new ArrayList<>()).add(addInfo);
+						propagateSyntheticReadChainToIteratorSource(
+								result,
+								indexKey,
+								dotChain,
+								dotChainOffsets,
+								dollarPos,
+								ownerClass,
+								ownerMethod,
+								classBoundaries,
+								methodBoundaries,
+								text);
 						i = chainPos; // перемещаем указатель только до конца сегмента, не через lookahead
 						continue;
 					}
@@ -768,7 +787,7 @@ public final class P3VariableParser {
 			// Создаём VariableRecord из ParsedValue
 			P3VariableFileIndex.VariableRecord info = makeInfoFromParsedValue(
 					offset, prefix, varName, pv, classBoundaries, methodBoundaries,
-					text, guardedFallbackIndex);
+					text, conditionalBranchIndex);
 
 			String indexKey = P3VariableFileIndex.buildIndexKey(prefix, varName);
 
@@ -957,7 +976,10 @@ public final class P3VariableParser {
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries
 	) {
 		if (compatibilityInfo != null && shouldKeepCompatibilityInfo(operation, compatibilityInfo)) {
-			return enrichCompatibilityInfoFromOperation(operation, compatibilityInfo);
+			return enrichClassObjectAliasInfo(
+					operation,
+					enrichCompatibilityInfoFromOperation(operation, compatibilityInfo)
+			);
 		}
 		VariableRootParts rootParts = splitVariableRoot(operation.root);
 		ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary ownerMethodBoundary =
@@ -969,6 +991,9 @@ public final class P3VariableParser {
 				ownerMethodBoundary,
 				text,
 				classBoundaries);
+		boolean isAdditive = operation.segments.size() > 1;
+		boolean isConditional = operation.segments.size() == 1
+				&& operation.effect == P3OperationEffect.MUTATE_CURRENT_VALUE;
 		if (operation.valueShape != null) {
 			return new P3VariableFileIndex.VariableRecord(
 					operation.startOffset,
@@ -984,16 +1009,18 @@ public final class P3VariableParser {
 					sourceVarKeyFromOperation(operation),
 					null,
 					null,
-					operation.segments.size() > 1,
+					isAdditive,
+					isConditional,
 					null);
 		}
 		if (compatibilityInfo != null) {
 			return compatibilityInfo;
 		}
 		if (operation instanceof P3AliasOperation aliasOperation) {
+			String classObjectName = classObjectAliasClassName(aliasOperation.sourceExpression);
 			return new P3VariableFileIndex.VariableRecord(
 					operation.startOffset,
-					P3VariableFileIndex.UNKNOWN_TYPE,
+					classObjectName != null ? classObjectName : P3VariableFileIndex.UNKNOWN_TYPE,
 					operation.ownerClass,
 					operation.ownerMethod,
 					null,
@@ -1001,7 +1028,13 @@ public final class P3VariableParser {
 					rootParts.prefix,
 					isLocal,
 					null,
-					sourceExpressionToVarKey(aliasOperation.sourceExpression));
+					null,
+					sourceExpressionToVarKey(aliasOperation.sourceExpression),
+					null,
+					null,
+					isAdditive,
+					isConditional,
+					null);
 		}
 		if (operation instanceof P3CopyOperation copyOperation) {
 			return new P3VariableFileIndex.VariableRecord(
@@ -1014,7 +1047,13 @@ public final class P3VariableParser {
 					rootParts.prefix,
 					isLocal,
 					null,
-					sourceExpressionToVarKey(copyOperation.sourceExpression));
+					null,
+					sourceExpressionToVarKey(copyOperation.sourceExpression),
+					null,
+					null,
+					isAdditive,
+					isConditional,
+					null);
 		}
 		if (operation instanceof P3AssignmentOperation) {
 			return new P3VariableFileIndex.VariableRecord(
@@ -1028,11 +1067,52 @@ public final class P3VariableParser {
 					isLocal,
 					null,
 					null,
+					null,
 					operation.segments.size() > 1 ? hashKeysFromNestedWriteOperation(operation) : null,
 					null,
-					operation.segments.size() > 1);
+					isAdditive,
+					isConditional,
+					null);
 		}
 		return null;
+	}
+
+	private static @NotNull P3VariableFileIndex.VariableRecord enrichClassObjectAliasInfo(
+			@NotNull P3ParserOperation operation,
+			@NotNull P3VariableFileIndex.VariableRecord info
+	) {
+		if (!(operation instanceof P3AliasOperation aliasOperation)) {
+			return info;
+		}
+		String classObjectName = classObjectAliasClassName(aliasOperation.sourceExpression);
+		if (classObjectName == null || classObjectName.equals(info.className)) {
+			return info;
+		}
+		return new P3VariableFileIndex.VariableRecord(
+				info.offset,
+				classObjectName,
+				info.ownerClass,
+				info.ownerMethod,
+				info.methodName,
+				info.targetClassName,
+				info.varPrefix,
+				info.isLocal,
+				info.columns,
+				info.columnShape,
+				info.sourceVarKey,
+				info.hashKeys,
+				info.hashSourceVars,
+				info.isAdditive,
+				info.isConditional,
+				info.receiverVarKey
+		);
+	}
+
+	static @Nullable String classObjectAliasClassName(@Nullable String sourceExpression) {
+		if (sourceExpression == null || sourceExpression.isEmpty()) {
+			return null;
+		}
+		return P3SourceRef.fromLegacy(sourceExpression).classObjectName();
 	}
 
 	private static @NotNull P3VariableFileIndex.VariableRecord enrichCompatibilityInfoFromOperation(
@@ -1061,6 +1141,7 @@ public final class P3VariableParser {
 				compatibilityInfo.hashKeys,
 				compatibilityInfo.hashSourceVars,
 				compatibilityInfo.isAdditive,
+				compatibilityInfo.isConditional,
 				compatibilityInfo.receiverVarKey);
 	}
 
@@ -1068,9 +1149,10 @@ public final class P3VariableParser {
 			@NotNull P3ParserOperation operation,
 			@NotNull P3VariableFileIndex.VariableRecord compatibilityInfo
 	) {
-		// Guarded root fallback уже распознан общим индексом условий и должен
-		// остаться additive после объединения с типизированной operation-моделью.
-		if (operation.segments.size() == 1 && compatibilityInfo.isAdditive) {
+		// Additive/условная root-запись уже распознана общим индексом и должна
+		// сохранить семантику после объединения с типизированной operation-моделью.
+		if (operation.segments.size() == 1
+				&& (compatibilityInfo.isAdditive || compatibilityInfo.isConditional)) {
 			return true;
 		}
 		// Простая запись в сегмент дополняет форму root-переменной, но не является новым root definition.
@@ -1267,7 +1349,8 @@ public final class P3VariableParser {
 				classBoundaries,
 				methodBoundaries,
 				commentOffsets,
-				false
+				false,
+				ConditionalBranchIndex.create(text, commentOffsets)
 		);
 	}
 
@@ -1277,6 +1360,24 @@ public final class P3VariableParser {
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries,
 			@NotNull ru.artlebedev.parser3.utils.Parser3ClassUtils.CommentOffsetIndex commentOffsets,
 			boolean acceptFinalLineBreak
+	) {
+		return parseOperations(
+				text,
+				classBoundaries,
+				methodBoundaries,
+				commentOffsets,
+				acceptFinalLineBreak,
+				ConditionalBranchIndex.create(text, commentOffsets)
+		);
+	}
+
+	private static @NotNull List<P3ParserOperation> parseOperations(
+			@NotNull String text,
+			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
+			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries,
+			@NotNull ru.artlebedev.parser3.utils.Parser3ClassUtils.CommentOffsetIndex commentOffsets,
+			boolean acceptFinalLineBreak,
+			@NotNull ConditionalBranchIndex conditionalBranchIndex
 	) {
 		List<P3ParserOperation> operations = new ArrayList<>();
 		Map<String, String> staticScalarValues = new HashMap<>();
@@ -1310,6 +1411,7 @@ public final class P3VariableParser {
 						acceptFinalLineBreak
 				);
 				if (operation != null) {
+					operation = markConditionalRootWrite(operation, conditionalBranchIndex);
 					operations.add(operation);
 					updateStaticScalarValues(staticScalarValues, operation);
 					if (operation instanceof P3AssignmentOperation assignmentOperation) {
@@ -1324,6 +1426,7 @@ public final class P3VariableParser {
 					operation = parseCaretOperation(text, i, len, classBoundaries, methodBoundaries);
 				}
 				if (operation != null) {
+					operation = markConditionalRootWrite(operation, conditionalBranchIndex);
 					operations.add(operation);
 				}
 				P3IteratorBindingOperation scopedBinding =
@@ -1343,6 +1446,64 @@ public final class P3VariableParser {
 
 		return P3ImplicitBindingSemantics.normalizeStaticallyKnownBindings(
 				operations);
+	}
+
+	private static @NotNull P3ParserOperation markConditionalRootWrite(
+			@NotNull P3ParserOperation operation,
+			@NotNull ConditionalBranchIndex conditionalBranchIndex
+	) {
+		if (operation.lookupMode != P3LookupMode.WRITE
+				|| operation.segments.size() != 1
+				|| !conditionalBranchIndex.contains(operation.startOffset)) {
+			return operation;
+		}
+		if (operation instanceof P3AssignmentOperation assignment) {
+			return new P3AssignmentOperation(
+					assignment.expression,
+					assignment.root,
+					assignment.segments,
+					assignment.segmentOffsets,
+					assignment.segmentEndOffsets,
+					assignment.segmentAccessKinds,
+					assignment.startOffset,
+					assignment.endOffset,
+					assignment.ownerClass,
+					assignment.ownerMethod,
+					assignment.rightHandExpression,
+					assignment.valueShape,
+					P3OperationEffect.MUTATE_CURRENT_VALUE
+			);
+		}
+		if (operation instanceof P3AliasOperation alias) {
+			return new P3AliasOperation(
+					alias.expression,
+					alias.root,
+					alias.segments,
+					alias.segmentOffsets,
+					alias.startOffset,
+					alias.endOffset,
+					alias.ownerClass,
+					alias.ownerMethod,
+					alias.sourceExpression,
+					P3OperationEffect.MUTATE_CURRENT_VALUE
+			);
+		}
+		if (operation instanceof P3CopyOperation copy) {
+			return new P3CopyOperation(
+					copy.expression,
+					copy.root,
+					copy.segments,
+					copy.segmentOffsets,
+					copy.startOffset,
+					copy.endOffset,
+					copy.ownerClass,
+					copy.ownerMethod,
+					copy.sourceExpression,
+					copy.valueShape,
+					P3OperationEffect.MUTATE_CURRENT_VALUE
+			);
+		}
+		return operation;
 	}
 
 	private static @NotNull Set<Integer> iteratorBindingParameterOffsets(
@@ -1370,6 +1531,10 @@ public final class P3VariableParser {
 		if (operation.lookupMode != P3LookupMode.WRITE || operation.segments.size() != 1) return;
 
 		String key = staticScalarContextKey(operation.ownerClass, operation.ownerMethod, operation.root);
+		if (operation.effect == P3OperationEffect.MUTATE_CURRENT_VALUE) {
+			staticScalarValues.remove(key);
+			return;
+		}
 		if (operation instanceof P3AssignmentOperation assignmentOperation) {
 			String staticValue = tryExtractStaticScalarValue(assignmentOperation.rightHandExpression);
 			if (staticValue != null) {
@@ -2885,6 +3050,7 @@ public final class P3VariableParser {
 		if (!Parser3IdentifierUtils.isIdentifierStart(firstChar)) return null;
 		pos++;
 		while (pos < chainLimit && isIdentChar(text.charAt(pos))) pos++;
+		pos = extendRootNameThroughHyphensForAssignment(text, pos, chainLimit);
 		String varName = text.substring(nameStart, pos);
 
 		if (prefix == null && pos < chainLimit && text.charAt(pos) == ':') {
@@ -2905,6 +3071,27 @@ public final class P3VariableParser {
 				chainLimit,
 				terminatorLimit
 		);
+	}
+
+	private static int extendRootNameThroughHyphensForAssignment(
+			@NotNull String text,
+			int simpleNameEnd,
+			int chainLimit
+	) {
+		if (simpleNameEnd >= chainLimit || text.charAt(simpleNameEnd) != '-') return simpleNameEnd;
+
+		int extendedNameEnd = simpleNameEnd;
+		while (extendedNameEnd < chainLimit
+				&& Parser3IdentifierUtils.isVariableIdentifierChar(text.charAt(extendedNameEnd))) {
+			extendedNameEnd++;
+		}
+		if (extendedNameEnd == simpleNameEnd || extendedNameEnd >= chainLimit) return simpleNameEnd;
+
+		int next = extendedNameEnd;
+		while (next < chainLimit && Character.isWhitespace(text.charAt(next))) next++;
+		return next < chainLimit && isParser3ValueBracket(text.charAt(next))
+				? extendedNameEnd
+				: simpleNameEnd;
 	}
 
 	private static @Nullable DotChainSegmentInfo parseDotChainSegment(
@@ -3152,6 +3339,14 @@ public final class P3VariableParser {
 		return toResolvedValue(parseArgumentValueContent(text, from, to, textLen));
 	}
 
+	static @NotNull P3ResolvedValue parseArgumentResolvedValueContent(
+			@NotNull String text,
+			@NotNull P3MethodCallArgumentSupport.ArgumentRange range
+	) {
+		if (range.openingBracket == '{') return P3ResolvedValue.of("junction", null, null, null, null, null, null);
+		return parseArgumentResolvedValueContent(text, range.start, range.end, text.length());
+	}
+
 	static @NotNull ParsedValue parseArgumentValueContent(
 			@NotNull String text,
 			int from,
@@ -3218,8 +3413,8 @@ public final class P3VariableParser {
 			}
 		}
 
-		if (bracket == '[' && containsTemplateExpression(text, pos, to)) {
-			// Шаблон с Parser3-выражением без hash/array/call/reference-формы даёт строковое значение.
+		if (bracket == '[' && (text.charAt(pos) == '<' || containsTemplateExpression(text, pos, to))) {
+			// HTML или шаблон с Parser3-выражением без hash/array/call/reference-формы даёт строковое значение.
 			return new ParsedValue("string");
 		}
 
@@ -3301,7 +3496,8 @@ public final class P3VariableParser {
 				return parseConstructor(text, callName, callNameStart, pos, to, textLen);
 			} else {
 				// ^name:method — статический вызов (одно двоеточие)
-				return parseStaticMethod(text, callName, callNameStart, pos, to, textLen);
+				return parseStaticMethod(
+						text, callName, callNameStart, pos, to, textLen, sourceSnapshotOffset);
 			}
 		} else if (text.charAt(pos) == '[' || text.charAt(pos) == '(' || text.charAt(pos) == '{') {
 			// ^callName[ / ^callName( / ^callName{ — вызов метода
@@ -3609,7 +3805,7 @@ public final class P3VariableParser {
 	 */
 	private static @NotNull ParsedValue parseStaticMethod(
 			@NotNull String text, @NotNull String callName, int callNameStart,
-			int afterColon, int to, int textLen) {
+			int afterColon, int to, int textLen, int sourceSnapshotOffset) {
 
 		// Пропускаем пробелы
 		int pos = afterColon;
@@ -3622,6 +3818,19 @@ public final class P3VariableParser {
 
 		if (methodName == null) {
 			return ParsedValue.unknown();
+		}
+
+		int afterMethod = pos;
+		while (afterMethod < to && Character.isWhitespace(text.charAt(afterMethod))) afterMethod++;
+		if (afterMethod < to && text.charAt(afterMethod) == '.') {
+			// ^Class:field.method[]: Class:field является receiver-ом, а не вызовом field.
+			return parseChainedDotMethodCall(
+					text,
+					callName + ":" + methodName,
+					afterMethod,
+					to,
+					textLen,
+					sourceSnapshotOffset);
 		}
 
 		boolean isBuiltin = ru.artlebedev.parser3.lang.Parser3BuiltinMethods.isBuiltinClass(callName);
@@ -4431,9 +4640,21 @@ public final class P3VariableParser {
 
 		while (pos < to && text.charAt(pos) == '.') {
 			int segStart = pos + 1;
-			int segEnd = segStart;
-			while (segEnd < to && isIdentChar(text.charAt(segEnd))) segEnd++;
-			if (segEnd == segStart) return ParsedValue.unknown();
+			int segEnd;
+			boolean dynamicSegment = false;
+			if (segStart < to && (text.charAt(segStart) == '['
+					|| text.charAt(segStart) == '('
+					|| text.charAt(segStart) == '{')) {
+				char open = text.charAt(segStart);
+				int close = findMatchingBracket(text, segStart, to, open);
+				if (close < 0) return ParsedValue.unknown();
+				segEnd = close + 1;
+				dynamicSegment = true;
+			} else {
+				segEnd = segStart;
+				while (segEnd < to && isIdentChar(text.charAt(segEnd))) segEnd++;
+				if (segEnd == segStart) return ParsedValue.unknown();
+			}
 
 			int afterSegment = segEnd;
 			while (afterSegment < to && Character.isWhitespace(text.charAt(afterSegment))) afterSegment++;
@@ -4445,7 +4666,10 @@ public final class P3VariableParser {
 				continue;
 			}
 
-			if (afterSegment < to && (text.charAt(afterSegment) == '[' || text.charAt(afterSegment) == '(' || text.charAt(afterSegment) == '{')) {
+			if (!dynamicSegment && afterSegment < to
+					&& (text.charAt(afterSegment) == '['
+					|| text.charAt(afterSegment) == '('
+					|| text.charAt(afterSegment) == '{')) {
 				return parseDotMethodCall(text, sourceVarName, methodDotPos, to, textLen, sourceSnapshotOffset);
 			}
 
@@ -4575,19 +4799,33 @@ public final class P3VariableParser {
 	 * Документация Parser3: $имя[значение1;значение2;...;значениеN] — массив.
 	 */
 	private static boolean containsTopLevelSemicolon(@NotNull String text, int from, int to) {
-		int depth = 0;
+		return findTopLevelValueSemicolon(text, from, to) >= 0;
+	}
+
+	private static int findTopLevelValueSemicolon(@NotNull String text, int from, int to) {
+		int squareDepth = 0;
+		int roundDepth = 0;
+		int curlyDepth = 0;
 		for (int i = from; i < to; i++) {
 			char c = text.charAt(i);
 			if (isEscapedByCaret(text, i)) continue;
-			if (c == '[' || c == '(' || c == '{') {
-				depth++;
-			} else if (c == ']' || c == ')' || c == '}') {
-				depth--;
-			} else if (c == ';' && depth == 0) {
-				return true;
+			if (c == '[') {
+				squareDepth++;
+			} else if (c == ']') {
+				if (squareDepth > 0) squareDepth--;
+			} else if (c == '(') {
+				roundDepth++;
+			} else if (c == ')') {
+				if (roundDepth > 0) roundDepth--;
+			} else if (c == '{') {
+				curlyDepth++;
+			} else if (c == '}') {
+				if (curlyDepth > 0) curlyDepth--;
+			} else if (c == ';' && squareDepth == 0 && roundDepth == 0 && curlyDepth == 0) {
+				return i;
 			}
 		}
-		return false;
+		return -1;
 	}
 
 	// === Парсинг массив-литералов ===
@@ -4607,33 +4845,18 @@ public final class P3VariableParser {
 		Map<String, P3HashEntry> elements = new LinkedHashMap<>();
 		int elementIndex = 0;
 		int elementStart = from;
-		int depth = 0;
-
-		for (int i = from; i <= to; i++) {
-			if (i < to) {
-				char c = text.charAt(i);
-				if (isEscapedByCaret(text, i)) continue;
-				if (c == '[' || c == '(' || c == '{') {
-					depth++;
-				} else if (c == ']' || c == ')' || c == '}') {
-					depth--;
-				} else if (c == ';' && depth == 0) {
-					// Конец элемента — анализируем
-					P3HashEntry info = analyzeArrayElement(text, elementStart, i, textLen);
-					// Запоминаем offset начала элемента для навигации
-					if (info.offset < 0) info = info.withOffset(elementStart);
-					elements.put(String.valueOf(elementIndex), info);
-					elementIndex++;
-					elementStart = i + 1;
-					continue;
-				}
-			} else {
-				// Последний элемент (после последней ;)
-				P3HashEntry info = analyzeArrayElement(text, elementStart, to, textLen);
-				if (info.offset < 0) info = info.withOffset(elementStart);
-				elements.put(String.valueOf(elementIndex), info);
-			}
+		int separator;
+		while ((separator = findTopLevelValueSemicolon(text, elementStart, to)) >= 0) {
+			P3HashEntry info = analyzeArrayElement(text, elementStart, separator, textLen);
+			if (info.offset < 0) info = info.withOffset(elementStart);
+			elements.put(String.valueOf(elementIndex), info);
+			elementIndex++;
+			elementStart = separator + 1;
 		}
+
+		P3HashEntry info = analyzeArrayElement(text, elementStart, to, textLen);
+		if (info.offset < 0) info = info.withOffset(elementStart);
+		elements.put(String.valueOf(elementIndex), info);
 
 		return elements.isEmpty() ? null : elements;
 	}
@@ -4951,7 +5174,7 @@ public final class P3VariableParser {
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.ClassBoundary> classBoundaries,
 			@NotNull List<ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary> methodBoundaries,
 			@NotNull String text,
-			@NotNull GuardedFallbackIndex guardedFallbackIndex
+			@NotNull ConditionalBranchIndex conditionalBranchIndex
 	) {
 		String ownerClass = ru.artlebedev.parser3.utils.Parser3ClassUtils.findOwnerClass(offset, classBoundaries);
 		ru.artlebedev.parser3.utils.Parser3ClassUtils.MethodBoundary ownerMethodBoundary =
@@ -4970,46 +5193,57 @@ public final class P3VariableParser {
 				offset, pv.className, ownerClass, ownerMethod,
 				pv.methodName, targetClassName, prefix, isLocal,
 				pv.columns, pv.columnShape, pv.sourceVarKey, pv.hashKeys, pv.hashSourceVars,
-				isGuardedFallbackHashAssignment(guardedFallbackIndex, offset, prefix, varName, pv),
+				isGuardedFallbackHashAssignment(
+						conditionalBranchIndex,
+						offset,
+						prefix,
+						varName,
+						pv),
+				conditionalBranchIndex.contains(offset),
 				pv.receiverVarKey);
 	}
 
 	// === Вспомогательные методы ===
 
 	private static boolean isGuardedFallbackHashAssignment(
-			@NotNull GuardedFallbackIndex guardedFallbackIndex,
+			@NotNull ConditionalBranchIndex conditionalBranchIndex,
 			int offset,
 			@Nullable String prefix,
 			@NotNull String varName,
 			@NotNull ParsedValue pv
 	) {
-		if (!"hash".equals(pv.className)) {
-			return false;
-		}
+		if (!"hash".equals(pv.className)) return false;
 		String variableText = "$" + (prefix != null ? prefix : "") + varName;
-		return guardedFallbackIndex.contains(offset, variableText);
+		return conditionalBranchIndex.containsGuardedFallback(offset, variableText);
 	}
 
-	private static final class GuardedFallbackIndex {
-		private static final GuardedFallbackIndex EMPTY =
-				new GuardedFallbackIndex(Map.of(), new int[0]);
+	private static final class ConditionalBranchIndex {
+		private static final ConditionalBranchIndex EMPTY =
+				new ConditionalBranchIndex(GuardIntervals.create(List.of()), Map.of(), new int[0]);
 
-		private final @NotNull Map<String, GuardIntervals> intervalsByVariable;
+		private final @NotNull GuardIntervals intervals;
+		private final @NotNull Map<String, GuardIntervals> guardedIntervalsByVariable;
 		private final int @NotNull [] blockingIfOffsets;
 
-		private GuardedFallbackIndex(
-				@NotNull Map<String, GuardIntervals> intervalsByVariable,
+		private ConditionalBranchIndex(
+				@NotNull GuardIntervals intervals,
+				@NotNull Map<String, GuardIntervals> guardedIntervalsByVariable,
 				int @NotNull [] blockingIfOffsets
 		) {
-			this.intervalsByVariable = intervalsByVariable;
+			this.intervals = intervals;
+			this.guardedIntervalsByVariable = guardedIntervalsByVariable;
 			this.blockingIfOffsets = blockingIfOffsets;
 		}
 
-		static @NotNull GuardedFallbackIndex create(@NotNull String text) {
+		static @NotNull ConditionalBranchIndex create(
+				@NotNull String text,
+				@NotNull ru.artlebedev.parser3.utils.Parser3ClassUtils.CommentOffsetIndex commentOffsets
+		) {
 			int firstIf = text.indexOf("^if");
 			if (firstIf < 0) return EMPTY;
 
-			Map<String, List<GuardInterval>> mutableIntervals = new HashMap<>();
+			List<GuardInterval> mutableIntervals = new ArrayList<>();
+			Map<String, List<GuardInterval>> mutableGuardedIntervals = new HashMap<>();
 			List<Integer> blockers = new ArrayList<>();
 			int searchStart = firstIf;
 			while (searchStart < text.length()) {
@@ -5017,6 +5251,10 @@ public final class P3VariableParser {
 				int ifPos = text.indexOf("^if", searchStart);
 				if (ifPos < 0) break;
 				searchStart = ifPos + 1;
+				if (commentOffsets.contains(ifPos)
+						|| ru.artlebedev.parser3.lexer.Parser3LexerUtils.isEscapedByCaret(text, ifPos)) {
+					continue;
+				}
 
 				int conditionOpen = skipWhitespace(text, ifPos + 3);
 				if (conditionOpen >= text.length()) {
@@ -5024,57 +5262,70 @@ public final class P3VariableParser {
 					continue;
 				}
 				char conditionBracket = text.charAt(conditionOpen);
-				if (conditionBracket != '(' && conditionBracket != '[' && conditionBracket != '{') {
-					continue;
-				}
+				if (!isBranchBracket(conditionBracket)) continue;
 				int conditionClose = findMatchingBracket(
 						text, conditionOpen, text.length(), conditionBracket);
 				if (conditionClose < 0) {
 					blockers.add(ifPos);
 					continue;
 				}
-				int bodyOpen = skipWhitespace(text, conditionClose + 1);
-				if (bodyOpen >= text.length()) {
+
+				int trueBodyOpen = skipWhitespace(text, conditionClose + 1);
+				if (trueBodyOpen >= text.length()) {
 					blockers.add(ifPos);
 					continue;
 				}
-				char bodyBracket = text.charAt(bodyOpen);
-				if (bodyBracket != '(' && bodyBracket != '[' && bodyBracket != '{') {
-					continue;
-				}
-				int bodyClose = findMatchingBracket(text, bodyOpen, text.length(), bodyBracket);
-				if (bodyClose < 0) {
+				char trueBodyBracket = text.charAt(trueBodyOpen);
+				if (!isBranchBracket(trueBodyBracket)) continue;
+				int trueBodyClose = findMatchingBracket(
+						text, trueBodyOpen, text.length(), trueBodyBracket);
+				if (trueBodyClose < 0) {
 					blockers.add(ifPos);
 					continue;
+				}
+				GuardInterval trueInterval = new GuardInterval(ifPos, trueBodyOpen, trueBodyClose);
+				mutableIntervals.add(trueInterval);
+				String guardedVariable = extractNegatedVariableText(
+						text, conditionOpen + 1, conditionClose);
+				if (guardedVariable != null) {
+					mutableGuardedIntervals.computeIfAbsent(
+							guardedVariable,
+							ignored -> new ArrayList<>()).add(trueInterval);
 				}
 
-				String variableText = extractNegatedVariableText(
-						text, conditionOpen + 1, conditionClose);
-				if (variableText != null) {
-					mutableIntervals.computeIfAbsent(variableText, ignored -> new ArrayList<>())
-							.add(new GuardInterval(ifPos, bodyOpen, bodyClose));
+				int falseBodyOpen = skipWhitespace(text, trueBodyClose + 1);
+				int falseBodyClose = matchingBracketEnd(text, falseBodyOpen);
+				if (falseBodyClose >= 0) {
+					mutableIntervals.add(new GuardInterval(ifPos, falseBodyOpen, falseBodyClose));
 				}
 			}
 
 			if (mutableIntervals.isEmpty() && blockers.isEmpty()) return EMPTY;
-			Map<String, GuardIntervals> intervals = new HashMap<>(mutableIntervals.size());
-			for (Map.Entry<String, List<GuardInterval>> entry : mutableIntervals.entrySet()) {
-				intervals.put(entry.getKey(), GuardIntervals.create(entry.getValue()));
+			Map<String, GuardIntervals> guardedIntervals = new HashMap<>(mutableGuardedIntervals.size());
+			for (Map.Entry<String, List<GuardInterval>> entry : mutableGuardedIntervals.entrySet()) {
+				guardedIntervals.put(entry.getKey(), GuardIntervals.create(entry.getValue()));
 			}
 			int[] blockingOffsets = new int[blockers.size()];
-			for (int i = 0; i < blockers.size(); i++) {
-				blockingOffsets[i] = blockers.get(i);
+			for (int index = 0; index < blockers.size(); index++) {
+				blockingOffsets[index] = blockers.get(index);
 			}
-			return new GuardedFallbackIndex(intervals, blockingOffsets);
+			return new ConditionalBranchIndex(
+					GuardIntervals.create(mutableIntervals),
+					guardedIntervals,
+					blockingOffsets);
 		}
 
-		boolean contains(int offset, @NotNull String variableText) {
-			GuardIntervals intervals = intervalsByVariable.get(variableText);
-			if (intervals == null) return false;
+		boolean contains(int offset) {
+			return intervals.contains(offset);
+		}
+
+		boolean containsGuardedFallback(int offset, @NotNull String variableText) {
+			GuardIntervals guardedIntervals = guardedIntervalsByVariable.get(variableText);
+			if (guardedIntervals == null) return false;
 			int blocker = latestBlockingIfBefore(offset);
 			return blocker < 0
-					? intervals.contains(offset)
-					: intervals.containsAfterBlocker(offset, blocker);
+					? guardedIntervals.contains(offset)
+					: guardedIntervals.containsAfterBlocker(offset, blocker);
 		}
 
 		private int latestBlockingIfBefore(int offset) {
@@ -5089,6 +5340,17 @@ public final class P3VariableParser {
 				}
 			}
 			return high >= 0 ? blockingIfOffsets[high] : -1;
+		}
+
+		private static int matchingBracketEnd(@NotNull String text, int openOffset) {
+			if (openOffset < 0 || openOffset >= text.length()) return -1;
+			char bracket = text.charAt(openOffset);
+			if (!isBranchBracket(bracket)) return -1;
+			return findMatchingBracket(text, openOffset, text.length(), bracket);
+		}
+
+		private static boolean isBranchBracket(char bracket) {
+			return bracket == '(' || bracket == '[' || bracket == '{';
 		}
 	}
 
@@ -5151,8 +5413,8 @@ public final class P3VariableParser {
 		}
 
 		boolean containsAfterBlocker(int offset, int blocker) {
-			for (int i = byIfOffset.size() - 1; i >= 0; i--) {
-				GuardInterval interval = byIfOffset.get(i);
+			for (int index = byIfOffset.size() - 1; index >= 0; index--) {
+				GuardInterval interval = byIfOffset.get(index);
 				if (interval.ifOffset >= offset) continue;
 				if (interval.ifOffset <= blocker) return false;
 				if (interval.bodyOpen < offset && interval.bodyClose > offset) return true;
@@ -5211,6 +5473,7 @@ public final class P3VariableParser {
 		return !isIdentChar(next) && next != '.' && next != ':';
 	}
 
+	@SuppressWarnings("unused")
 	private static boolean isInsideNegatedVariableIfBody(
 			@NotNull String text,
 			int offset,
@@ -5219,33 +5482,28 @@ public final class P3VariableParser {
 		int ifPos = text.lastIndexOf("^if", Math.min(offset, text.length()));
 		while (ifPos >= 0) {
 			int conditionOpen = skipWhitespace(text, ifPos + 3);
-			if (conditionOpen >= text.length()) {
-				return false;
-			}
+			if (conditionOpen >= text.length()) return false;
 			char conditionBracket = text.charAt(conditionOpen);
 			if (conditionBracket != '(' && conditionBracket != '[' && conditionBracket != '{') {
 				ifPos = text.lastIndexOf("^if", ifPos - 1);
 				continue;
 			}
-			int conditionClose = findMatchingBracket(text, conditionOpen, text.length(), conditionBracket);
-			if (conditionClose < 0) {
-				return false;
-			}
+			int conditionClose = findMatchingBracket(
+					text, conditionOpen, text.length(), conditionBracket);
+			if (conditionClose < 0) return false;
 			int bodyOpen = skipWhitespace(text, conditionClose + 1);
-			if (bodyOpen >= text.length()) {
-				return false;
-			}
+			if (bodyOpen >= text.length()) return false;
 			char bodyBracket = text.charAt(bodyOpen);
 			if (bodyBracket != '(' && bodyBracket != '[' && bodyBracket != '{') {
 				ifPos = text.lastIndexOf("^if", ifPos - 1);
 				continue;
 			}
 			int bodyClose = findMatchingBracket(text, bodyOpen, text.length(), bodyBracket);
-			if (bodyClose < 0) {
-				return false;
-			}
+			if (bodyClose < 0) return false;
 			if (offset > bodyOpen && offset < bodyClose
-					&& isNegatedVariableCondition(text.substring(conditionOpen + 1, conditionClose), variableText)) {
+					&& isNegatedVariableCondition(
+							text.substring(conditionOpen + 1, conditionClose),
+							variableText)) {
 				return true;
 			}
 			ifPos = text.lastIndexOf("^if", ifPos - 1);
@@ -5253,19 +5511,12 @@ public final class P3VariableParser {
 		return false;
 	}
 
-	private static int skipWhitespace(@NotNull String text, int pos) {
-		int result = pos;
-		while (result < text.length() && Character.isWhitespace(text.charAt(result))) {
-			result++;
-		}
-		return result;
-	}
-
-	private static boolean isNegatedVariableCondition(@NotNull String condition, @NotNull String variableText) {
+	private static boolean isNegatedVariableCondition(
+			@NotNull String condition,
+			@NotNull String variableText
+	) {
 		int pos = skipWhitespace(condition, 0);
-		if (pos >= condition.length() || condition.charAt(pos) != '!') {
-			return false;
-		}
+		if (pos >= condition.length() || condition.charAt(pos) != '!') return false;
 		pos = skipWhitespace(condition, pos + 1);
 		if (startsWithWord(condition, pos, "def")) {
 			pos = skipWhitespace(condition, pos + 3);
@@ -5274,11 +5525,29 @@ public final class P3VariableParser {
 	}
 
 	private static boolean startsWithWord(@NotNull String text, int pos, @NotNull String word) {
-		if (!text.startsWith(word, pos)) {
-			return false;
-		}
+		if (!text.startsWith(word, pos)) return false;
 		int end = pos + word.length();
 		return end >= text.length() || !isIdentChar(text.charAt(end));
+	}
+
+	private static boolean startsWithVariable(
+			@NotNull String text,
+			int pos,
+			@NotNull String variableText
+	) {
+		if (!text.startsWith(variableText, pos)) return false;
+		int end = pos + variableText.length();
+		if (end >= text.length()) return true;
+		char next = text.charAt(end);
+		return !isIdentChar(next) && next != '.' && next != ':';
+	}
+
+	private static int skipWhitespace(@NotNull String text, int pos) {
+		int result = pos;
+		while (result < text.length() && Character.isWhitespace(text.charAt(result))) {
+			result++;
+		}
+		return result;
 	}
 
 	private static boolean matchesCaretWord(
@@ -5291,18 +5560,6 @@ public final class P3VariableParser {
 		return end <= limit
 				&& text.regionMatches(start, word, 0, word.length())
 				&& (end >= text.length() || !isIdentChar(text.charAt(end)));
-	}
-
-	private static boolean startsWithVariable(@NotNull String text, int pos, @NotNull String variableText) {
-		if (!text.startsWith(variableText, pos)) {
-			return false;
-		}
-		int end = pos + variableText.length();
-		if (end >= text.length()) {
-			return true;
-		}
-		char next = text.charAt(end);
-		return !isIdentChar(next) && next != '.' && next != ':';
 	}
 
 	/**
@@ -5385,9 +5642,11 @@ public final class P3VariableParser {
 				continue;
 			}
 			if (c == '"' && !inSingleQuote) {
-				// В параметрах Parser3 встречается $.encloser["]: это значение кавычки,
-				// а не начало строки до конца присваивания.
-				if (i + 1 < limit && i + 1 < length && text.charAt(i + 1) == closeCh) {
+				// Пока строка не открыта, $.encloser["] задаёт сам символ кавычки.
+				if (!inDoubleQuote
+						&& i + 1 < limit
+						&& i + 1 < length
+						&& text.charAt(i + 1) == closeCh) {
 					continue;
 				}
 				inDoubleQuote = !inDoubleQuote;

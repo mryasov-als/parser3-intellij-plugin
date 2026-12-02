@@ -1,6 +1,7 @@
 package ru.artlebedev.parser3;
 
 import com.intellij.codeInsight.completion.CompletionType;
+import com.intellij.codeInsight.completion.CompletionUtilCore;
 import com.intellij.codeInsight.AutoPopupController;
 import com.intellij.codeInsight.editorActions.CompletionAutoPopupHandler;
 import com.intellij.codeInsight.lookup.Lookup;
@@ -9,15 +10,22 @@ import com.intellij.codeInsight.lookup.LookupManager;
 import com.intellij.codeInsight.lookup.impl.LookupImpl;
 import com.intellij.injected.editor.DocumentWindow;
 import com.intellij.injected.editor.EditorWindow;
+import com.intellij.lang.injection.InjectedLanguageManager;
 import com.intellij.openapi.editor.Editor;
+import com.intellij.openapi.util.Pair;
+import com.intellij.openapi.util.TextRange;
+import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiFile;
+import com.intellij.psi.PsiLanguageInjectionHost;
 import com.intellij.psi.util.PsiTreeUtil;
 import com.intellij.testFramework.EditorTestUtil;
 import com.intellij.testFramework.TestModeFlags;
 import ru.artlebedev.parser3.injector.InjectorUtils;
 import ru.artlebedev.parser3.psi.Parser3CssBlock;
+import ru.artlebedev.parser3.psi.Parser3HtmlBlock;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -60,6 +68,70 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 		);
 	}
 
+	public void testCssCompletionKeepsSingleInjectedRootAfterFullDocumentWasRequested() {
+		PsiFile configuredFile = createParser3File(
+				"css_single_root_after_expression.p",
+				"@main[]\n" +
+						"<style>\n" +
+						"\t.item {\n" +
+						"\t\tcolor: red;\n" +
+						"\t\t$value\n" +
+						"\t\t<caret>\n" +
+						"\t}\n" +
+						"</style>\n"
+		);
+		InjectedLanguageManager manager = InjectedLanguageManager.getInstance(getProject());
+		PsiFile hostFile = manager.getTopLevelFile(configuredFile);
+		List<Parser3CssBlock> cssBlocks = new ArrayList<>();
+		for (PsiElement child = hostFile.getFirstChild(); child != null; child = child.getNextSibling()) {
+			if (child instanceof Parser3CssBlock) {
+				cssBlocks.add((Parser3CssBlock) child);
+			}
+		}
+		assertTrue("В fixture должно быть несколько CSS host-ов", cssBlocks.size() >= 2);
+
+		PsiFile firstInjected = getInjectedFile(manager, cssBlocks.get(0));
+		Parser3CssBlock caretHost = cssBlocks.get(cssBlocks.size() - 1);
+		List<Pair<PsiElement, TextRange>> lateHostInjections = manager.getInjectedPsiFiles(caretHost);
+		if (lateHostInjections != null) {
+			for (Pair<PsiElement, TextRange> injection : lateHostInjections) {
+				assertSame("Поздний CSS host не должен создавать пересекающийся injected-root",
+						firstInjected, injection.first.getContainingFile());
+			}
+		}
+
+		Lookup lookup = typeAndWaitForAutoPopup("bord", "border");
+		assertAutoPopupLookup("border", lookup);
+
+		List<PsiFile> cachedCssFiles = manager.getCachedInjectedDocumentsInRange(
+				hostFile,
+				caretHost.getTextRange()
+		).stream()
+				.map(document -> PsiDocumentManager.getInstance(getProject()).getCachedPsiFile(document))
+				.filter(file -> file != null && "CSS".equals(file.getLanguage().getID()))
+				.collect(Collectors.toList());
+		assertEquals("Поздний CSS host должен покрываться только одним физическим injected-root",
+				1, cachedCssFiles.size());
+		assertSame("Физический CSS injected-root не должен подменяться focused-root",
+				firstInjected, cachedCssFiles.get(0));
+	}
+
+	public void testRegularPsiCopyDoesNotActAsCompletionInjectionHost() {
+		PsiFile configuredFile = createParser3File(
+				"regular_psi_copy_injection_owner.p",
+				"@main[]\n<div>value</div>\n"
+		);
+		PsiFile hostFile = InjectedLanguageManager.getInstance(getProject()).getTopLevelFile(configuredFile);
+		PsiFile copy = (PsiFile) hostFile.copy();
+		assertNotSame("Fixture должна создать отдельную PSI-копию", hostFile, copy);
+		assertNotSame("Обычная PSI-копия должна ссылаться на original file", copy, copy.getOriginalFile());
+		Parser3HtmlBlock copyHost = PsiTreeUtil.findChildOfType(copy, Parser3HtmlBlock.class);
+		assertNotNull("В PSI-копии должен сохраниться HTML host", copyHost);
+
+		assertFalse("Обычная PSI-копия не должна отключать first-host fast-path",
+				InjectorUtils.isCompletionCopyHost(copyHost));
+	}
+
 	public void testHtmlTagCompletionWorksInSingleLineMarkup() {
 		assertCompletionContains(
 				"html_single_line_completion.p",
@@ -85,6 +157,83 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 				"@main[]\n<div data-value=\"$value\" cla<caret>></div>\n",
 				"class"
 		);
+	}
+
+	public void testHtmlCompletionKeepsSingleInjectedRootAfterFullDocumentWasRequested() {
+		PsiFile configuredFile = createParser3File(
+				"html_single_root_after_assignments.p",
+				"@main[]\n" +
+						"<div>one</div>\n" +
+						"$markup{<div>value</div>}\n" +
+						"<div>two</div>\n" +
+						"$markup2[<div>value</div>]\n" +
+						"<div><caret></div>\n"
+		);
+		InjectedLanguageManager manager = InjectedLanguageManager.getInstance(getProject());
+		PsiFile hostFile = manager.getTopLevelFile(configuredFile);
+		List<Parser3HtmlBlock> htmlBlocks = new ArrayList<>();
+		for (PsiElement child = hostFile.getFirstChild(); child != null; child = child.getNextSibling()) {
+			if (child instanceof Parser3HtmlBlock) {
+				htmlBlocks.add((Parser3HtmlBlock) child);
+			}
+		}
+		assertTrue("В fixture должно быть несколько HTML host-ов", htmlBlocks.size() >= 2);
+
+		PsiFile firstInjected = getInjectedFile(manager, htmlBlocks.get(0));
+		Parser3HtmlBlock caretHost = htmlBlocks.get(htmlBlocks.size() - 1);
+
+		Lookup lookup = typeAndWaitForAutoPopup("<stro", "strong");
+		assertAutoPopupLookup("strong", lookup);
+
+		List<DocumentWindow> cachedDocuments = manager.getCachedInjectedDocumentsInRange(
+				hostFile,
+				caretHost.getTextRange()
+		);
+		assertEquals("Поздний HTML host должен покрываться только одним физическим injected-root",
+				1, cachedDocuments.size());
+		PsiFile cachedInjected = PsiDocumentManager.getInstance(getProject())
+				.getCachedPsiFile(cachedDocuments.get(0));
+		assertSame("Физический HTML injected-root не должен подменяться focused-root",
+				firstInjected, cachedInjected);
+	}
+
+	public void testParser3CompletionInsideCurlyAssignmentDoesNotInjectUnrelatedOuterHtmlHosts() {
+		assertCompletionContains(
+				"parser3_completion_inside_curly_assignment.p",
+				"@main[]\n" +
+						"$data[\n" +
+						"\t$.name[test]\n" +
+						"]\n" +
+						"<div>outside</div>\n" +
+						"$markup{\n" +
+						"\t$data.na<caret>\n" +
+						"}\n",
+				"name"
+		);
+	}
+
+	public void testCompletionCopyDummyHostDoesNotRegisterUnrelatedHtmlParts() {
+		PsiFile configuredFile = createParser3File(
+				"completion_copy_dummy_host.p",
+				"@main[]\n" +
+						"<div>outside</div>\n" +
+						"^if(\n" +
+						"\t" + CompletionUtilCore.DUMMY_IDENTIFIER_TRIMMED + "\n"
+		);
+		InjectedLanguageManager manager = InjectedLanguageManager.getInstance(getProject());
+		PsiFile hostFile = manager.getTopLevelFile(configuredFile);
+		PsiFile completionCopy = (PsiFile) hostFile.copy();
+		Parser3HtmlBlock dummyHost = PsiTreeUtil.findChildrenOfType(completionCopy, Parser3HtmlBlock.class).stream()
+				.filter(block -> block.getText().contains(CompletionUtilCore.DUMMY_IDENTIFIER_TRIMMED))
+				.findFirst()
+				.orElse(null);
+		assertNotNull("Completion-копия должна содержать dummy HTML host", dummyHost);
+		assertTrue("Dummy host должен распознаваться как completion-копия",
+				InjectorUtils.isCompletionCopyHost(dummyHost));
+
+		List<Pair<PsiElement, TextRange>> injected = manager.getInjectedPsiFiles(dummyHost);
+		assertTrue("Dummy host внутри Parser3-кода не должен получать чужую HTML-инъекцию",
+				injected == null || injected.isEmpty());
 	}
 
 	public void testCssPropertyAutoPopupWorksAfterLineBreak() {
@@ -146,6 +295,22 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 		);
 	}
 
+	public void testHtmlAutoPopupConfidenceIgnoresParser3LessThanOperator() {
+		assertParser3AutoPopupConfidence(
+				"html_autopopup_after_less_than_operator.p",
+				"@main[]\n^if($left < $right){\n\ttext<caret>\n}\n",
+				com.intellij.util.ThreeState.YES
+		);
+	}
+
+	public void testHtmlAutoPopupConfidenceIgnoresPlainText() {
+		assertParser3AutoPopupConfidence(
+				"html_plain_text_autopopup_confidence.p",
+				"@main[]\n<div>text<caret></div>\n",
+				com.intellij.util.ThreeState.YES
+		);
+	}
+
 	public void testFocusedCssContextIsBoundedBySourceLength() {
 		StringBuilder content = new StringBuilder("@main[]\n<style>\n.remote-marker {");
 		for (int i = 0; i < 700; i++) {
@@ -203,6 +368,11 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 			String expectedLookup
 	) {
 		createParser3File(fileName, content);
+		Lookup lookup = typeAndWaitForAutoPopup(typedText, expectedLookup);
+		assertAutoPopupLookup(expectedLookup, lookup);
+	}
+
+	private Lookup typeAndWaitForAutoPopup(String typedText, String expectedLookup) {
 		Editor editor = myFixture.getEditor();
 		Editor hostEditor = editor instanceof EditorWindow
 				? ((EditorWindow) editor).getDelegate()
@@ -222,7 +392,10 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 			com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents();
 		});
 
-		Lookup lookup = waitForLookupContaining(hostEditor, expectedLookup, 5, TimeUnit.SECONDS);
+		return waitForLookupContaining(hostEditor, expectedLookup, 5, TimeUnit.SECONDS);
+	}
+
+	private void assertAutoPopupLookup(String expectedLookup, Lookup lookup) {
 		assertNotNull("После обычного набора должен открыться popup для " + expectedLookup, lookup);
 		List<String> names = lookup.getItems().stream()
 				.map(LookupElement::getLookupString)
@@ -237,6 +410,26 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 				0, ((LookupImpl) lookup).getSelectedIndex());
 	}
 
+	private void assertParser3AutoPopupConfidence(
+			String fileName,
+			String content,
+			com.intellij.util.ThreeState expected
+	) {
+		PsiFile configuredFile = createParser3File(fileName, content);
+		InjectedLanguageManager manager = InjectedLanguageManager.getInstance(getProject());
+		PsiFile hostFile = manager.getTopLevelFile(configuredFile);
+		int hostOffset = myFixture.getEditor().getCaretModel().getOffset();
+		if (myFixture.getEditor().getDocument() instanceof DocumentWindow) {
+			hostOffset = ((DocumentWindow) myFixture.getEditor().getDocument()).injectedToHost(hostOffset);
+		}
+		PsiElement contextElement = hostFile.findElementAt(Math.max(0, hostOffset - 1));
+		assertNotNull("В Parser3 host-файле должен быть PSI element перед caret", contextElement);
+
+		com.intellij.util.ThreeState actual = new ru.artlebedev.parser3.lang.Parser3CompletionConfidence()
+				.shouldSkipAutopopup(contextElement, hostFile, hostOffset);
+		assertEquals("HTML auto-popup gate должен вернуть ожидаемое решение", expected, actual);
+	}
+
 	private Lookup findActiveLookup(Editor hostEditor) {
 		Editor editor = myFixture.getEditor();
 		Lookup lookup = LookupManager.getActiveLookup(editor);
@@ -244,6 +437,16 @@ public class x32_MultilineInjectedLanguageCompletionTest extends Parser3TestCase
 			lookup = LookupManager.getActiveLookup(((EditorWindow) editor).getDelegate());
 		}
 		return lookup != null ? lookup : LookupManager.getActiveLookup(hostEditor);
+	}
+
+	private <T extends PsiLanguageInjectionHost> PsiFile getInjectedFile(
+			InjectedLanguageManager manager,
+			T host
+	) {
+		List<Pair<PsiElement, TextRange>> injected = manager.getInjectedPsiFiles(host);
+		assertNotNull("Для host-а должен существовать injected-файл", injected);
+		assertFalse("Для host-а должен существовать injected-root", injected.isEmpty());
+		return injected.get(0).first.getContainingFile();
 	}
 
 	private Lookup waitForLookupContaining(

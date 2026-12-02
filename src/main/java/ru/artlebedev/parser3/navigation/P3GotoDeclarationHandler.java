@@ -752,6 +752,11 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 	private PsiElement @Nullable [] handleDollarVariableNavigation(@NotNull PsiElement sourceElement) {
 		IElementType elementType = sourceElement.getNode().getElementType();
 		String varKey = null;
+		P3PsiExtractor.VariableChainInfo parsedChain =
+				P3PsiExtractor.parseDollarVariableChain(sourceElement);
+		if (parsedChain != null && parsedChain.isStaticAccessSegmentClicked()) {
+			return handleResolvedDollarChainNavigation(sourceElement, parsedChain);
+		}
 		P3PsiExtractor.VariableRootInfo parsedRoot =
 				P3PsiExtractor.parseVariableRoot(sourceElement);
 
@@ -926,6 +931,46 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 		return target;
 	}
 
+	private PsiElement @Nullable [] handleResolvedDollarChainNavigation(
+			@NotNull PsiElement sourceElement,
+			@NotNull P3PsiExtractor.VariableChainInfo chainInfo
+	) {
+		PsiFile file = sourceElement.getContainingFile();
+		if (file == null || file.getVirtualFile() == null) {
+			return null;
+		}
+		P3VariableAccessExpression expression = chainInfo.getExpression();
+		String requestedChain = P3VariableAccessExpression.buildChain(
+				expression.segments,
+				expression.segmentAccessKinds,
+				chainInfo.getClickedIndex() + 1
+		);
+		if (requestedChain.isEmpty()) {
+			return null;
+		}
+
+		Project project = sourceElement.getProject();
+		VirtualFile currentFile = file.getVirtualFile();
+		int lookupOffset = Math.max(0, expression.segmentOffsets.get(0) - 1);
+		P3VariableIndex variableIndex = P3VariableIndex.getInstance(project);
+		P3ScopeContext scopeContext = new P3ScopeContext(
+				project,
+				currentFile,
+				sourceElement.getTextOffset()
+		);
+		PsiElement[] target = createRootVariableNavigationTarget(
+				project,
+				variableIndex,
+				requestedChain,
+				scopeContext,
+				lookupOffset,
+				sourceElement.getTextOffset()
+		);
+		return isSameRootNavigationTarget(target, currentFile, sourceElement.getTextOffset())
+				? PsiElement.EMPTY_ARRAY
+				: target;
+	}
+
 	private PsiElement @Nullable [] handleVariableUsageDeclarationNavigation(
 			@NotNull PsiElement sourceElement
 	) {
@@ -1019,11 +1064,7 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 			}
 			PsiElement targetElement = usageFile.findElementAt(usage.getStartOffset());
 			if (targetElement != null) {
-				targets.add(P3NavigationTargets.createVariableTarget(
-						targetElement,
-						usage.getFile(),
-						usage.getStartOffset()
-				));
+				targets.add(P3NavigationTargets.createVariableUsageTarget(targetElement, usage));
 			}
 		}
 		return targets.isEmpty()
@@ -1032,7 +1073,7 @@ public final class P3GotoDeclarationHandler implements GotoDeclarationHandler {
 	}
 
 	/**
-	 * Создаёт navigation target для root-переменной прямо из общего resolver-а.
+	 * Создаёт navigation target для переменной или её цепочки прямо из общего resolver-а.
 	 */
 	private PsiElement @Nullable [] createRootVariableNavigationTarget(
 			@NotNull Project project,

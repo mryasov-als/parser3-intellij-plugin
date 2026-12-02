@@ -12,11 +12,13 @@ import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
 import com.intellij.psi.impl.FakePsiElement;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.icons.Parser3Icons;
 import ru.artlebedev.parser3.index.P3MethodCallFileIndex;
 import ru.artlebedev.parser3.index.P3MethodCallIndex;
 import ru.artlebedev.parser3.model.P3ClassDeclaration;
 import ru.artlebedev.parser3.model.P3MethodDeclaration;
+import ru.artlebedev.parser3.references.P3VariableUsageService.VariableUsage;
 import ru.artlebedev.parser3.utils.Parser3PathFormatter;
 
 import javax.swing.*;
@@ -34,7 +36,15 @@ final class P3NavigationTargets {
 			VirtualFile file,
 			int offset
 	) {
-		return new VariableTarget(target, file, offset);
+		return new VariableTarget(target, file, offset, null);
+	}
+
+	static PsiElement createVariableUsageTarget(PsiElement target, VariableUsage usage) {
+		String label = usage.getRootUsageText();
+		if (label != null && label.startsWith("^")) {
+			label = label.substring(1);
+		}
+		return new VariableTarget(target, usage.getFile(), usage.getStartOffset(), label);
 	}
 
 	/**
@@ -333,11 +343,13 @@ final class P3NavigationTargets {
 		private final PsiElement target;
 		private final VirtualFile file;
 		private final int offset;
+		private final @Nullable String presentationText;
 
-		VariableTarget(PsiElement target, VirtualFile file, int offset) {
+		VariableTarget(PsiElement target, VirtualFile file, int offset, @Nullable String presentationText) {
 			this.target = target;
 			this.file = file;
 			this.offset = offset;
+			this.presentationText = presentationText;
 		}
 
 		@Override
@@ -440,7 +452,15 @@ final class P3NavigationTargets {
 		public String getName() { return target.getText(); }
 
 		@Override
-		public String getPresentableText() { return target.getText(); }
+		public String getPresentableText() { return presentationText != null ? presentationText : target.getText(); }
+
+		@Override
+		public String getLocationString() {
+			PsiFile psiFile = getContainingFile();
+			return psiFile != null
+					? Parser3PathFormatter.formatFilePathWithLineForUI(file, psiFile, offset)
+					: Parser3PathFormatter.formatFilePathForUI(file, target.getProject());
+		}
 
 		@Override
 		public Icon getIcon(boolean unused) { return Parser3Icons.FileVariable; }

@@ -773,6 +773,77 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 				variableIndex.contains("final boolean inferMethodParamCallSiteShape"));
 	}
 
+	public void testMethodParameterCallsiteShapeEnrichmentStaysTargetedAndLazy() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3VariableIndex.java");
+		String variableIndex = Files.readString(source, StandardCharsets.UTF_8);
+		int helperStart = variableIndex.indexOf("private @NotNull VisibleVariable enrichMethodParamCallSiteShape(");
+		assertTrue("Targeted helper формы параметра должен существовать", helperStart >= 0);
+		int helperEnd = variableIndex.indexOf(
+				"private static @NotNull VisibleVariable mergeMethodParamWithSyntheticReadChain(", helperStart);
+		assertTrue("После targeted helper должен идти merge параметра", helperEnd > helperStart);
+		String helperBody = variableIndex.substring(helperStart, helperEnd);
+		int concreteGuard = helperBody.indexOf("hasConcreteMethodParamShape(parameter)");
+		int externalGuard = helperBody.indexOf("hasExternalSearchFile(visibleFiles, currentFile)");
+		int callSiteResolve = helperBody.indexOf("inferMethodParamCallSiteShape(");
+
+		assertTrue("Известная локальная форма должна отсекать внешний call-site resolve",
+				concreteGuard >= 0 && concreteGuard < callSiteResolve);
+		assertTrue("Без внешних файлов call-site resolve запускаться не должен",
+				externalGuard >= 0 && externalGuard < callSiteResolve);
+		assertFalse("Targeted helper не должен собирать полный snapshot видимых переменных",
+				helperBody.contains("getVisibleVariables("));
+		assertFalse("Targeted helper не должен запускать общий поиск переменной",
+				helperBody.contains("findVariable("));
+		assertTrue("Shape параметра должен запрашиваться только для цепочки или popup с элементами",
+				variableIndex.contains("context.finalReadSegmentShapeRequired\n"
+						+ "\t\t\t\t\t\t\t|| expression.isNested()\n"
+						+ "\t\t\t\t\t\t\t|| (context.mode == P3ResolverContext.Mode.COMPLETION\n"
+						+ "\t\t\t\t\t\t\t&& context.completionItemsRequired)"));
+	}
+
+	public void testMethodParameterRootShapeEnrichmentRequiresExactTypedPrefix() throws Exception {
+		Path sourceRoot = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3");
+		String variableCompletion = Files.readString(
+				sourceRoot.resolve("completion").resolve("P3VariableCompletionContributor.java"),
+				StandardCharsets.UTF_8);
+		String variableIndex = Files.readString(
+				sourceRoot.resolve("index").resolve("P3VariableIndex.java"),
+				StandardCharsets.UTF_8);
+
+		assertTrue("Root completion должен передавать общий typed prefix resolver-у",
+				variableCompletion.contains(".withCompletionPrefix(varCtx.typedPrefix)"));
+		int knownRootStart = variableIndex.indexOf("private @Nullable VariableCompletionInfo resolveKnownRootInfo(");
+		assertTrue("resolveKnownRootInfo должен существовать", knownRootStart >= 0);
+		int knownRootEnd = variableIndex.indexOf("private @Nullable VariableCompletionInfo resolveKnownRootHashPathInfo(", knownRootStart);
+		assertTrue("После resolveKnownRootInfo должен идти hash-path resolver", knownRootEnd > knownRootStart);
+		String knownRootBody = variableIndex.substring(knownRootStart, knownRootEnd);
+		int parameterGuard = knownRootBody.indexOf("knownVariable.isMethodParam");
+		int exactPrefixGuard = knownRootBody.indexOf("root.equals(context.completionPrefix)");
+		int callSiteShapeResolve = knownRootBody.indexOf("enrichMethodParamCallSiteShape(");
+
+		assertTrue("Call-site shape должен вычисляться только для параметра метода",
+				parameterGuard >= 0 && parameterGuard < callSiteShapeResolve);
+		assertTrue("Root popup должен вычислять shape только после полного совпадения имени",
+				exactPrefixGuard >= 0 && exactPrefixGuard < callSiteShapeResolve);
+		assertTrue("Popup с вложенными элементами должен использовать отдельный bounded путь",
+				knownRootBody.indexOf("!context.completionItemsRequired") < callSiteShapeResolve);
+		assertFalse("Exact-prefix ветка не должна собирать все видимые переменные",
+				knownRootBody.contains("getVisibleVariables("));
+
+		int sourceShapeStart = variableIndex.indexOf(
+				"private @Nullable P3ResolveResult resolveSourceChainResultForHashKeys(");
+		int sourceShapeEnd = variableIndex.indexOf(
+				"private static @NotNull String extractRootVarKey(", sourceShapeStart);
+		assertTrue("Shape-only source resolver должен существовать", sourceShapeEnd > sourceShapeStart);
+		String sourceShapeBody = variableIndex.substring(sourceShapeStart, sourceShapeEnd);
+		assertTrue("Разворачивание source chain должно явно требовать финальную форму",
+				sourceShapeBody.contains(".withFinalReadSegmentShapeRequired(true)"));
+	}
+
 	public void testMethodReceiverCompletionSkipsVariableScanWhenPrefixHasNoRootCandidate() throws Exception {
 		Path sourceRoot = Path.of(System.getProperty("user.dir"), "src", "main", "java", "ru", "artlebedev", "parser3");
 		String methodCompletion = Files.readString(
@@ -1063,6 +1134,126 @@ public class x17_PerformanceCompletionTest extends Parser3TestCase {
 				prefixCheckStart > contextStart && prefixCheckStart < analyzeStart);
 		assertFalse("Receiver completion не должен открывать отдельный request-cache на каждый candidate",
 				block.contains("analyzeVariableCompletion(v, visibleFiles, virtualFile, cursorOffset)"));
+	}
+
+	public void testCalleeParameterContractCacheKeyDoesNotHashVisibleFileLists() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3VariableIndex.java");
+		String variableIndex = Files.readString(source, StandardCharsets.UTF_8);
+		int methodStart = variableIndex.indexOf(
+				"private @Nullable Map<String, P3HashEntry> resolveCalleeParamReadContract(");
+		assertTrue("resolveCalleeParamReadContract должен существовать", methodStart >= 0);
+		int methodEnd = variableIndex.indexOf(
+				"private boolean isCalleeParamReadContractCacheValid(", methodStart);
+		assertTrue("После resolveCalleeParamReadContract должен идти cache validation helper", methodEnd > methodStart);
+		String methodBody = variableIndex.substring(methodStart, methodEnd);
+
+		assertFalse("Горячий cache lookup контракта не должен обходить списки scope-файлов",
+				methodBody.contains("hashFilesForCrossRequestCacheCached("));
+		assertTrue("Cache key должен инвалидироваться O(1) generation token видимости",
+				methodBody.contains("getGenerationToken(declaration.getFile())"));
+		assertTrue("Cache key должен использовать O(1) modification stamps индексов",
+				methodBody.contains("getIndexModificationStamp("));
+	}
+
+	public void testCallerArgumentBindingAnalysisIsCachedWithinResolveRequest() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3VariableIndex.java");
+		String variableIndex = Files.readString(source, StandardCharsets.UTF_8);
+
+		assertTrue("Request-cache должен хранить результат поиска применимых caller bindings",
+				variableIndex.contains("applicableCallerArgumentBindings = new HashMap<>()"));
+		int methodStart = variableIndex.indexOf(
+				"private @NotNull List<ApplicableMethodArgumentBinding> findApplicableCallerArgumentBindings(");
+		assertTrue("findApplicableCallerArgumentBindings должен существовать", methodStart >= 0);
+		int methodEnd = variableIndex.indexOf(
+				"private @NotNull List<ApplicableMethodArgumentBinding> computeApplicableCallerArgumentBindings(",
+				methodStart);
+		assertTrue("Поиск должен иметь отдельную вычисляющую часть после request-cache wrapper",
+				methodEnd > methodStart);
+		String cacheWrapper = variableIndex.substring(methodStart, methodEnd);
+		assertTrue("Повторный проход внутри одного completion-запроса должен читать request-cache",
+				cacheWrapper.contains("requestCache.applicableCallerArgumentBindings.get(key)"));
+		assertTrue("Вычисленный список, включая пустой, должен сохраняться в request-cache",
+				cacheWrapper.contains("requestCache.applicableCallerArgumentBindings.put(key, result)"));
+	}
+
+	public void testCalleeParameterContractHotCacheValidationIsConstantTime() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3VariableIndex.java");
+		String variableIndex = Files.readString(source, StandardCharsets.UTF_8);
+		int methodStart = variableIndex.indexOf(
+				"private boolean isCalleeParamReadContractCacheValid(");
+		assertTrue("Cache validation helper должен существовать", methodStart >= 0);
+		int methodEnd = variableIndex.indexOf(
+				"private @Nullable Map<String, P3HashEntry> computeCalleeParamReadContract(",
+				methodStart);
+		assertTrue("После cache validation должен идти compute helper", methodEnd > methodStart);
+		String methodBody = variableIndex.substring(methodStart, methodEnd);
+
+		assertFalse("Горячий cache hit не должен обходить dependency stamps",
+				methodBody.contains("for (") || methodBody.contains("dependencyStamps"));
+		assertTrue("Cache validation должна использовать O(1) generation текущего Parser3-содержимого",
+				methodBody.contains("chainContentMutationGeneration.get()"));
+	}
+
+	public void testCalleeParameterContractColdTraversalHasHardBudget() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3VariableIndex.java");
+		String variableIndex = Files.readString(source, StandardCharsets.UTF_8);
+
+		assertTrue("Холодный обход должен иметь лимит методов",
+				variableIndex.contains("CALLEE_PARAM_READ_CONTRACT_METHOD_LIMIT"));
+		assertTrue("Холодный обход должен иметь лимит файлов",
+				variableIndex.contains("CALLEE_PARAM_READ_CONTRACT_FILE_LIMIT"));
+		assertTrue("Перед вычислением cold miss должен расходовать общий traversal budget",
+				variableIndex.contains("if (!traversalBudget.tryEnter(key))"));
+	}
+
+	public void testValueGraphRuntimeSharingUsesPrecomputedComponents() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3ValueGraph.java");
+		String valueGraph = Files.readString(source, StandardCharsets.UTF_8);
+		int sharingStart = valueGraph.indexOf("public boolean mayShareRuntimeValue(");
+		int expressionsStart = valueGraph.indexOf(
+				"public @NotNull List<String> expressionsThatMayShareRuntimeValue(",
+				sharingStart);
+		int expressionsEnd = valueGraph.indexOf("private void apply(", expressionsStart);
+		assertTrue("Оба runtime-sharing helper должны существовать",
+				sharingStart >= 0 && expressionsStart > sharingStart && expressionsEnd > expressionsStart);
+		String sharingBody = valueGraph.substring(sharingStart, expressionsStart);
+		String expressionsBody = valueGraph.substring(expressionsStart, expressionsEnd);
+
+		assertTrue("mayShareRuntimeValue должен читать готовые компоненты",
+				sharingBody.contains("ensureRuntimeComponents()"));
+		assertFalse("mayShareRuntimeValue не должен копировать predecessor sets",
+				sharingBody.contains("for (") || sharingBody.contains("addAll("));
+		assertTrue("Reverse expression lookup должен читать component index",
+				expressionsBody.contains("expressionsByComponent.getOrDefault"));
+		assertFalse("Reverse expression lookup не должен сканировать все expression",
+				expressionsBody.contains("valueIdsByExpression.entrySet()"));
+	}
+
+	public void testValueGraphIteratorElementLookupUsesDirectMapAccess() throws Exception {
+		Path source = Path.of(
+				System.getProperty("user.dir"),
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index", "P3ValueGraph.java");
+		String valueGraph = Files.readString(source, StandardCharsets.UTF_8);
+		int methodStart = valueGraph.indexOf("private @Nullable P3ValueId wildcardElementValueId(");
+		int methodEnd = valueGraph.indexOf("public @NotNull P3ValueId initialValueId(", methodStart);
+		assertTrue("O(1) wildcard element helper должен находиться рядом с valueId",
+				methodStart >= 0 && methodEnd > methodStart);
+		String methodBody = valueGraph.substring(methodStart, methodEnd);
+
+		assertTrue("Iterator element lookup должен читать valueIdsByExpression напрямую",
+				methodBody.contains("valueIdsByExpression.get("));
+		assertFalse("Iterator element lookup не должен сканировать expression map",
+				methodBody.contains("for (") || methodBody.contains("entrySet()"));
 	}
 
 	public void testClassAtOffsetDoesNotBuildEveryClassDeclarationInFile() throws Exception {

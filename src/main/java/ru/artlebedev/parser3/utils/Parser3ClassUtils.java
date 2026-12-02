@@ -290,14 +290,14 @@ public final class Parser3ClassUtils {
 
 	// Паттерн @methodName (объявление метода)
 	private static final java.util.regex.Pattern METHOD_DECL_PATTERN = java.util.regex.Pattern.compile(
-			"(?:^|(?<=\\{))\\^?@(?:(static|dynamic):)?([\\p{L}_][\\p{L}0-9_]*)(?:\\s*\\[([^\\]]*?)\\]|\\s*$|\\s+)",
+			"(?:^|(?<=\\{))\\^?@(?:(static|dynamic):)?(" + Parser3IdentifierUtils.METHOD_NAME_REGEX + ")(?:\\s*\\[([^\\]]*?)\\]|\\s*$|\\s+)",
 			java.util.regex.Pattern.MULTILINE
 	);
 
 	// Паттерн для парсинга [locals] / [x;y] после @method[params]
 	// @method[params][locals_spec]
 	private static final java.util.regex.Pattern METHOD_LOCALS_PATTERN = java.util.regex.Pattern.compile(
-			"(?:^|(?<=\\{))\\^?@(?:(static|dynamic):)?([\\p{L}_][\\p{L}0-9_]*)\\s*\\[[^\\]]*?\\]\\s*\\[([^\\]]*)\\]",
+			"(?:^|(?<=\\{))\\^?@(?:(static|dynamic):)?(" + Parser3IdentifierUtils.METHOD_NAME_REGEX + ")\\s*\\[[^\\]]*?\\]\\s*\\[([^\\]]*)\\]",
 			java.util.regex.Pattern.MULTILINE
 	);
 

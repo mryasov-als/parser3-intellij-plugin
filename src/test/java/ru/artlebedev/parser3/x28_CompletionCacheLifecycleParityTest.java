@@ -15,6 +15,7 @@ import com.intellij.psi.PsiDocumentManager;
 import com.intellij.testFramework.DumbModeTestUtils;
 import com.intellij.testFramework.IndexingTestUtil;
 import com.intellij.testFramework.LightVirtualFile;
+import com.intellij.util.concurrency.AppExecutorUtil;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.Parser3FileType;
 import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
@@ -32,6 +33,9 @@ import ru.artlebedev.parser3.visibility.P3EffectiveScopeService;
 import ru.artlebedev.parser3.visibility.P3ScopeSnapshotCache;
 import ru.artlebedev.parser3.visibility.P3VisibilityService;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -455,6 +459,93 @@ public final class x28_CompletionCacheLifecycleParityTest extends Parser3TestCas
 		}
 	}
 
+	public void testBackgroundRefreshReadActionYieldsToEditorWrites() throws Exception {
+		Path source = Path.of(
+				"src", "main", "java", "ru", "artlebedev", "parser3", "index",
+				"P3CompletionSymbolCache.java");
+		String text = Files.readString(source, StandardCharsets.UTF_8);
+		int workerStart = text.indexOf("private void runRefreshWorker(long taskId)");
+		int workerEnd = text.indexOf("private void checkRefreshWorkerCanceled()", workerStart);
+		assertTrue("Должен найтись background refresh worker", workerStart >= 0 && workerEnd > workerStart);
+		String worker = text.substring(workerStart, workerEnd);
+
+		assertFalse("Background worker не должен удерживать обычный smart-mode read-lock",
+				worker.contains("runReadActionInSmartMode"));
+		assertTrue("Все тяжёлые вычисления worker-а должны идти через общий write-priority helper",
+				worker.contains("runBackgroundReadAction"));
+		int fullRead = worker.indexOf("FullRefreshState computed = runBackgroundReadAction");
+		int firstPublicationLock = worker.indexOf("synchronized (fullRefreshLock)");
+		assertTrue("Full refresh lock должен браться только после тяжёлого read-action",
+				fullRead >= 0 && firstPublicationLock > fullRead);
+		assertFalse("File refresh lock не должен охватывать тяжёлый read-action",
+				worker.contains("synchronized (fullRefreshLock) {\n"
+						+ "\t\t\t\t\t\t\tMap<VirtualFile, FileRefresh> computed"));
+
+		int helperStart = text.indexOf("private <T> @Nullable T runBackgroundReadAction(");
+		int helperEnd = text.indexOf("private void checkRefreshWorkerCanceled()", helperStart);
+		assertTrue("Должен найтись общий background read helper", helperStart >= 0 && helperEnd > helperStart);
+		String helper = text.substring(helperStart, helperEnd);
+		assertTrue("Background read helper должен уступать write-action редактора",
+				helper.contains("ReadAction.nonBlocking"));
+		assertTrue("Background read helper должен ждать smart mode без блокировки UI",
+				helper.contains(".inSmartMode(project)"));
+		assertTrue("Background read helper должен выполняться синхронно внутри worker-а",
+				helper.contains(".executeSynchronously()"));
+		assertTrue("Background read helper не должен пережидать dumb mode",
+				helper.contains(".expireWhen("));
+	}
+
+	public void testBackgroundRefreshDefersAcrossDumbModeTransition() throws Exception {
+		P3CompletionSymbolCache cache = new P3CompletionSymbolCache(getProject());
+		cache.setRefreshPausedForTests(true);
+		java.lang.reflect.Method worker = cache.getClass()
+				.getDeclaredMethod("runRefreshWorker", long.class);
+		worker.setAccessible(true);
+		CountDownLatch entered = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		setPrivateField(cache, "beforeRefreshWorkForTests", (Runnable) () -> {
+			entered.countDown();
+			try {
+				release.await();
+			} catch (InterruptedException exception) {
+				Thread.currentThread().interrupt();
+			}
+		});
+		setPrivateBoolean(cache, "fullRefreshRequested", true);
+		setPrivateField(cache, "scheduledRefreshTaskId", 1L);
+		((AtomicBoolean) readPrivateField(cache, "refreshScheduled")).set(true);
+
+		Future<?> running = AppExecutorUtil.getAppExecutorService().submit(() -> {
+			try {
+				worker.invoke(cache, 1L);
+			} catch (ReflectiveOperationException exception) {
+				throw new RuntimeException(exception);
+			}
+		});
+		try {
+			assertTrue("Background worker должен дойти до начала refresh",
+					entered.await(5L, TimeUnit.SECONDS));
+			DumbModeTestUtils.runInDumbModeSynchronously(getProject(), () -> {
+				release.countDown();
+				try {
+					running.get(1L, TimeUnit.SECONDS);
+				} catch (Exception exception) {
+					throw new AssertionError(
+							"Background worker не должен ждать окончания dumb mode", exception);
+				}
+				try {
+					assertTrue("Отложенный full refresh не должен терять demand",
+							(Boolean) readPrivateField(cache, "fullRefreshRequested"));
+				} catch (Exception exception) {
+					throw new RuntimeException(exception);
+				}
+			});
+		} finally {
+			release.countDown();
+			Disposer.dispose(cache);
+		}
+	}
+
 	public void testFullRefreshDemandDoesNotInvalidateReadyVariableRoots() throws Exception {
 		createParser3FileInDir(
 				"www/pages/prewarm_demand.p",
@@ -476,6 +567,26 @@ public final class x28_CompletionCacheLifecycleParityTest extends Parser3TestCas
 					(long) (Long) readPrivateField(cache, "variableRootGeneration"));
 			assertFalse("Готовый variable-root snapshot не должен становиться uncertain от demand",
 					(Boolean) readPrivateField(cache, "variableRootStateUncertain"));
+		} finally {
+			Disposer.dispose(cache);
+		}
+	}
+
+	public void testRefreshNowConsumesCoveredFullRefreshDemand() throws Exception {
+		createParser3FileInDir(
+				"www/pages/synchronous_refresh.p",
+				"@main[]\n$result[value]\n");
+		commitAndWait();
+		P3CompletionSymbolCache cache = new P3CompletionSymbolCache(getProject());
+		cache.setRefreshPausedForTests(true);
+		try {
+			cache.requestFullRefresh();
+			assertTrue((Boolean) readPrivateField(cache, "fullRefreshRequested"));
+
+			assertTrue(cache.refreshNow());
+
+			assertFalse("Опубликованный полный снимок должен поглотить старый demand",
+					(Boolean) readPrivateField(cache, "fullRefreshRequested"));
 		} finally {
 			Disposer.dispose(cache);
 		}
@@ -1052,9 +1163,15 @@ public final class x28_CompletionCacheLifecycleParityTest extends Parser3TestCas
 					getProject(), file, (int) file.getLength());
 			assertFalse(scope.hasAutouse());
 			Map<String, Long> metrics = P3CompletionPerfLog.snapshotMetrics();
-			assertEquals("@autouse должен проверяться одним scoped index query: " + metrics,
-					1L, (long) metrics.getOrDefault(
+			assertEquals("Готовые заголовки должны проверять @autouse без повторного index query: " + metrics,
+					0L, (long) metrics.getOrDefault(
 							"index.processValuesAutouse.parser3.methods.calls", 0L));
+			P3CompletionPerfLog.resetMetrics();
+			assertFalse(ru.artlebedev.parser3.index.P3MethodIndex.getInstance(getProject())
+					.hasTopLevelMethodInFiles("autouse", scope.getMethodSearchFiles()));
+			Map<String, Long> headerMetrics = P3CompletionPerfLog.snapshotMetrics();
+			assertEquals("Повторная проверка заголовка не должна вычислять результаты методов: " + headerMetrics,
+					0L, (long) headerMetrics.getOrDefault("methodResult.calls", 0L));
 		} finally {
 			settings.setMethodCompletionMode(
 					Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);

@@ -1,18 +1,27 @@
 package ru.artlebedev.parser3.utils;
 
+import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.util.Key;
+import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.psi.PsiDocumentManager;
+import com.intellij.psi.PsiFile;
+import com.intellij.psi.util.CachedValue;
+import com.intellij.psi.util.CachedValueProvider;
+import com.intellij.psi.util.CachedValuesManager;
 import org.jetbrains.annotations.NotNull;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
 
+import java.util.Arrays;
+
 /**
  * Утилиты для форматирования путей относительно document_root.
- *
- * NOTE: Пока не используется из-за ограничений IntelliJ Platform.
- * IntelliJ показывает путь от корня проекта в popup и не использует
- * кастомные VirtualFile wrapper. Оставлено для будущего использования.
  */
 public final class Parser3PathFormatter {
+
+	private static final Key<CachedValue<int[]>> LINE_STARTS = Key.create("parser3.navigation.lineStarts");
 
 	private Parser3PathFormatter() {
 	}
@@ -161,6 +170,42 @@ public final class Parser3PathFormatter {
 		String path = formatFilePathForUI(file, project);
 		int lineNumber = offsetToLine(file, offset);
 		return path + ":" + lineNumber;
+	}
+
+	/**
+	 * Форматирует подпись по уже найденному PSI-файлу без чтения файла с диска.
+	 */
+	public static @NotNull String formatFilePathWithLineForUI(
+			@NotNull VirtualFile file,
+			@NotNull PsiFile psiFile,
+			int offset
+	) {
+		Project project = psiFile.getProject();
+		Document document = PsiDocumentManager.getInstance(project).getCachedDocument(psiFile);
+		int lineNumber;
+		if (document != null) {
+			lineNumber = document.getLineNumber(Math.max(0, Math.min(offset, document.getTextLength()))) + 1;
+		} else {
+			int[] lineStarts = CachedValuesManager.getCachedValue(psiFile, LINE_STARTS,
+					() -> CachedValueProvider.Result.create(collectLineStarts(psiFile.getNode().getChars()), psiFile));
+			int index = Arrays.binarySearch(lineStarts, Math.max(0, offset));
+			lineNumber = index >= 0 ? index + 1 : -index - 1;
+		}
+		return formatFilePathForUI(file, project) + ":" + lineNumber;
+	}
+
+	private static int[] collectLineStarts(@NotNull CharSequence text) {
+		int[] starts = new int[StringUtil.countChars(text, '\n') + 1];
+		int nextLine = 1;
+		for (int i = 0; i < text.length(); i++) {
+			if ((i & 4095) == 0) {
+				ProgressManager.checkCanceled();
+			}
+			if (text.charAt(i) == '\n') {
+				starts[nextLine++] = i + 1;
+			}
+		}
+		return starts;
 	}
 
 	/**

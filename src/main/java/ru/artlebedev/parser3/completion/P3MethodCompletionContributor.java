@@ -6,6 +6,7 @@ import com.intellij.codeInsight.lookup.LookupElementBuilder;
 import com.intellij.lang.injection.InjectedLanguageManager;
 import com.intellij.injected.editor.DocumentWindow;
 import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.patterns.PlatformPatterns;
 import com.intellij.psi.PsiElement;
@@ -19,6 +20,7 @@ import ru.artlebedev.parser3.classpath.P3ClassPathEvaluator;
 import ru.artlebedev.parser3.icons.Parser3Icons;
 import ru.artlebedev.parser3.index.P3ClassIndex;
 import ru.artlebedev.parser3.index.P3MethodIndex;
+import ru.artlebedev.parser3.index.P3MissingMethodDeclarationCache;
 import ru.artlebedev.parser3.index.P3BuiltinDynamicPropertySource;
 import ru.artlebedev.parser3.index.P3Provenance;
 import ru.artlebedev.parser3.index.P3ResolveResult;
@@ -163,7 +165,7 @@ public final class P3MethodCompletionContributor extends CompletionContributor {
 							}
 						} else if (completionContext.equals("directive")) {
 							long branchStart = P3CompletionPerfLog.now();
-							addDirectiveCompletions(parameters, result);
+							addDirectiveCompletions(result, parser3File, textContext);
 							P3CompletionPerfLog.logSlowStage("P3MethodCompletionStage", requestId, branchStart,
 									"stage=branchDirective file=" + parser3File.getName()
 											+ " offset=" + getParser3HostOffset(parameters));
@@ -203,7 +205,7 @@ public final class P3MethodCompletionContributor extends CompletionContributor {
 		}
 
 		// Сначала проверяем @ в начале строки — директива
-		boolean isDirective = isAtDirectiveStart(text, offset);
+		boolean isDirective = P3CompletionUtils.isDirectiveDeclarationPrefixContext(text, offset);
 		if (isDirective) {
 			return "directive";
 		}
@@ -278,36 +280,16 @@ public final class P3MethodCompletionContributor extends CompletionContributor {
 	}
 
 	/**
-	 * Проверяет что курсор находится после @ в начале строки (колонка 0).
-	 * @main[], @auto[], @conf[], @autouse[], @postprocess[], @USE, @BASE, @OPTIONS, @CLASS
-	 */
-	private boolean isAtDirectiveStart(CharSequence text, int offset) {
-		// Ищем @ назад на текущей строке
-		for (int i = offset - 1; i >= 0; i--) {
-			char ch = text.charAt(i);
-			if (ch == '\n' || ch == '\r') {
-				return false;
-			}
-			if (ch == '@') {
-				return i == 0 || text.charAt(i - 1) == '\n' || text.charAt(i - 1) == '\r';
-			}
-			if (!Character.isLetter(ch) && ch != '_') {
-				return false;
-			}
-		}
-		return false;
-	}
-
-	/**
 	 * Добавляет автокомплит директив: @main[], @auto[], @conf[], @autouse[], @postprocess[], @USE, @BASE, @OPTIONS, @CLASS
 	 */
 	private void addDirectiveCompletions(
-			@NotNull CompletionParameters parameters,
-			@NotNull CompletionResultSet result
+			@NotNull CompletionResultSet result,
+			@NotNull PsiFile parser3File,
+			@NotNull CompletionTextContext textContext
 	) {
 		// Извлекаем prefix: текст после @ до курсора
-		CharSequence text = parameters.getEditor().getDocument().getCharsSequence();
-		int offset = clampOffset(text, parameters.getOffset());
+		CharSequence text = textContext.text;
+		int offset = textContext.offset;
 		int atPos = -1;
 		for (int i = offset - 1; i >= 0; i--) {
 			if (text.charAt(i) == '@') {
@@ -319,6 +301,28 @@ public final class P3MethodCompletionContributor extends CompletionContributor {
 
 		String prefix = text.subSequence(atPos + 1, offset).toString();
 		CompletionResultSet dirResult = result.withPrefixMatcher(prefix);
+
+		VirtualFile currentFile = parser3File.getVirtualFile();
+		if (currentFile != null) {
+			List<P3MissingMethodDeclarationCache.Candidate> candidates =
+					P3MissingMethodDeclarationCache.getInstance(
+							parser3File.getProject())
+							.getCandidates(currentFile, text, offset);
+			for (P3MissingMethodDeclarationCache.Candidate candidate : candidates) {
+				LookupElementBuilder element = LookupElementBuilder
+						.create(candidate.lookupString())
+						.withIcon(Parser3Icons.FileMethod)
+						.withTypeText("Создать метод из вызова", true)
+						.withInsertHandler((context, item) -> {
+							Editor editor = context.getEditor();
+							Document document = context.getDocument();
+							int tail = context.getTailOffset();
+							document.insertString(tail, "\n");
+							editor.getCaretModel().moveToOffset(tail + 1);
+						});
+				dirResult.addElement(PrioritizedLookupElement.withPriority(element, 110));
+			}
+		}
 
 		// Методы-точки входа и инициализации: вставляют имя метода и ставят курсор на новую строку.
 		String[][] methods = {
@@ -1526,7 +1530,12 @@ public final class P3MethodCompletionContributor extends CompletionContributor {
 			java.util.Set<String> methodParamsForFilter = variableTypeIndex.getMethodParamsAtOffset(virtualFile, cursorOffset);
 			boolean hasLocalsForFilter = variableTypeIndex.hasLocalsAtOffset(virtualFile, cursorOffset);
 			List<ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable> fastVisible =
-					variableTypeIndex.getVisibleVariablesForRootCompletion(new P3VariableScopeContext(scopeContext));
+					prefix.isEmpty()
+							? variableTypeIndex.getVisibleVariablesForRootCompletion(new P3VariableScopeContext(scopeContext))
+							: variableTypeIndex.getVisibleVariablesForRootCompletion(
+									new P3VariableScopeContext(scopeContext),
+									prefix
+							);
 			Map<String, ru.artlebedev.parser3.index.P3VariableIndex.VisibleVariable> fastFiltered =
 					ru.artlebedev.parser3.index.P3VariableIndex.filterByContext(
 							fastVisible, contextType, cursorOwnerClass, null, hasLocalsForFilter, methodParamsForFilter);

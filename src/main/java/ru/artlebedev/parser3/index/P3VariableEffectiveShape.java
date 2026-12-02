@@ -13,7 +13,8 @@ import java.util.Set;
 
 /**
  * Собирает эффективную форму переменной из последовательности присваиваний.
- * Полные присваивания сбрасывают структуру, additive-записи дополняют её.
+ * Безусловные полные присваивания сбрасывают структуру, additive-записи и записи
+ * внутри веток ^if дополняют её.
  */
 final class P3VariableEffectiveShape {
 	private final @NotNull String sourceVarKey;
@@ -24,9 +25,11 @@ final class P3VariableEffectiveShape {
 	private @Nullable P3VariableFileIndex.VariableRecord lastNonSyntheticVisible;
 	private @Nullable Map<String, P3HashEntry> allHashKeys;
 	private @Nullable List<String> allHashSourceVars;
+	private @Nullable List<String> allColumns;
+	private @Nullable String bestColumnShape;
 	private @Nullable String bestSourceVarKey;
 	private @Nullable String bestClassName;
-	private boolean bestClassNameFromAdditive;
+	private boolean bestClassNameFromWeakMerge;
 
 	P3VariableEffectiveShape(@NotNull String sourceVarKey, boolean ignoreForeachScopedSource) {
 		this.sourceVarKey = sourceVarKey;
@@ -60,16 +63,20 @@ final class P3VariableEffectiveShape {
 			applyWholeValueOverride();
 		}
 		if (info.sourceVarKey != null && !info.sourceVarKey.isEmpty()) {
-			if (!info.isAdditive || bestSourceVarKey == null) {
+			if (!info.isAdditive || info.isConditional || bestSourceVarKey == null) {
 				bestSourceVarKey = shouldSnapshotSourceVarKey(info)
 						? encodeHashSourceAtOffset(info.sourceVarKey, info.offset)
 						: info.sourceVarKey;
 			}
 		}
 		if (!P3VariableFileIndex.UNKNOWN_TYPE.equals(info.className) && !info.className.isEmpty()
-				&& (!info.isAdditive || bestClassName == null)) {
+				&& (!isWeakShapeWrite(info) || bestClassName == null)) {
 			bestClassName = info.className;
-			bestClassNameFromAdditive = info.isAdditive;
+			bestClassNameFromWeakMerge = isWeakShapeWrite(info);
+		}
+		allColumns = mergeStringLists(allColumns, info.columns);
+		if (info.columnShape != null && !info.columnShape.isEmpty()) {
+			bestColumnShape = info.columnShape;
 		}
 		allHashKeys = mergeHashEntryMaps(allHashKeys, info.hashKeys);
 		if (info.hashSourceVars != null && !info.hashSourceVars.isEmpty()) {
@@ -87,6 +94,10 @@ final class P3VariableEffectiveShape {
 
 	int lastVisibleOffset() {
 		return lastVisible != null ? lastVisible.offset : -1;
+	}
+
+	boolean lastVisibleConditional() {
+		return lastVisible != null && lastVisible.isConditional;
 	}
 
 	int navigationVisibleOffset() {
@@ -132,9 +143,14 @@ final class P3VariableEffectiveShape {
 		if (structuralVisible == null) return P3VariableFileIndex.UNKNOWN_TYPE;
 
 		String className = structuralVisible.className;
+		if (structuralVisible.isConditional
+				&& structuralVisible.sourceVarKey != null
+				&& !structuralVisible.sourceVarKey.isEmpty()) {
+			return className;
+		}
 		if (P3VariableFileIndex.UNKNOWN_TYPE.equals(className)
 				&& structuralVisible.sourceVarKey != null
-				&& bestClassNameFromAdditive
+				&& bestClassNameFromWeakMerge
 				&& "hash".equals(bestClassName)) {
 			return P3VariableFileIndex.UNKNOWN_TYPE;
 		} else if (P3VariableFileIndex.UNKNOWN_TYPE.equals(className)
@@ -152,7 +168,15 @@ final class P3VariableEffectiveShape {
 	@Nullable List<String> columns() {
 		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
 		if (structuralVisible == null) return null;
-		return applyColumnHashMutations(structuralVisible.columns, hashKeys());
+		return applyColumnHashMutations(
+				allColumns != null ? allColumns : structuralVisible.columns,
+				hashKeys());
+	}
+
+	@Nullable String columnShape() {
+		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
+		if (structuralVisible == null) return null;
+		return bestColumnShape != null ? bestColumnShape : structuralVisible.columnShape;
 	}
 
 	@Nullable List<String> hashSourceVars() {
@@ -162,6 +186,11 @@ final class P3VariableEffectiveShape {
 	@Nullable String effectiveSourceVarKey() {
 		P3VariableFileIndex.VariableRecord structuralVisible = structuralVisible();
 		if (structuralVisible == null) return null;
+		if (lastVisible != null && lastVisible.isConditional
+				&& lastVisible.sourceVarKey != null
+				&& !lastVisible.sourceVarKey.isEmpty()) {
+			return bestSourceVarKey;
+		}
 		return canInheritBestStructure(structuralVisible) && bestSourceVarKey != null
 				? bestSourceVarKey : structuralVisible.sourceVarKey;
 	}
@@ -172,7 +201,7 @@ final class P3VariableEffectiveShape {
 		return P3ResolvedValue.of(
 				className(),
 				columns(),
-				structuralVisible.columnShape,
+				columnShape(),
 				effectiveSourceVarKey(),
 				hashKeys(),
 				hashSourceVars(),
@@ -208,7 +237,11 @@ final class P3VariableEffectiveShape {
 	}
 
 	private boolean shouldApplyWholeValueOverride(@NotNull P3VariableFileIndex.VariableRecord info) {
-		return !info.isAdditive && !isSelfReference(info);
+		return !isWeakShapeWrite(info) && !isSelfReference(info);
+	}
+
+	private static boolean isWeakShapeWrite(@NotNull P3VariableFileIndex.VariableRecord info) {
+		return info.isAdditive || info.isConditional;
 	}
 
 	private boolean isSelfReference(@NotNull P3VariableFileIndex.VariableRecord info) {
@@ -219,8 +252,23 @@ final class P3VariableEffectiveShape {
 	private void applyWholeValueOverride() {
 		allHashKeys = null;
 		allHashSourceVars = null;
+		allColumns = null;
+		bestColumnShape = null;
 		bestSourceVarKey = null;
 		bestClassName = null;
+	}
+
+	private static @Nullable List<String> mergeStringLists(
+			@Nullable List<String> oldValues,
+			@Nullable List<String> newValues
+	) {
+		if (oldValues == null || oldValues.isEmpty()) return newValues;
+		if (newValues == null || newValues.isEmpty()) return oldValues;
+		List<String> merged = new ArrayList<>(oldValues);
+		for (String value : newValues) {
+			if (!merged.contains(value)) merged.add(value);
+		}
+		return merged;
 	}
 
 	private static boolean isWildcardValueSource(@Nullable String sourceVarKey) {

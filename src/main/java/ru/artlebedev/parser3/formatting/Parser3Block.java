@@ -7,6 +7,7 @@ import com.intellij.formatting.Spacing;
 import com.intellij.formatting.SpacingBuilder;
 import com.intellij.lang.ASTNode;
 import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.TokenType;
@@ -33,6 +34,92 @@ final class Parser3Block extends AbstractBlock {
 	private final int indentColumns;
 	private final TextRange formattingRange;
 
+	private static void checkCanceledPeriodically(int offset) {
+		if ((offset & 1023) == 0) {
+			ProgressManager.checkCanceled();
+		}
+	}
+
+	// Контекст принадлежит только одной модели: нет устаревших данных или ссылок на чужие документы.
+	static final class IndentContext {
+		final List<LineInfo> lines;
+		final int indentSize;
+		final boolean useTabs;
+		final TextRange formattingRange;
+		final boolean[] tableBodyLines;
+		private final int[] columns;
+		private int pasteAnchorIndex = -2;
+		private int rangeHeaderIndex = -2;
+
+		IndentContext(List<LineInfo> lines, int indentSize, boolean useTabs, @Nullable TextRange formattingRange) {
+			this.lines = lines;
+			this.indentSize = indentSize;
+			this.useTabs = useTabs;
+			this.formattingRange = formattingRange;
+			tableBodyLines = new boolean[lines.size()];
+			columns = new int[lines.size()];
+			java.util.Arrays.fill(columns, -1);
+			boolean inTable = false;
+			for (int i = 0; i < lines.size(); i++) {
+				ProgressManager.checkCanceled();
+				LineInfo line = lines.get(i);
+				tableBodyLines[i] = inTable;
+				String text = line.textWithoutComment != null && !line.textWithoutComment.isEmpty()
+						? line.textWithoutComment : line.text;
+				if (text == null || text.isEmpty()) {
+					continue;
+				}
+				if (inTable) {
+					if (LineInfo.hasUnescapedRBrace(text)) {
+						inTable = false;
+					}
+				} else if (LineInfo.hasUnescapedTableCreate(text) && !LineInfo.hasUnescapedRBrace(text)) {
+					// Открывающая строка сохраняет обычный отступ, закрывающая входит в тело таблицы.
+					inTable = true;
+				}
+			}
+		}
+
+		int getIndentColumns(int lineIndex) {
+			ProgressManager.checkCanceled();
+			if (columns[lineIndex] < 0) {
+				columns[lineIndex] = LineInfo.computeIndentColumnsForLine(this, lineIndex);
+			}
+			return columns[lineIndex];
+		}
+
+		int getPasteAnchorIndex() {
+			if (pasteAnchorIndex == -2) {
+				pasteAnchorIndex = LineInfo.findPasteIndentAnchorIndex(lines, formattingRange);
+			}
+			return pasteAnchorIndex;
+		}
+
+		int getRangeHeaderIndex() {
+			if (rangeHeaderIndex != -2) {
+				return rangeHeaderIndex;
+			}
+			int headerIndex = LineInfo.findPartialHeaderIndex(lines, formattingRange);
+			if (headerIndex < 0) {
+				int firstInRange = LineInfo.findFirstLineInRange(lines, formattingRange);
+				if (firstInRange > 0) {
+					headerIndex = LineInfo.findNonEmptyLineAbove(lines, firstInRange - 1);
+				}
+			}
+			if (headerIndex >= 0) {
+				LineInfo header = lines.get(headerIndex);
+				String text = header.textWithoutComment != null ? header.textWithoutComment : header.text;
+				if (text == null || text.trim().isEmpty()) {
+					int nonEmptyHeader = LineInfo.findNonEmptyLineAbove(lines, headerIndex - 1);
+					if (nonEmptyHeader >= 0) {
+						headerIndex = nonEmptyHeader;
+					}
+				}
+			}
+			rangeHeaderIndex = headerIndex;
+			return headerIndex;
+		}
+	}
 
 
 
@@ -61,6 +148,7 @@ final class Parser3Block extends AbstractBlock {
 			java.util.Deque<Integer> remStack = new java.util.ArrayDeque<>();
 
 			for (LineInfo li : lines) {
+				ProgressManager.checkCanceled();
 
 				// Строка была hash-комментарием (#) до pre-форматтера: не влияем на стек скобок
 				if (li.hashComment) {
@@ -108,6 +196,7 @@ final class Parser3Block extends AbstractBlock {
 				if (!insideVariableBrace) {
 					int firstNonWs = -1;
 					for (int ii=0; ii<txt.length(); ii++) {
+						checkCanceledPeriodically(ii);
 						char c = txt.charAt(ii);
 						if (c!=' ' && c!='\t') { firstNonWs = ii; break; }
 					}
@@ -116,19 +205,29 @@ final class Parser3Block extends AbstractBlock {
 					int tagCloseNormal = 0;
 					java.util.Set<String> voids = java.util.Set.of("br","img","hr","input","meta","link","area","base","col","embed","param","source","track","wbr");
 					for (int i2=0;i2<txt.length();i2++){
+						checkCanceledPeriodically(i2);
 						if (txt.charAt(i2)=='<'){
 							int j=i2+1; boolean closing=false;
 							if (j<txt.length() && txt.charAt(j)=='/'){ closing=true; j++; }
 							if (j<txt.length() && Character.isLetter(txt.charAt(j))){
 								int k=j+1;
-								while(k<txt.length() && Character.isLetterOrDigit(txt.charAt(k))) k++;
+								while(k<txt.length() && Character.isLetterOrDigit(txt.charAt(k))) {
+									checkCanceledPeriodically(k);
+									k++;
+								}
 								String name=txt.substring(j,k).toLowerCase();
 
 								boolean self=false; int x=k;
-								while (x<txt.length() && txt.charAt(x)!='>') x++;
+								while (x<txt.length() && txt.charAt(x)!='>') {
+									checkCanceledPeriodically(x);
+									x++;
+								}
 								if (x<txt.length()){
 									int y=x-1;
-									while (y>k && Character.isWhitespace(txt.charAt(y))) y--;
+									while (y>k && Character.isWhitespace(txt.charAt(y))) {
+										checkCanceledPeriodically(y);
+										y--;
+									}
 									if (y>=k && txt.charAt(y)=='/') self=true;
 								}
 
@@ -142,6 +241,7 @@ final class Parser3Block extends AbstractBlock {
 						}
 					}
 					for(int n=0;n<tagCloseLeading;n++){
+						checkCanceledPeriodically(n);
 						if (!stack.isEmpty()){
 							int open = popIndentFrame(stack, stackKinds);
 							if (open < lineLevel) lineLevel = open;
@@ -149,10 +249,12 @@ final class Parser3Block extends AbstractBlock {
 						indentLevel = stack.size();
 					}
 					for(int n=0;n<tagOpen;n++){
+						checkCanceledPeriodically(n);
 						pushIndentFrame(stack, stackKinds, lineLevel, '<');
 						indentLevel = stack.size();
 					}
 					for(int n=0;n<tagCloseNormal;n++){
+						checkCanceledPeriodically(n);
 						if (!stack.isEmpty()) {
 							popIndentFrame(stack, stackKinds);
 						}
@@ -168,6 +270,7 @@ final class Parser3Block extends AbstractBlock {
 
 				// Сначала проверяем токены
 				for (IElementType type : li.tokens) {
+					ProgressManager.checkCanceled();
 					if ("WHITE_SPACE".equals(type.toString()) || type == TokenType.WHITE_SPACE) {
 						continue;
 					}
@@ -204,6 +307,7 @@ final class Parser3Block extends AbstractBlock {
 				if (leadingCloseCount == 0 && txt != null) {
 					int textLeadingClose = 0;
 					for (int i = 0; i < txt.length(); i++) {
+						checkCanceledPeriodically(i);
 						char c = txt.charAt(i);
 						if (c == ' ' || c == '\t') continue;
 						if (c == ')' || c == '}' || c == ']') {
@@ -286,12 +390,16 @@ final class Parser3Block extends AbstractBlock {
 					boolean inDoubleQuote = false;
 					int depth = 0; // Глубина вложенности скобок — внутри вложенных скобки не считаем
 					char openingKind = 0;
+					int caretRun = 0;
 
 					for (int i = 0; i < txt.length(); i++) {
+						checkCanceledPeriodically(i);
 						char c = txt.charAt(i);
 
-						// Проверяем экранирование
-						if (isEscapedByCaret(txt, i)) {
+						// Чётность непрерывной серии ^ вычисляется за один проход без возврата к её началу.
+						boolean escaped = (caretRun & 1) != 0;
+						caretRun = c == '^' ? caretRun + 1 : 0;
+						if (escaped) {
 							continue;
 						}
 
@@ -391,6 +499,7 @@ final class Parser3Block extends AbstractBlock {
 				return false;
 			}
 			for (int i = 0; i < text.length(); i++) {
+				checkCanceledPeriodically(i);
 				char c = text.charAt(i);
 				if (c == ' ' || c == '\t') {
 					continue;
@@ -406,6 +515,7 @@ final class Parser3Block extends AbstractBlock {
 			String pattern = "^table::create{";
 			int idx = text.indexOf(pattern);
 			while (idx >= 0) {
+				ProgressManager.checkCanceled();
 				if (isUnescapedAt(text, idx)) {
 					return true;
 				}
@@ -416,6 +526,7 @@ final class Parser3Block extends AbstractBlock {
 
 		private static boolean hasUnescapedRBrace(@NotNull String text) {
 			for (int i = 0; i < text.length(); i++) {
+				checkCanceledPeriodically(i);
 				if (text.charAt(i) == '}' && isUnescapedAt(text, i)) {
 					return true;
 				}
@@ -426,6 +537,7 @@ final class Parser3Block extends AbstractBlock {
 		private static boolean isUnescapedAt(@NotNull String text, int index) {
 			int caretCount = 0;
 			for (int i = index - 1; i >= 0; i--) {
+				checkCanceledPeriodically(i);
 				if (text.charAt(i) == '^') {
 					caretCount++;
 				} else {
@@ -436,14 +548,10 @@ final class Parser3Block extends AbstractBlock {
 			return caretCount % 2 == 0;
 		}
 
-		// Нечётное количество ^ перед символом = экранирован
-		private static boolean isEscapedByCaret(@NotNull String text, int index) {
-			return !isUnescapedAt(text, index);
-		}
-
 		private static int computeOriginalIndent(@NotNull String text) {
 			int level = 0;
 			for (int i = 0; i < text.length(); i++) {
+				checkCanceledPeriodically(i);
 				char c = text.charAt(i);
 				if (c == '\t' || c == ' ') {
 					level++;
@@ -473,6 +581,7 @@ final class Parser3Block extends AbstractBlock {
 			boolean hasNonWs = false;
 			boolean hasOnlyClosers = false;
 			for (IElementType type : li.tokens) {
+				ProgressManager.checkCanceled();
 				if (type == Parser3TokenTypes.WHITE_SPACE) {
 					continue;
 				}
@@ -491,6 +600,7 @@ final class Parser3Block extends AbstractBlock {
 
 		static int findHeaderLineIndex(@NotNull java.util.List<LineInfo> lines, int lineIndex, int lineLevel) {
 			for (int i = lineIndex - 1; i >= 0; i--) {
+				ProgressManager.checkCanceled();
 				LineInfo candidate = lines.get(i);
 				if (candidate.level < lineLevel) {
 					String txt = candidate.textWithoutComment != null ? candidate.textWithoutComment : candidate.text;
@@ -507,6 +617,7 @@ final class Parser3Block extends AbstractBlock {
 		static int findPartialHeaderIndex(@NotNull java.util.List<LineInfo> lines, @NotNull TextRange range) {
 
 			for (int i = 0; i < lines.size(); i++) {
+				ProgressManager.checkCanceled();
 				LineInfo li = lines.get(i);
 				boolean inRange = lineIntersectsRange(li, range);
 				boolean fullyInRange = inRange && lineContainedInRange(li, range);
@@ -536,6 +647,7 @@ final class Parser3Block extends AbstractBlock {
 
 		static int findNonEmptyLineAbove(@NotNull java.util.List<LineInfo> lines, int fromLineIndex) {
 			for (int i = fromLineIndex; i >= 0; i--) {
+				ProgressManager.checkCanceled();
 				LineInfo li = lines.get(i);
 				String txt = li.textWithoutComment != null ? li.textWithoutComment : li.text;
 				if (txt != null && !txt.trim().isEmpty()) {
@@ -544,42 +656,6 @@ final class Parser3Block extends AbstractBlock {
 			}
 			return -1;
 		}
-
-		static boolean isTableCreateBlockLine(@NotNull java.util.List<LineInfo> lines, int lineIndex) {
-			boolean inTable = false;
-			for (int i = 0; i <= lineIndex && i < lines.size(); i++) {
-				LineInfo li = lines.get(i);
-				String txt = li.textWithoutComment != null && !li.textWithoutComment.isEmpty() ? li.textWithoutComment : li.text;
-				if (txt == null || txt.isEmpty()) {
-					if (inTable && i == lineIndex) {
-						return true;
-					}
-					continue;
-				}
-
-				if (!inTable) {
-					boolean hasTable = hasUnescapedTableCreate(txt);
-					boolean hasCloseHere = hasUnescapedRBrace(txt);
-					if (hasTable && !hasCloseHere) {
-						// Строка с началом table::create сама остаётся с обычным отступом.
-						// Нулевая колонка применяется к последующим строкам тела таблицы.
-						inTable = true;
-					}
-					continue;
-				}
-
-				// Внутри table::create блока: текущая строка должна быть от начала строки (включая строку с закрывающей '}').
-				if (i == lineIndex) {
-					return true;
-				}
-
-				if (hasUnescapedRBrace(txt)) {
-					inTable = false;
-				}
-			}
-			return false;
-		}
-
 
 		static boolean rangeStartsInsideLeadingIndent(@NotNull LineInfo li, @NotNull TextRange range) {
 			int rs = range.getStartOffset();
@@ -594,6 +670,7 @@ final class Parser3Block extends AbstractBlock {
 				rel = li.text.length();
 			}
 			for (int i = 0; i < rel; i++) {
+				checkCanceledPeriodically(i);
 				char c = li.text.charAt(i);
 				if (c != ' ' && c != '\t') {
 					return false;
@@ -617,6 +694,7 @@ final class Parser3Block extends AbstractBlock {
 
 			// before range
 			for (int i = 0; i < relStart; i++) {
+				checkCanceledPeriodically(i);
 				char c = li.text.charAt(i);
 				if (c != ' ' && c != '\t') {
 					return false;
@@ -624,6 +702,7 @@ final class Parser3Block extends AbstractBlock {
 			}
 			// after range
 			for (int i = relEnd; i < textLen; i++) {
+				checkCanceledPeriodically(i);
 				char c = li.text.charAt(i);
 				if (c != ' ' && c != '\t') {
 					return false;
@@ -634,6 +713,7 @@ final class Parser3Block extends AbstractBlock {
 
 		static int findFirstLineInRange(@NotNull java.util.List<LineInfo> lines, @NotNull TextRange range) {
 			for (int i = 0; i < lines.size(); i++) {
+				ProgressManager.checkCanceled();
 				LineInfo li = lines.get(i);
 				if (lineIntersectsRange(li, range)) {
 					return i;
@@ -656,18 +736,13 @@ final class Parser3Block extends AbstractBlock {
 
 
 		static int computeIndentColumnsForLine(
-				@NotNull java.util.List<LineInfo> lines,
-				int lineIndex,
-				int indentSize,
-				boolean useTabs,
-				@Nullable TextRange formattingRange
+				@NotNull IndentContext context,
+				int lineIndex
 		) {
-			LineInfo li = lines.get(lineIndex);
-			int logicalIndent = Math.max(li.level, 0) * indentSize;
-
+			LineInfo li = context.lines.get(lineIndex);
 
 			// ^table::create{ ... } — строки тела таблицы и строка с закрывающей '}' должны быть строго с начала строки.
-			if (isTableCreateBlockLine(lines, lineIndex)) {
+			if (context.tableBodyLines[lineIndex]) {
 				return 0;
 			}
 
@@ -675,7 +750,7 @@ final class Parser3Block extends AbstractBlock {
 			// Если строка содержит @ НЕ в начале (после отступа), и после форматирования
 			// @ окажется в колонке 0, то добавляем минимум 1 пробел.
 			// Это предотвращает ситуацию когда " @not_method" становится "@not_method" (методом).
-			int computedIndent = computeIndentColumnsForLineInternal(lines, lineIndex, indentSize, useTabs, formattingRange);
+			int computedIndent = computeIndentColumnsForLineInternal(context, lineIndex);
 			if (computedIndent == 0 && startsWithAtAfterIndent(li)) {
 				return 1; // минимальный отступ чтобы @ не стал методом
 			}
@@ -700,6 +775,7 @@ final class Parser3Block extends AbstractBlock {
 			// Ищем первый непробельный символ
 			int firstNonWs = -1;
 			for (int i = 0; i < text.length(); i++) {
+				checkCanceledPeriodically(i);
 				char c = text.charAt(i);
 				if (c != ' ' && c != '\t') {
 					firstNonWs = i;
@@ -722,6 +798,7 @@ final class Parser3Block extends AbstractBlock {
 			// Ищем первый непробельный символ
 			int firstNonWs = -1;
 			for (int i = 0; i < text.length(); i++) {
+				checkCanceledPeriodically(i);
 				char c = text.charAt(i);
 				if (c != ' ' && c != '\t') {
 					firstNonWs = i;
@@ -733,12 +810,13 @@ final class Parser3Block extends AbstractBlock {
 		}
 
 		static int computeIndentColumnsForLineInternal(
-				@NotNull java.util.List<LineInfo> lines,
-				int lineIndex,
-				int indentSize,
-				boolean useTabs,
-				@Nullable TextRange formattingRange
+				@NotNull IndentContext context,
+				int lineIndex
 		) {
+			List<LineInfo> lines = context.lines;
+			int indentSize = context.indentSize;
+			boolean useTabs = context.useTabs;
+			TextRange formattingRange = context.formattingRange;
 			LineInfo li = lines.get(lineIndex);
 			int logicalIndent = Math.max(li.level, 0) * indentSize;
 
@@ -796,7 +874,7 @@ final class Parser3Block extends AbstractBlock {
 
 			// Здесь: строка полностью внутри выделения.
 			// Для paste в строку с существующим отступом сохраняем этот отступ как базу диапазона.
-			int pasteAnchorIndex = findPasteIndentAnchorIndex(lines, formattingRange);
+			int pasteAnchorIndex = context.getPasteAnchorIndex();
 			if (pasteAnchorIndex >= 0) {
 				LineInfo anchor = lines.get(pasteAnchorIndex);
 				int anchorUnits;
@@ -814,33 +892,13 @@ final class Parser3Block extends AbstractBlock {
 			}
 
 			// Ищем частично выделенную строку (заголовок блока) и считаем отступ относительно неё.
-			int headerIndex = findPartialHeaderIndex(lines, formattingRange);
+			int headerIndex = context.getRangeHeaderIndex();
 			if (headerIndex < 0) {
-				// Частично выделенного заголовка нет (часто так бывает при paste).
-				// Тогда берём "базовую" строку выше диапазона: первую непустую строку над первой строкой, попавшей в range,
-				// и считаем отступ относительно неё.
-				int firstInRange = findFirstLineInRange(lines, formattingRange);
-				int baseHeader = -1;
-				if (firstInRange > 0) {
-					baseHeader = findNonEmptyLineAbove(lines, firstInRange - 1);
-				}
-				if (baseHeader >= 0) {
-					headerIndex = baseHeader;
-				} else {
-					// Нет базовой строки выше — ведём себя как при обычном форматировании
-					return logicalIndent;
-				}
+				// Нет базовой строки выше — ведём себя как при обычном форматировании.
+				return logicalIndent;
 			}
 
 			LineInfo header = lines.get(headerIndex);
-			String headerText = header.textWithoutComment != null ? header.textWithoutComment : header.text;
-			if (headerText == null || headerText.trim().isEmpty()) {
-				int fallbackHeaderIndex = findNonEmptyLineAbove(lines, headerIndex - 1);
-				if (fallbackHeaderIndex >= 0) {
-					headerIndex = fallbackHeaderIndex;
-					header = lines.get(headerIndex);
-				}
-			}
 
 			int headerUnits;
 			if (useTabs) {
@@ -901,6 +959,7 @@ final class Parser3Block extends AbstractBlock {
 
 			// Заполняем строки только в нужном диапазоне
 			for (int line = startLine; line <= endLine && line < totalLines; line++) {
+				ProgressManager.checkCanceled();
 				int start = doc.getLineStartOffset(line);
 				int end = doc.getLineEndOffset(line);
 
@@ -946,6 +1005,7 @@ final class Parser3Block extends AbstractBlock {
 
 			ASTNode child = rootNode.getFirstChildNode();
 			while (child != null) {
+				ProgressManager.checkCanceled();
 				IElementType type = child.getElementType();
 				TextRange r = child.getTextRange();
 				int nodeStart = r.getStartOffset();
@@ -979,9 +1039,11 @@ final class Parser3Block extends AbstractBlock {
 			// Собираем textWithoutComment: без строк и комментариев + игнорируем hash-комментарии
 			Map<Integer, Parser3HashCommentFormatUtil.LineInfo> hashInfo =
 					Parser3HashCommentFormatUtil.getOrCreateInfo(doc);
+			StringBuilder[] lineTexts = new StringBuilder[lines.size()];
 
 			child = rootNode.getFirstChildNode();
 			while (child != null) {
+				ProgressManager.checkCanceled();
 				IElementType type = child.getElementType();
 
 				if (type == Parser3TokenTypes.LINE_COMMENT
@@ -1013,11 +1075,20 @@ final class Parser3Block extends AbstractBlock {
 					if (isActualHashComment) {
 						li.hashComment = true;
 					} else {
-						li.textWithoutComment += child.getText();
+						if (lineTexts[listIndex2] == null) {
+							lineTexts[listIndex2] = new StringBuilder();
+						}
+						lineTexts[listIndex2].append(child.getText());
 					}
 				}
 
 				child = child.getTreeNext();
+			}
+			for (int i = 0; i < lines.size(); i++) {
+				ProgressManager.checkCanceled();
+				if (lineTexts[i] != null) {
+					lines.get(i).textWithoutComment = lineTexts[i].toString();
+				}
 			}
 
 			setLevels(lines);
@@ -1049,7 +1120,7 @@ final class Parser3Block extends AbstractBlock {
 
 	@Override
 	protected List<Block> buildChildren() {
-
+		ProgressManager.checkCanceled();
 		List<Block> result = new ArrayList<>();
 
 		ASTNode rootNode = getNode();
@@ -1060,6 +1131,7 @@ final class Parser3Block extends AbstractBlock {
 		// Диапазон для вычисления отступов (от @method до @method)
 		int indentRangeStart = 0;
 		int indentRangeEnd = Integer.MAX_VALUE;
+		IndentContext indentContext = null;
 
 		if (rootBlock) {
 			TextRange fr = this.formattingRange;
@@ -1082,6 +1154,8 @@ final class Parser3Block extends AbstractBlock {
 
 				// Передаём formattingRange для оптимизации - анализ только от ближайшего @method
 				lines = LineInfo.buildLines(file, rootNode, fr);
+				indentContext = new IndentContext(lines, indentOptions.INDENT_SIZE,
+						indentOptions.USE_TAB_CHARACTER, fr);
 
 				// Определяем с какой строки начинается список
 				if (lines != null && !lines.isEmpty()) {
@@ -1098,6 +1172,7 @@ final class Parser3Block extends AbstractBlock {
 		final int finalIndentRangeEnd = indentRangeEnd;
 
 		while (child != null) {
+			ProgressManager.checkCanceled();
 			IElementType type = child.getElementType();
 			if (type == TokenType.WHITE_SPACE) {
 				child = child.getTreeNext();
@@ -1116,14 +1191,7 @@ final class Parser3Block extends AbstractBlock {
 				int listIndex = lineIndex - finalLinesStartLine;
 				if (listIndex >= 0 && listIndex < lines.size()) {
 
-					TextRange formattingRange = this.formattingRange;
-					childIndentColumns = LineInfo.computeIndentColumnsForLine(
-							lines,
-							listIndex,  // передаём индекс в списке, а не номер строки
-							indentOptions.INDENT_SIZE,
-							indentOptions.USE_TAB_CHARACTER,
-							formattingRange
-					);
+					childIndentColumns = indentContext.getIndentColumns(listIndex);
 
 				}
 			}

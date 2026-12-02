@@ -159,6 +159,38 @@ public final class P3PsiExtractor {
 	}
 
 	/**
+	 * Канонический PSI-контекст доступа через $, включая пользовательский $Class:field.
+	 */
+	public static final class VariableChainInfo {
+		private final @NotNull P3VariableAccessExpression expression;
+		private final int clickedIndex;
+		private final int clickedOffset;
+
+		private VariableChainInfo(
+				@NotNull P3VariableAccessExpression expression,
+				int clickedIndex,
+				int clickedOffset
+		) {
+			this.expression = expression;
+			this.clickedIndex = clickedIndex;
+			this.clickedOffset = clickedOffset;
+		}
+
+		public @NotNull P3VariableAccessExpression getExpression() {
+			return expression;
+		}
+
+		public int getClickedIndex() {
+			return clickedIndex;
+		}
+
+		public boolean isStaticAccessSegmentClicked() {
+			return expression.hasStaticReceiver()
+					&& (clickedIndex > 0 || expression.isStaticPropertyOffset(clickedOffset));
+		}
+	}
+
+	/**
 	 * Извлекает только корень доступа к переменной под выбранным PSI-элементом.
 	 * Вложенные ключи и вызываемый метод не считаются корневой переменной.
 	 */
@@ -172,6 +204,26 @@ public final class P3PsiExtractor {
 	}
 
 	private static @Nullable VariableRootInfo parseDollarVariableRoot(@NotNull PsiElement element) {
+		VariableChainInfo chainInfo = parseDollarVariableChain(element);
+		if (chainInfo == null || chainInfo.getClickedIndex() != 0) {
+			return null;
+		}
+		P3VariableAccessExpression expression = chainInfo.getExpression();
+		if (expression.segments.isEmpty() || expression.hasStaticReceiver()) {
+			return null;
+		}
+		return new VariableRootInfo(
+				expression.root,
+				expression.segmentOffsets.get(0),
+				expression.segmentEndOffsets.get(0),
+				expression.mode
+		);
+	}
+
+	/**
+	 * Извлекает полную $-цепочку без повторного текстового разбора в navigation/usage слоях.
+	 */
+	public static @Nullable VariableChainInfo parseDollarVariableChain(@NotNull PsiElement element) {
 		if (element.getNode() == null) {
 			return null;
 		}
@@ -216,27 +268,31 @@ public final class P3PsiExtractor {
 			current = identifier;
 		}
 
-		P3VariableAccessExpression expression = P3VariableAccessExpression.parse(
+		P3VariableAccessExpression readExpression = P3VariableAccessExpression.parse(
 				chain.toString(),
 				P3LookupMode.READ,
 				firstIdentifier.getTextOffset()
 		);
-		if (expression.segments.isEmpty()
-				|| isStaticVariableRoot(expression.root)) {
+		if (readExpression.segments.isEmpty()) {
 			return null;
 		}
-		P3LookupMode lookupMode = expression.segments.size() == 1
+		P3LookupMode lookupMode = readExpression.segments.size() == 1
 				? lookupModeAfterVariableChain(current, bracedRoot)
 				: P3LookupMode.READ;
-
-		int rootStart = expression.segmentOffsets.get(0);
-		int rootEnd = expression.segmentEndOffsets.get(0);
+		P3VariableAccessExpression expression = lookupMode == P3LookupMode.READ
+				? readExpression
+				: P3VariableAccessExpression.parse(
+						chain.toString(),
+						lookupMode,
+						firstIdentifier.getTextOffset()
+				);
 		boolean dollarClicked = elementType == Parser3TokenTypes.DOLLAR_VARIABLE;
 		int clickedOffset = element.getTextOffset();
-		if (!dollarClicked && (clickedOffset < rootStart || clickedOffset >= rootEnd)) {
+		int clickedIndex = dollarClicked ? 0 : findClickedSegment(expression, clickedOffset);
+		if (clickedIndex < 0) {
 			return null;
 		}
-		return new VariableRootInfo(expression.root, rootStart, rootEnd, lookupMode);
+		return new VariableChainInfo(expression, clickedIndex, clickedOffset);
 	}
 
 	private static @NotNull P3LookupMode lookupModeAfterVariableChain(
@@ -329,13 +385,6 @@ public final class P3PsiExtractor {
 		return element != null
 				&& element.getNode() != null
 				&& element.getNode().getElementType() == expectedType;
-	}
-
-	private static boolean isStaticVariableRoot(@NotNull String root) {
-		int colon = root.indexOf(':');
-		return colon >= 0
-				&& !root.startsWith("MAIN:")
-				&& !root.startsWith("BASE:");
 	}
 
 	// ========== ГЛАВНАЯ ФУНКЦИЯ: ПАРСИНГ ВЫЗОВА МЕТОДА ИЗ PSI ==========

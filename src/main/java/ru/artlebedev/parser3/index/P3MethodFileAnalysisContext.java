@@ -1,6 +1,8 @@
 package ru.artlebedev.parser3.index;
 
 import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.util.Key;
+import com.intellij.util.indexing.FileContent;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
@@ -22,6 +24,8 @@ import java.util.function.Supplier;
  * Одноразовый контекст анализа method index для одного Parser3-файла.
  */
 public final class P3MethodFileAnalysisContext {
+	private static final Key<P3MethodFileAnalysisContext> FILE_CONTENT_ANALYSIS =
+			Key.create("parser3.methodAndVariableFileAnalysis");
 
 	private final @NotNull String text;
 	private final @NotNull List<Parser3ClassUtils.ClassBoundary> classes;
@@ -74,6 +78,21 @@ public final class P3MethodFileAnalysisContext {
 		P3CompletionPerfLog.recordStage("P3MethodFileAnalysis", "stage=methodBoundaries",
 				P3CompletionPerfLog.now() - methodsStart);
 		return new P3MethodFileAnalysisContext(text, classes, methods);
+	}
+
+	static @NotNull P3MethodFileAnalysisContext forFileContent(@NotNull FileContent content) {
+		synchronized (content) {
+			P3MethodFileAnalysisContext analysis = content.getUserData(FILE_CONTENT_ANALYSIS);
+			if (analysis == null) {
+				analysis = create(content.getContentAsText().toString());
+				content.putUserData(FILE_CONTENT_ANALYSIS, analysis);
+			}
+			return analysis;
+		}
+	}
+
+	@NotNull Map<String, List<P3VariableFileIndex.VariableRecord>> variablesForIndexing() {
+		return parsedVariables();
 	}
 
 	static @NotNull P3MethodFileAnalysisContext create(
@@ -222,7 +241,7 @@ public final class P3MethodFileAnalysisContext {
 		return parsedVariables;
 	}
 
-	private void ensureOperations() {
+	private synchronized void ensureOperations() {
 		if (operations != null) return;
 		ProgressManager.checkCanceled();
 		long parseStart = P3CompletionPerfLog.now();
@@ -245,18 +264,21 @@ public final class P3MethodFileAnalysisContext {
 		for (Map.Entry<Integer, List<P3ParserOperation>> entry : grouped.entrySet()) {
 			entry.setValue(List.copyOf(entry.getValue()));
 		}
-		operations = List.copyOf(parsed);
-		parsedVariables = ScopedVariableMap.create(parsedData.variables);
-		operationsByMethodStart = grouped;
+		Map<String, List<P3VariableFileIndex.VariableRecord>> scopedVariables = ScopedVariableMap.create(parsedData.variables);
 		P3CompletionPerfLog.recordStage("P3MethodFileAnalysis", "stage=groupOperations",
 				P3CompletionPerfLog.now() - groupingStart);
 		long cyclesStart = P3CompletionPerfLog.now();
-		cycleAffectedMethodStarts = findCycleAffectedMethods(grouped);
+		Set<Integer> cycleAffected = findCycleAffectedMethods(grouped);
 		P3CompletionPerfLog.recordStage("P3MethodFileAnalysis", "stage=cycleGraph",
 				P3CompletionPerfLog.now() - cyclesStart);
 		P3CompletionPerfLog.recordParsedChars("methodFileAnalysis", text.length());
 		P3CompletionPerfLog.recordCounter("operations.grouped", parsed.size());
-		P3CompletionPerfLog.recordCounter("methodResult.cycleAffected", cycleAffectedMethodStarts.size());
+		P3CompletionPerfLog.recordCounter("methodResult.cycleAffected", cycleAffected.size());
+		parsedVariables = scopedVariables;
+		operationsByMethodStart = grouped;
+		cycleAffectedMethodStarts = cycleAffected;
+		// Готовность публикуется только после всех отменяемых этапов общего разбора.
+		operations = List.copyOf(parsed);
 	}
 
 	private boolean isCycleAffected(@NotNull Parser3ClassUtils.MethodBoundary method) {

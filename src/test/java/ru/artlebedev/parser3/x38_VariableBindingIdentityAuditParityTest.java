@@ -13,8 +13,10 @@ import ru.artlebedev.parser3.index.P3IteratorBindingOperation;
 import ru.artlebedev.parser3.index.P3LookupMode;
 import ru.artlebedev.parser3.index.P3MethodResultEffect;
 import ru.artlebedev.parser3.index.P3MethodResultResolver;
+import ru.artlebedev.parser3.index.P3MethodIndex;
 import ru.artlebedev.parser3.index.P3OperationFileIndex;
 import ru.artlebedev.parser3.index.P3ParserOperation;
+import ru.artlebedev.parser3.index.P3ResolvedValue;
 import ru.artlebedev.parser3.index.P3ValueGraph;
 import ru.artlebedev.parser3.index.P3ValueId;
 import ru.artlebedev.parser3.index.P3VariableFileIndex;
@@ -22,6 +24,7 @@ import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.index.P3VariableOccurrence;
 import ru.artlebedev.parser3.index.P3VariableParser;
 import ru.artlebedev.parser3.index.P3VariableSymbol;
+import ru.artlebedev.parser3.model.P3MethodDeclaration;
 import ru.artlebedev.parser3.references.P3VariableUsageService;
 import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 
@@ -1810,6 +1813,272 @@ public final class x38_VariableBindingIdentityAuditParityTest extends Parser3Tes
 		assertTrue(effectKeys.toString(), effectKeys.contains("title"));
 	}
 
+	public void testMethodResultAssignmentInsideUnrelatedIfKeepsPreviousAndNewShape() {
+		String content =
+				"@build[flag]\n"
+						+ "$result[\n"
+						+ "\t$.old_key[old]\n"
+						+ "]\n"
+						+ "^if($flag){\n"
+						+ "\t$result[^hash::create[\n"
+						+ "\t\t$.new_key[new]\n"
+						+ "\t]]\n"
+						+ "}\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$value[^build[1]]\n"
+						+ "$value.<caret>\n";
+		Set<String> names = completionNames(
+				"www/bindings/unrelated_if_result_assignment.p",
+				content
+		);
+
+		assertTrue(names.toString(), names.contains("old_key"));
+		assertTrue(names.toString(), names.contains("new_key"));
+		Set<String> effectKeys = operationMethodResultKeys(
+				content.replace("<caret>", ""),
+				"build"
+		);
+		assertTrue(effectKeys.toString(), effectKeys.contains("old_key"));
+		assertTrue(effectKeys.toString(), effectKeys.contains("new_key"));
+	}
+
+	public void testMethodResultAssignmentsInsideBothIfBranchesKeepPreviousShape() {
+		String content =
+				"@build[flag]\n"
+						+ "$result[$.old_key[old]]\n"
+						+ "^if($flag){\n"
+						+ "\t$result[$.true_key[true]]\n"
+						+ "}{\n"
+						+ "\t$result[$.false_key[false]]\n"
+						+ "}\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$value[^build[1]]\n"
+						+ "$value.<caret>\n";
+		Set<String> names = completionNames(
+				"www/bindings/both_if_branches_result_assignment.p",
+				content
+		);
+
+		assertTrue(names.toString(), names.contains("old_key"));
+		assertTrue(names.toString(), names.contains("true_key"));
+		assertTrue(names.toString(), names.contains("false_key"));
+		Set<String> effectKeys = operationMethodResultKeys(
+				content.replace("<caret>", ""),
+				"build"
+		);
+		assertTrue(effectKeys.toString(), effectKeys.contains("old_key"));
+		assertTrue(effectKeys.toString(), effectKeys.contains("true_key"));
+		assertTrue(effectKeys.toString(), effectKeys.contains("false_key"));
+	}
+
+	public void testMethodParameterKeepsCallSiteShapeAfterAssignmentInsideAnyIf() {
+		Set<String> names = completionNames(
+				"www/bindings/parameter_shape_after_any_if.p",
+				"@use_setting[setting;flag]\n"
+						+ "^if($flag){\n"
+						+ "\t$setting[^hash::create[]]\n"
+						+ "}\n"
+						+ "$setting.<caret>\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$source[\n"
+						+ "\t$.update[1]\n"
+						+ "\t$.delete[1]\n"
+						+ "]\n"
+						+ "^use_setting[$source;1]\n"
+		);
+
+		assertTrue(names.toString(), names.contains("update"));
+		assertTrue(names.toString(), names.contains("delete"));
+	}
+
+	public void testExternalMethodConditionalResultKeepsPreviousAndBranchShape() {
+		createParser3FileInDir(
+				"www/classes/ConditionalProvider.p",
+				"@CLASS\n"
+						+ "ConditionalProvider\n"
+						+ "\n"
+						+ "@create[]\n"
+						+ "\n"
+						+ "@build[flag]\n"
+						+ "$result[$.old_key[old]]\n"
+						+ "^if($flag){\n"
+						+ "\t$result[^hash::create[$.new_key[new]]]\n"
+						+ "}\n"
+		);
+		Set<String> names = completionNames(
+				"www/bindings/external_conditional_result.p",
+				"@USE\n"
+						+ "/classes/ConditionalProvider.p\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$provider[^ConditionalProvider::create[]]\n"
+						+ "$value[^provider.build[1]]\n"
+						+ "$value.<caret>\n"
+		);
+
+		assertTrue(names.toString(), names.contains("old_key"));
+		assertTrue(names.toString(), names.contains("new_key"));
+	}
+
+	public void testExternalMethodConditionalHashKeepsPreviousTableColumns() {
+		String providerContent =
+				"@CLASS\n"
+						+ "ConditionalTableProvider\n"
+						+ "\n"
+						+ "@create[]\n"
+						+ "\n"
+						+ "@build[flag]\n"
+						+ "$result[^table::create{id\tname}]\n"
+						+ "^if($flag){\n"
+						+ "\t$result[$.branch_key[value]]\n"
+						+ "}\n";
+		VirtualFile providerFile = createParser3FileInDir(
+				"www/classes/ConditionalTableProvider.p",
+				providerContent
+		);
+		P3ResolvedValue operationResult = operationMethodResultValue(providerContent, "build");
+		assertNotNull(operationResult.columns);
+		assertTrue(operationResult.columns.toString(), operationResult.columns.contains("id"));
+		assertTrue(operationResult.columns.toString(), operationResult.columns.contains("name"));
+		assertNotNull(operationResult.hashKeys);
+		assertTrue(operationResult.hashKeys.toString(), operationResult.hashKeys.containsKey("branch_key"));
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3MethodDeclaration indexedMethod = P3MethodIndex.getInstance(getProject())
+				.findInFile(providerFile)
+				.stream()
+				.filter(method -> "build".equals(method.getName()))
+				.findFirst()
+				.orElseThrow();
+		assertNotNull(indexedMethod.getInferredResult());
+		assertNotNull(indexedMethod.getInferredResult().columns);
+		assertTrue(indexedMethod.getInferredResult().columns.toString(),
+				indexedMethod.getInferredResult().columns.contains("id"));
+		assertTrue(indexedMethod.getInferredResult().columns.toString(),
+				indexedMethod.getInferredResult().columns.contains("name"));
+		String callContent =
+				"@USE\n"
+						+ "/classes/ConditionalTableProvider.p\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$provider[^ConditionalTableProvider::create[]]\n"
+						+ "$value[^provider.build[1]]\n"
+						+ "$value.<caret>\n";
+		Set<String> names = completionNames(
+				"www/bindings/external_conditional_table_result.p",
+				callContent
+		);
+
+		assertTrue(names.toString(), names.contains("id"));
+		assertTrue(names.toString(), names.contains("name"));
+		assertTrue(names.toString(), names.contains("branch_key"));
+	}
+
+	public void testConditionalAssignmentKeepsMergedShapeAndRemainsNavigationTarget() {
+		String content =
+				"@main[flag]\n"
+						+ "$value[$.old_key[old]]\n"
+						+ "^if($flag){\n"
+						+ "\t$value[$.new_key[new]]\n"
+						+ "}\n"
+						+ "$value.<caret>\n";
+		Set<String> names = completionNames(
+				"www/bindings/conditional_assignment_navigation.p",
+				content
+		);
+		assertTrue(names.toString(), names.contains("old_key"));
+		assertTrue(names.toString(), names.contains("new_key"));
+
+		String configuredContent = content.replace("<caret>", "");
+		VirtualFile file = myFixture.getFile().getVirtualFile();
+		List<Integer> offsets = dollarRootOffsets(configuredContent, "value");
+		assertEquals(3, offsets.size());
+		assertEquals(
+				List.of(offsets.get(1) - 1),
+				gotoOffsets(offsets.get(2))
+		);
+		P3VariableSymbol conditionalDefinition = resolveSymbol(
+				file,
+				"value",
+				offsets.get(1),
+				P3LookupMode.WRITE
+		);
+		P3VariableSymbol read = resolveSymbol(
+				file,
+				"value",
+				offsets.get(2),
+				P3LookupMode.READ
+		);
+		assertEquals(conditionalDefinition, read);
+	}
+
+	public void testNestedIfAndConditionalScalarKeepPreviousShape() {
+		String content =
+				"@build[first;second]\n"
+						+ "$result[$.old_key[old]]\n"
+						+ "^if($first){\n"
+						+ "\t^if($second){\n"
+						+ "\t\t$result[text]\n"
+						+ "\t}\n"
+						+ "}\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$value[^build[1;1]]\n"
+						+ "$value.<caret>\n";
+		Set<String> names = completionNames(
+				"www/bindings/nested_if_scalar_result_assignment.p",
+				content
+		);
+		Set<String> effectKeys = operationMethodResultKeys(
+				content.replace("<caret>", ""),
+				"build"
+		);
+
+		assertTrue(names.toString(), names.contains("old_key"));
+		assertTrue(effectKeys.toString(), effectKeys.contains("old_key"));
+	}
+
+	public void testCommentedIfDoesNotMakeFollowingAssignmentConditional() {
+		String content =
+				"@build[flag]\n"
+						+ "$result[$.old_key[old]]\n"
+						+ "#^if($flag){$result[$.comment_key[value]]}\n"
+						+ "$result[^hash::create[]]\n"
+						+ "\n"
+						+ "@main[][locals]\n"
+						+ "$value[^build[1]]\n"
+						+ "$value.<caret>\n";
+		Set<String> names = completionNames(
+				"www/bindings/commented_if_before_reset.p",
+				content
+		);
+
+		assertFalse(names.toString(), names.contains("old_key"));
+		assertFalse(names.toString(), names.contains("comment_key"));
+	}
+
+	public void testConditionalAliasMergesTargetWithoutMutatingSourceIdentity() {
+		String content =
+				"@main[flag][locals]\n"
+						+ "$source[$.source_key[value]]\n"
+						+ "$target[$.old_key[value]]\n"
+						+ "^if($flag){\n"
+						+ "\t$target[$source]\n"
+						+ "\t$target.branch_key[value]\n"
+						+ "}\n";
+		P3ValueGraph graph = P3ValueGraph.fromOperations(
+				P3VariableFileIndex.parseOperationsFromText(content));
+
+		assertTrue(graph.valueShape("$target").hasKey("old_key"));
+		assertTrue(graph.valueShape("$target").hasKey("source_key"));
+		assertTrue(graph.valueShape("$target").hasKey("branch_key"));
+		assertTrue(graph.valueShape("$source").hasKey("source_key"));
+		assertFalse(graph.valueShape("$source").hasKey("old_key"));
+		assertFalse(graph.valueShape("$source").hasKey("branch_key"));
+	}
+
 	public void testMethodResultUnconditionalEmptyHashDropsPreviousShape() {
 		String content =
 				"@build[]\n"
@@ -2019,6 +2288,16 @@ public final class x38_VariableBindingIdentityAuditParityTest extends Parser3Tes
 			@NotNull String content,
 			@NotNull String methodName
 	) {
+		P3ResolvedValue value = operationMethodResultValue(content, methodName);
+		return value.hashKeys != null
+				? new LinkedHashSet<>(value.hashKeys.keySet())
+				: Set.of();
+	}
+
+	private @NotNull P3ResolvedValue operationMethodResultValue(
+			@NotNull String content,
+			@NotNull String methodName
+	) {
 		List<Parser3ClassUtils.ClassBoundary> classes =
 				Parser3ClassUtils.findClassBoundaries(content);
 		List<Parser3ClassUtils.MethodBoundary> methods =
@@ -2040,9 +2319,7 @@ public final class x38_VariableBindingIdentityAuditParityTest extends Parser3Tes
 						() -> variables
 				);
 		assertNotNull("Method result effect должен быть построен", effect);
-		return effect.value.hashKeys != null
-				? new LinkedHashSet<>(effect.value.hashKeys.keySet())
-				: Set.of();
+		return effect.value;
 	}
 
 	private void assertUserCallArgumentsKeepPreviousBindings(

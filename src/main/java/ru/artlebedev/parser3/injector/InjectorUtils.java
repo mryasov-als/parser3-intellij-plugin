@@ -1,5 +1,6 @@
 package ru.artlebedev.parser3.injector;
 
+import com.intellij.codeInsight.completion.CompletionUtilCore;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiLanguageInjectionHost;
@@ -43,6 +44,14 @@ public final class InjectorUtils {
 	private static final int MAX_FOCUSED_CONTEXT_LENGTH = 4096;
 	private static final int MAX_FOCUSED_CONTEXT_ELEMENTS = 4096;
 	private static final int MAX_SYNTHETIC_CSS_CLOSING_BRACES = 16;
+
+	// Обычные PSI-копии сохраняют first-host fast-path; исключение нужно только host-у с completion dummy.
+	public static boolean isCompletionCopyHost(@NotNull PsiLanguageInjectionHost host) {
+		PsiFile file = host.getContainingFile();
+		return file != null
+				&& file.getOriginalFile() != file
+				&& host.getText().contains(CompletionUtilCore.DUMMY_IDENTIFIER_TRIMMED);
+	}
 
 	private InjectorUtils() {
 		// Утилитный класс
@@ -678,6 +687,22 @@ public final class InjectorUtils {
 			@NotNull T host
 	) {
 		return !parts.isEmpty() && parts.get(0).host == host;
+	}
+
+	/**
+	 * Проверяет, что текущий context действительно участвует в собираемой multi-host injection.
+	 * IntelliJ запрещает регистрировать через context части только от других PSI-host-ов.
+	 */
+	public static <T extends PsiLanguageInjectionHost> boolean containsInjectionHost(
+			@NotNull List<InjectionPart<T>> parts,
+			@NotNull T host
+	) {
+		for (InjectionPart<T> part : parts) {
+			if (part.host == host) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

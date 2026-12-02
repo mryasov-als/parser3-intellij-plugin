@@ -12,7 +12,10 @@ import com.intellij.psi.PsiDocumentManager;
 import com.intellij.testFramework.IndexingTestUtil;
 import com.intellij.testFramework.LightVirtualFile;
 import org.jetbrains.annotations.NotNull;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.index.P3ClassIndex;
+import ru.artlebedev.parser3.index.P3MethodIndex;
+import ru.artlebedev.parser3.index.P3UseFileIndex;
 import ru.artlebedev.parser3.index.P3IndexMaintenance;
 import ru.artlebedev.parser3.index.P3VariableIndex;
 import ru.artlebedev.parser3.settings.Parser3ProjectSettings;
@@ -32,6 +35,385 @@ import java.util.concurrent.TimeUnit;
  * Фиксирует пользовательскую семантику scope до введения стабильного snapshot cache.
  */
 public final class x22_ScopeSnapshotCacheParityTest extends Parser3TestCase {
+
+	public void testGlobalClassNameLookupReusesCompleteReadyCatalog() throws Exception {
+		VirtualFile first = createParser3FileInDir("www/FirstItem.p", "@CLASS\nTestItem\n@OPTIONS\npartial\n@first[]\n");
+		VirtualFile second = createParser3FileInDir("www/SecondItem.p", "@CLASS\nTestItem\n@OPTIONS\npartial\n@second[]\n");
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		var symbols = ru.artlebedev.parser3.index.P3CompletionSymbolCache.getInstance(getProject());
+		assertTrue(symbols.refreshNow());
+		P3CompletionPerfLog.setTestMetricsEnabled(true);
+		P3CompletionPerfLog.resetMetrics();
+		try {
+			assertEquals(Set.of(first, second), P3ClassIndex.getInstance(getProject()).findByName("TestItem").stream()
+					.map(ru.artlebedev.parser3.model.P3ClassDeclaration::getFile).collect(java.util.stream.Collectors.toSet()));
+			assertTrue(P3ClassIndex.getInstance(getProject()).findByName("MissingItem").isEmpty());
+			assertEquals("Готовый полный каталог должен исключать синхронное обновление индекса классов",
+					0L, (long) P3CompletionPerfLog.snapshotMetrics().getOrDefault("index.getContainingFiles.parser3.classes.calls", 0L));
+		} finally {
+			P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+	}
+
+	public void testSavedNonParserFileDoesNotSupplyIndexedScopeFacts() throws Exception {
+		String text = "@CLASS\nTestItem\n@autouse[name]\n^use[/lib/items.p]\n$result[$name]\n";
+		VirtualFile file = createParser3FileInDir("www/notes.txt", text);
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		FileDocumentManager.getInstance().saveAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		assertFalse(ru.artlebedev.parser3.utils.Parser3FileUtils.isParser3File(file));
+		assertNull("Файл вне Parser3 InputFilter не должен объявлять классы",
+				P3ClassIndex.getInstance(getProject()).findClassAtOffset(file, text.indexOf("$result")));
+		assertFalse("Файл вне Parser3 InputFilter не должен объявлять @autouse",
+				P3MethodIndex.getInstance(getProject()).hasTopLevelMethodInFiles("autouse", List.of(file)));
+		assertTrue("Сохранённый текстовый файл не должен добавлять индексированные USE",
+				P3UseFileIndex.getUseInfosSmart(file, getProject(), true).isEmpty());
+		assertTrue(P3UseFileIndex.getUseInfosSmart(file, getProject(), false).isEmpty());
+		Document document = FileDocumentManager.getInstance().getDocument(file);
+		assertNotNull(document);
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.insertString(0, "# тест\n"));
+		assertEquals("Существующая обработка несохранённого документа должна сохраняться",
+				P3UseFileIndex.parseUseInfosFromText(document.getText(), true),
+				P3UseFileIndex.getUseInfosSmart(file, getProject(), true));
+	}
+
+	public void testCachedNonParserClassCallsFollowUnsavedRename() throws Exception {
+		String text = "^TestFirst::create[]\n";
+		VirtualFile file = createParser3FileInDir("www/notes.txt", text);
+		assertFalse(ru.artlebedev.parser3.utils.Parser3FileUtils.isParser3File(file));
+		P3ScopeSnapshotCache cache = P3ScopeSnapshotCache.getInstance(getProject());
+		java.lang.reflect.Method method = P3ScopeSnapshotCache.class.getDeclaredMethod(
+				"getClassMethodCalls", VirtualFile.class);
+		method.setAccessible(true);
+		assertTrue(method.invoke(cache, file).toString().contains("className=TestFirst"));
+		Document document = FileDocumentManager.getInstance().getDocument(file);
+		assertNotNull(document);
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(1, 10, "TestOther"));
+		String calls = method.invoke(cache, file).toString();
+		assertTrue("Кеш вызовов должен видеть несохранённое переименование: " + calls,
+				calls.contains("className=TestOther"));
+		assertFalse(calls.contains("className=TestFirst"));
+	}
+
+	public void testShallowDependencyMultilineUseOptionInvalidatesCachedRoot() throws Exception {
+		setDocumentRoot("scope-shallow-main/www");
+		setMethodCompletionMode(Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		VirtualFile root = createParser3FileInDir("scope-shallow-main/www/root.p",
+				"@main[]\n^use[/lib/dependency.p]\n");
+		String text = "@main[]\n^use[/nested/target.p;\n\t$.main(true)\n]\n";
+		VirtualFile dependency = createParser3FileInDir("scope-shallow-main/www/lib/dependency.p", text);
+		VirtualFile target = createParser3FileInDir("scope-shallow-main/www/nested/target.p", "@main[]\n");
+		VirtualFile nestedAuto = createParser3FileInDir("scope-shallow-main/www/nested/auto.p",
+				"@main[]\n$auto_marker[1]\n");
+		P3VisibilityService visibility = P3VisibilityService.getInstance(getProject());
+		var before = visibility.getVisibleFiles(root);
+		assertTrue(before.contains(target));
+		assertTrue(before.contains(nestedAuto));
+		assertSame(before, visibility.getVisibleFiles(root));
+		P3ScopeSnapshotCache cache = P3ScopeSnapshotCache.getInstance(getProject());
+		assertFalse(readPrivateMap(cache, "structures").containsKey(dependency));
+		assertTrue(readPrivateMap(cache, "useInfosSnapshots").containsKey(dependency));
+		Document document = FileDocumentManager.getInstance().getDocument(dependency);
+		assertNotNull(document);
+		int offset = text.indexOf("true");
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(offset, offset + 4, "false"));
+		var after = visibility.getVisibleFiles(root);
+		assertTrue(after.contains(target));
+		assertFalse("main(false) должен сразу убирать auto-цепочку подключённого файла", after.contains(nestedAuto));
+	}
+
+	public void testCachedClosedNonParserClassCallsFollowStoredRename() throws Exception {
+		VirtualFile file = myFixture.getTempDirFixture().createFile("www/notes.txt", "^TestFirst::create[]\n");
+		assertNull(FileDocumentManager.getInstance().getCachedDocument(file));
+		P3ScopeSnapshotCache cache = P3ScopeSnapshotCache.getInstance(getProject());
+		java.lang.reflect.Method method = P3ScopeSnapshotCache.class.getDeclaredMethod("getClassMethodCalls", VirtualFile.class);
+		method.setAccessible(true);
+		assertTrue(method.invoke(cache, file).toString().contains("className=TestFirst"));
+		ApplicationManager.getApplication().runWriteAction(() -> {
+			try {
+				VfsUtil.saveText(file, "^TestOther::create[]\n");
+			} catch (java.io.IOException exception) {
+				throw new RuntimeException(exception);
+			}
+		});
+		String calls = method.invoke(cache, file).toString();
+		assertTrue("Кеш закрытого текстового файла должен видеть сохранённую правку: " + calls,
+				calls.contains("className=TestOther"));
+		assertFalse(calls.contains("className=TestFirst"));
+	}
+
+	public void testUseFactsKeepOffsetsFlagsAndUnsavedPathChanges() throws Exception {
+		String text = "@main[]\n$value[1]\n^use[/lib/first.p;$.replace(true)$.main(true)]\n"
+				+ "# ^use[/lib/ignored.p]\n^use[/lib/second.p]\n";
+		VirtualFile page = createParser3FileInDir("www/page.p", text);
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(text, true),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), true));
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.insertString(text.indexOf("$value"), "test "));
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(document.getText(), true),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), true));
+		int path = document.getText().indexOf("second.p");
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(path, path + 8, "third.p"));
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(document.getText(), true),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), true));
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(document.getText(), false),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), false));
+	}
+
+	public void testTopLevelMethodPresenceDoesNotInferMethodResultsAfterBodyEdit() throws Exception {
+		String text = "@autouse[name]\n$result[$name]\n@main[]\n$value[1]\n"
+				+ "@CLASS\nTestItem\n@inside[]\n$result[value]\n";
+		VirtualFile page = createParser3FileInDir("www/page.p", text);
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3MethodIndex index = P3MethodIndex.getInstance(getProject());
+		assertTrue(index.hasTopLevelMethodInFiles("autouse", List.of(page)));
+		assertFalse(index.hasTopLevelMethodInFiles("inside", List.of(page)));
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.insertString(text.indexOf("$value"), "$other[2]\n"));
+		P3CompletionPerfLog.setTestMetricsEnabled(true);
+		P3CompletionPerfLog.resetMetrics();
+		try {
+			assertTrue(index.hasTopLevelMethodInFiles("autouse", List.of(page)));
+			assertEquals("Проверка наличия метода не должна вычислять результаты всех методов файла",
+					0L, (long) P3CompletionPerfLog.snapshotMetrics().getOrDefault("methodResult.calls", 0L));
+		} finally {
+			P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(1, 8, "prepare"));
+		assertFalse("Переименование метода должно обновить структурные факты",
+				index.hasTopLevelMethodInFiles("autouse", List.of(page)));
+		assertTrue(index.hasTopLevelMethodInFiles("prepare", List.of(page)));
+	}
+
+	public void testInlineMethodPresenceFollowsUnsavedAndSavedRename() throws Exception {
+		String text = "@main[]\n^process{^@autouse[name]\n$result[$name]\n}\n";
+		VirtualFile page = createParser3FileInDir("www/page.p", text);
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3MethodIndex index = P3MethodIndex.getInstance(getProject());
+		assertTrue(index.hasTopLevelMethodInFiles("autouse", List.of(page)));
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		int nameOffset = text.indexOf("autouse");
+		WriteCommandAction.runWriteCommandAction(getProject(), () ->
+				document.replaceString(nameOffset, nameOffset + 7, "prepare"));
+		assertFalse(index.hasTopLevelMethodInFiles("autouse", List.of(page)));
+		assertTrue(index.hasTopLevelMethodInFiles("prepare", List.of(page)));
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> FileDocumentManager.getInstance().saveDocument(document));
+		ApplicationManager.getApplication().runWriteAction(() -> {
+			try {
+				VfsUtil.saveText(page, text);
+			} catch (java.io.IOException exception) {
+				throw new RuntimeException(exception);
+			}
+		});
+		assertTrue(index.hasTopLevelMethodInFiles("autouse", List.of(page)));
+		assertFalse(index.hasTopLevelMethodInFiles("prepare", List.of(page)));
+	}
+
+	public void testMultilineUseOptionsFollowUnsavedEdits() throws Exception {
+		String text = "@main[]\n^use[/lib/items.p;\n\t$.main(true)\n\t$.replace(true)\n]\n";
+		VirtualFile page = createParser3FileInDir("www/page.p", text);
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(text, true),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), true));
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		int mainValue = text.indexOf("true");
+		WriteCommandAction.runWriteCommandAction(getProject(), () ->
+				document.replaceString(mainValue, mainValue + 4, "false"));
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(document.getText(), true),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), true));
+		int replaceValue = document.getText().indexOf("true");
+		WriteCommandAction.runWriteCommandAction(getProject(), () ->
+				document.replaceString(replaceValue, replaceValue + 4, "false"));
+		assertEquals(P3UseFileIndex.parseUseInfosFromText(document.getText(), true),
+				P3UseFileIndex.getUseInfosSmart(page, getProject(), true));
+	}
+
+	public void testClassFactsAfterBodyEditDoNotInferMethodResults() throws Exception {
+		String text = "@CLASS\nTestItem\n@BASE\nTestBase\n@OPTIONS\npartial\n@main[]\n$result[value]\n";
+		VirtualFile page = createParser3FileInDir("www/TestItem.p", text);
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3ClassIndex index = P3ClassIndex.getInstance(getProject());
+		assertEquals("TestItem", index.findClassAtOffset(page, text.indexOf("$result")).getName());
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.insertString(text.indexOf("$result"), "$other[1]\n"));
+		P3CompletionPerfLog.setTestMetricsEnabled(true);
+		P3CompletionPerfLog.resetMetrics();
+		try {
+			var declaration = index.findClassAtOffset(page, document.getTextLength());
+			assertNotNull(declaration);
+			assertEquals("TestItem", declaration.getName());
+			assertEquals("TestBase", declaration.getBaseClassName());
+			assertTrue(declaration.getOptions().contains("partial"));
+			assertEquals("Определение текущего класса не требует вывода результатов методов",
+					0L, (long) P3CompletionPerfLog.snapshotMetrics().getOrDefault("methodResult.calls", 0L));
+		} finally {
+			P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+		int name = document.getText().indexOf("TestItem");
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(name, name + 8, "TestOther"));
+		var changed = index.findClassAtOffset(page, document.getTextLength());
+		assertEquals("TestOther", changed.getName());
+		assertTrue("Отложенная загрузка должна сохранять полный список методов",
+				changed.getMethods().stream().anyMatch(method -> method.getName().equals("main")));
+	}
+
+	public void testClassPathOperationsReuseUnchangedFileAndInvalidateOwnEdit() throws Exception {
+		String text = "# $CLASS_PATH[/ignored]\n@main[]\n$CLASS_PATH[/lib]\n^CLASS_PATH.append{/classes}\n";
+		VirtualFile page = createParser3FileInDir("www/page.p", text);
+		var psi = com.intellij.psi.PsiManager.getInstance(getProject()).findFile(page);
+		assertNotNull(psi);
+		var first = ru.artlebedev.parser3.classpath.P3ClassPathExtractor.extractOperations(psi);
+		assertEquals(2, first.size());
+		assertEquals(List.of("/lib"), first.get(0).getPaths());
+		assertEquals(List.of("/classes"), first.get(1).getPaths());
+		createParser3FileInDir("www/other.p", "@main[]\n$value[1]\n");
+		assertSame("Чужой контекст не должен повторно обходить PSI неизменённого auto-файла", first,
+				ru.artlebedev.parser3.classpath.P3ClassPathExtractor.extractOperations(psi));
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		int path = text.indexOf("/lib");
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(path, path + 4, "/tests"));
+		PsiDocumentManager.getInstance(getProject()).commitDocument(document);
+		var changed = ru.artlebedev.parser3.classpath.P3ClassPathExtractor.extractOperations(psi);
+		assertEquals(List.of("/tests"), changed.get(0).getPaths());
+		assertEquals(List.of("/classes"), changed.get(1).getPaths());
+	}
+
+	public void testEvictedDependencyInlineAutouseRenameInvalidatesScope() throws Exception {
+		setDocumentRoot("www");
+		String text = "@main[]\n^process{^@autouse[name]\n$result[$name]\n}\n";
+		VirtualFile dependency = createParser3FileInDir("www/lib/items.p", text);
+		VirtualFile page = createParser3FileInDir("www/page.p", "@USE /lib/items.p\n@main[]\n");
+		P3ScopeContext before = new P3ScopeContext(getProject(), page, (int) page.getLength());
+		assertTrue(before.hasAutouse());
+		P3ScopeSnapshotCache cache = P3ScopeSnapshotCache.getInstance(getProject());
+		readPrivateMap(cache, "structures").remove(dependency);
+		Document document = FileDocumentManager.getInstance().getDocument(dependency);
+		assertNotNull(document);
+		int name = text.indexOf("autouse");
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(name, name + 7, "prepare"));
+		P3ScopeContext after = new P3ScopeContext(getProject(), page, (int) page.getLength());
+		assertFalse("Переименование в вытесненном dependency должно изменить видимость autouse", after.hasAutouse());
+	}
+
+	public void testAbsentClassPathDoesNotLoadSyntaxTree() {
+		VirtualFile page = createParser3FileInDir("www/page.p", "@main[]\n$value[$.title[value]]\n");
+		var psi = com.intellij.psi.PsiManager.getInstance(getProject()).findFile(page);
+		assertNotNull(psi);
+		var source = (com.intellij.psi.impl.source.PsiFileImpl) psi;
+		assertFalse(source.isContentsLoaded());
+		assertTrue(ru.artlebedev.parser3.classpath.P3ClassPathExtractor.extractOperations(psi).isEmpty());
+		assertFalse("Отсутствующий CLASS_PATH не требует построения PSI всего файла", source.isContentsLoaded());
+	}
+
+	public void testLazyClassMethodsRecoverAfterDumbMode() {
+		VirtualFile page = createParser3FileInDir("www/TestItem.p", "@CLASS\nTestItem\n@main[]\n$result[value]\n");
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		var declaration = P3ClassIndex.getInstance(getProject()).findClassAtOffset(page, (int) page.getLength());
+		assertNotNull(declaration);
+		com.intellij.testFramework.DumbModeTestUtils.runInDumbModeSynchronously(getProject(), () ->
+				assertTrue(declaration.getMethods().isEmpty()));
+		assertTrue("Временная недоступность индекса не должна запоминаться как отсутствие методов",
+				declaration.getMethods().stream().anyMatch(method -> method.getName().equals("main")));
+	}
+
+	public void testClassPathGuardKeepsCommentSeparatedNonAssignment() {
+		VirtualFile page = createParser3FileInDir("www/page.p", "@main[]\n$CLASS_^rem{Комментарий}PATH[/lib]\n");
+		var psi = com.intellij.psi.PsiManager.getInstance(getProject()).findFile(page);
+		assertNotNull(psi);
+		var operations = ru.artlebedev.parser3.classpath.P3ClassPathExtractor.extractOperations(psi);
+		assertTrue(operations.isEmpty());
+	}
+
+	public void testScatteredClassPathLettersDoNotLoadSyntaxTree() {
+		VirtualFile page = createParser3FileInDir("www/page.p", "@CLASS\nTestItem\n@main[]\n$test_value[PATH]\n");
+		var psi = com.intellij.psi.PsiManager.getInstance(getProject()).findFile(page);
+		assertNotNull(psi);
+		var source = (com.intellij.psi.impl.source.PsiFileImpl) psi;
+		assertFalse(source.isContentsLoaded());
+		assertTrue(ru.artlebedev.parser3.classpath.P3ClassPathExtractor.extractOperations(psi).isEmpty());
+		assertFalse("Разбросанные буквы имени не требуют обхода PSI", source.isContentsLoaded());
+	}
+
+	public void testSharedResolveReusesClassNameQueriesIncludingMissingNames() throws Exception {
+		VirtualFile first = createParser3FileInDir("www/FirstItem.p", "@CLASS\nTestItem\n@OPTIONS\npartial\n@first[]\n");
+		VirtualFile second = createParser3FileInDir("www/SecondItem.p", "@CLASS\nTestItem\n@OPTIONS\npartial\n@second[]\n");
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3CompletionPerfLog.setTestMetricsEnabled(true);
+		P3CompletionPerfLog.resetMetrics();
+		try {
+			P3ClassIndex classes = P3ClassIndex.getInstance(getProject());
+			P3VariableIndex.getInstance(getProject()).withSharedResolveCache(() -> {
+				for (int i = 0; i < 3; i++) {
+					assertEquals(Set.of(first, second), classes.findByName("TestItem").stream()
+							.map(ru.artlebedev.parser3.model.P3ClassDeclaration::getFile).collect(java.util.stream.Collectors.toSet()));
+					assertTrue(classes.findByName("MissingItem").isEmpty());
+				}
+				return null;
+			});
+			Map<String, Long> metrics = P3CompletionPerfLog.snapshotMetrics();
+			assertEquals("Один resolve должен запрашивать каждый класс только один раз через индекс или готовый каталог",
+					2L, metrics.getOrDefault("index.getContainingFiles.parser3.classes.calls", 0L)
+							+ metrics.getOrDefault("cache.classNameQuery.catalogHit", 0L));
+			assertEquals("Повторные запросы, включая отсутствующий класс, должны использовать кеш запроса",
+					4L, (long) metrics.getOrDefault("cache.classNameQuery.requestHit", 0L));
+			Document document = FileDocumentManager.getInstance().getDocument(first);
+			assertNotNull(document);
+			int offset = document.getText().indexOf("TestItem");
+			WriteCommandAction.runWriteCommandAction(getProject(), () -> document.replaceString(offset, offset + 8, "OtherItem"));
+			PsiDocumentManager.getInstance(getProject()).commitDocument(document);
+			P3VariableIndex.getInstance(getProject()).withSharedResolveCache(() -> {
+				assertEquals(List.of(second), classes.findByName("TestItem").stream()
+						.map(ru.artlebedev.parser3.model.P3ClassDeclaration::getFile).toList());
+				assertEquals(List.of(first), classes.findByName("OtherItem").stream()
+						.map(ru.artlebedev.parser3.model.P3ClassDeclaration::getFile).toList());
+				return null;
+			});
+		} finally {
+			P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+	}
+
+	public void testAutouseClassLoadOffsetsFollowBodyEditsAndClassReplacement() throws Exception {
+		setDocumentRoot("www");
+		setMethodCompletionMode(Parser3ProjectSettings.MethodCompletionMode.USE_ONLY);
+		createParser3FileInDir("www/auto.p", "@autouse[name]\n^use[/classes/$name.p]\n");
+		VirtualFile item = createParser3FileInDir("www/classes/TestItem.p", "@CLASS\nTestItem\n@create[]\n");
+		VirtualFile other = createParser3FileInDir("www/classes/TestOther.p", "@CLASS\nTestOther\n@create[]\n");
+		VirtualFile ignored = createParser3FileInDir("www/classes/TestIgnored.p", "@CLASS\nTestIgnored\n@create[]\n");
+		String text = "@main[]\n$value[1]\n# Комментарий ^TestIgnored::create[]\n^TestItem::create[]\n$value\n";
+		VirtualFile page = createParser3FileInDir("www/page.p", text);
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3ScopeContext before = new P3ScopeContext(getProject(), page, text.length());
+		assertEquals(text.indexOf("^TestItem"), before.getVariableUseOffset(item));
+		assertFalse("Вызов в комментарии не должен загружать класс", before.getVariableSearchFiles().contains(ignored));
+		Document document = FileDocumentManager.getInstance().getDocument(page);
+		assertNotNull(document);
+		WriteCommandAction.runWriteCommandAction(getProject(), () -> document.insertString(text.indexOf("$value"), "test "));
+		P3ScopeContext shifted = new P3ScopeContext(getProject(), page, document.getTextLength());
+		assertEquals("Правка тела должна сдвигать позицию загрузки класса", text.indexOf("^TestItem") + 5,
+				shifted.getVariableUseOffset(item));
+		int classStart = document.getText().indexOf("TestItem::");
+		WriteCommandAction.runWriteCommandAction(getProject(), () ->
+				document.replaceString(classStart, classStart + "TestItem".length(), "TestOther"));
+		PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+		IndexingTestUtil.waitUntilIndexesAreReady(getProject());
+		P3ScopeContext replaced = new P3ScopeContext(getProject(), page, document.getTextLength());
+		assertTrue(replaced.getVariableSearchFiles().contains(other));
+		assertFalse("Старый вызов не должен оставаться в кеше", replaced.getVariableSearchFiles().contains(item));
+	}
 
 	public void testScopeParityKeepsOrderedMainAutoAutoChainAndPositionalUses() throws Exception {
 		setDocumentRoot("scope-cache/www");
@@ -944,6 +1326,8 @@ public final class x22_ScopeSnapshotCacheParityTest extends Parser3TestCase {
 		P3ScopeSnapshotCache cache = P3ScopeSnapshotCache.getInstance(getProject());
 		new P3ScopeContext(getProject(), reverseTarget, (int) reverseTarget.getLength());
 		assertFalse(readPrivateMap(cache, "reverseCallersByTarget").isEmpty());
+		// Общие USE-факты теперь прогревают структуру; воспроизводим вытеснение dependency из кеша.
+		readPrivateMap(cache, "structures").remove(dependency);
 		assertFalse("Dependency должна оставаться untracked до внешнего save",
 				readPrivateMap(cache, "structures").containsKey(dependency));
 

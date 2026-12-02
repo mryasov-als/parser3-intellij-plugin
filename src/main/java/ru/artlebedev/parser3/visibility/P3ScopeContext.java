@@ -69,11 +69,6 @@ public final class P3ScopeContext {
 			"\\^use\\s*\\[\\s*([^\\];]+)\\s*;[^\\]]*\\$\\.replace\\s*\\(\\s*true\\s*\\)[^\\]]*\\]",
 			Pattern.MULTILINE | Pattern.CASE_INSENSITIVE
 	);
-	private static final Pattern CLASS_METHOD_CALL_PATTERN = Pattern.compile(
-			"\\^\\s*(" + Parser3IdentifierUtils.NAME_REGEX + ")\\s*::?\\s*"
-					+ Parser3IdentifierUtils.METHOD_NAME_REGEX + "\\s*([\\[\\(\\{])",
-			Pattern.MULTILINE
-	);
 
 	private final @NotNull Project project;
 	private final @NotNull VirtualFile currentFile;
@@ -1465,22 +1460,19 @@ public final class P3ScopeContext {
 		P3ClassIndex classIndex = P3ClassIndex.getInstance(project);
 		Set<VirtualFile> classSearchFileSet = new HashSet<>(classSearchFiles);
 		boolean filterByClassSearchFiles = !classSearchFiles.isEmpty();
+		Map<String, List<P3ClassDeclaration>> declarationsByName = new HashMap<>();
+		P3ScopeSnapshotCache snapshots = P3ScopeSnapshotCache.getInstance(project);
 
 		for (VirtualFile sourceFile : sourceFiles) {
 			if (!sourceFile.isValid()) continue;
-			String text = readFileTextSmart(sourceFile);
-			if (text.isEmpty()) continue;
-
-			Matcher matcher = CLASS_METHOD_CALL_PATTERN.matcher(text);
-			while (matcher.find()) {
-				if (ru.artlebedev.parser3.utils.Parser3ClassUtils.isOffsetInComment(text, matcher.start())) continue;
-				String className = matcher.group(1);
+			for (P3ScopeSnapshotCache.ClassMethodCall call : snapshots.getClassMethodCalls(sourceFile)) {
+				String className = call.className();
 				if ("MAIN".equals(className) || "BASE".equals(className)) continue;
 
 				int loadOffset = sourceFile.equals(currentFile)
-						? matcher.start()
+						? call.offset()
 						: variableUseOffsetMap.getOrDefault(sourceFile, -1);
-				for (P3ClassDeclaration declaration : classIndex.findByName(className)) {
+				for (P3ClassDeclaration declaration : declarationsByName.computeIfAbsent(className, classIndex::findByName)) {
 					VirtualFile classFile = declaration.getFile();
 					if (!classFile.isValid()) continue;
 					if (filterByClassSearchFiles && !classSearchFileSet.contains(classFile)) continue;

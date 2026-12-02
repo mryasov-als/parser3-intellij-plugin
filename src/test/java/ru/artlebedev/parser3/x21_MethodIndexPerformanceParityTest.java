@@ -5,6 +5,7 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.util.indexing.FileBasedIndex;
 import org.jetbrains.annotations.NotNull;
+import ru.artlebedev.parser3.completion.P3CompletionPerfLog;
 import ru.artlebedev.parser3.index.P3HashEntry;
 import ru.artlebedev.parser3.index.P3MethodFileAnalysisContext;
 import ru.artlebedev.parser3.index.P3MethodFileIndex;
@@ -23,6 +24,7 @@ import java.io.DataOutputStream;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Фиксирует полные данные method index перед оптимизацией индексатора.
@@ -245,6 +247,79 @@ public final class x21_MethodIndexPerformanceParityTest extends Parser3TestCase 
 		assertFalse("Второй caller не должен получить first_code", second.hashKeys.containsKey("first_code"));
 	}
 
+	public void testMethodIndexReusesParsedVariablesForArrayMutationSources() {
+		StringBuilder content = new StringBuilder(
+				"@make_item[value]\n"
+						+ "$result[\n"
+						+ "\t$.value[$value]\n"
+						+ "\t$.kind[item]\n"
+						+ "]\n"
+						+ "@build[]\n"
+						+ "$items[^array::create[]]\n");
+		for (int i = 0; i < 24; i++) {
+			content.append("$item_").append(i)
+					.append("[^make_item[value_").append(i).append("]]\n")
+					.append("^items.push[$item_").append(i).append("]\n");
+		}
+		content.append("$res[\n\t$.items[$items]\n]\n$result[$res]\n");
+
+		P3CompletionPerfLog.setTestMetricsEnabled(true);
+		try {
+			P3CompletionPerfLog.resetMetrics();
+			P3MethodIndexBenchmarkAccess.IndexRun run =
+					P3MethodIndexBenchmarkAccess.runOptimized(content.toString());
+			Map<String, Long> metrics = P3CompletionPerfLog.snapshotMetrics();
+
+			assertTrue("Один file-analysis не должен заново разбирать переменные для каждой mutation: "
+						+ metrics,
+					metrics.getOrDefault("stage.P3VariableParser.parseLegacyVariables.calls", 0L) <= 1L);
+			assertTrue("Один file-analysis не должен заново строить операции для каждой mutation: "
+						+ metrics,
+					metrics.getOrDefault("stage.P3VariableParser.parseOperations.calls", 0L) <= 1L);
+
+			P3ResolvedValue result = run.methods().get("build").get(0).inferredResult;
+			assertNotNull("Большой result должен сохраниться", result);
+			assertNotNull("Большой result должен сохранить hash keys", result.hashKeys);
+			P3HashEntry items = result.hashKeys.get("items");
+			assertNotNull("Result должен сохранить items", items);
+			assertEquals("items должен остаться array", "array", items.className);
+			assertNotNull("Array должен сохранить форму элемента", items.nestedKeys);
+			P3HashEntry element = items.nestedKeys.get("*");
+			assertNotNull("Array должен сохранить динамический элемент", element);
+			assertNotNull("Элемент array должен сохранить вложенные ключи", element.nestedKeys);
+			assertTrue("Элемент array должен сохранить value", element.nestedKeys.containsKey("value"));
+			assertTrue("Элемент array должен сохранить kind", element.nestedKeys.containsKey("kind"));
+		} finally {
+			P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+	}
+
+	public void testMethodIndexDoesNotReevaluatePreviousResultForEveryReturnAlias() {
+		String content = buildSequentialResultReturnBranches(245);
+
+		P3CompletionPerfLog.setTestMetricsEnabled(true);
+		try {
+			P3CompletionPerfLog.resetMetrics();
+			long started = System.nanoTime();
+			P3MethodIndexBenchmarkAccess.IndexRun run =
+					P3MethodIndexBenchmarkAccess.runOptimized(content);
+			long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+			Map<String, Long> metrics = P3CompletionPerfLog.snapshotMetrics();
+
+			P3ResolvedValue result = run.methods().get("lookup").get(0).inferredResult;
+			assertNotNull("Последовательные return-ветки должны сохранить result", result);
+			assertEquals("Result должен остаться table", "table", result.className);
+			assertEquals("Result должен сохранить колонки всех одинаковых table-веток",
+					List.of("id", "title"), result.columns);
+			System.out.println("[P3Benchmark] sequentialResultBranches=245 elapsedMs="
+					+ elapsedMs + " telemetry=" + metrics);
+			assertTrue("Self-alias ^return[$result] не должен рекурсивно переоценивать предыдущие ветки: "
+						+ elapsedMs + "ms telemetry=" + metrics, elapsedMs < 500L);
+		} finally {
+			P3CompletionPerfLog.setTestMetricsEnabled(false);
+		}
+	}
+
 	public void testCommentOffsetIndexMatchesLegacyPredicateAtEveryOffset() {
 		List<String> samples = List.of(
 				"# comment",
@@ -354,5 +429,19 @@ public final class x21_MethodIndexPerformanceParityTest extends Parser3TestCase 
 		boolean expected = (boolean) legacyMethod.invoke(null, content, assignmentOffset, variableText);
 		assertEquals("Guarded fallback изменил legacy predicate для " + variableText
 				+ " at " + assignmentOffset, expected, actual.isAdditive);
+	}
+
+	private static @NotNull String buildSequentialResultReturnBranches(int branchCount) {
+		StringBuilder content = new StringBuilder(
+				"@lookup[code]\n"
+						+ "$result[^table::create{id\ttitle\n}]\n");
+		for (int i = 0; i < branchCount; i++) {
+			content.append("^if($code eq 'code_").append(i).append("'){\n")
+					.append("\t$result[^table::create{id\ttitle\n")
+					.append(i).append("\titem_").append(i).append("\n}]\n")
+					.append("\t^return[$result]\n")
+					.append("}\n");
+		}
+		return content.toString();
 	}
 }

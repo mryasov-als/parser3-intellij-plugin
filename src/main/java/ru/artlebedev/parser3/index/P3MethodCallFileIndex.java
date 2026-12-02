@@ -9,6 +9,7 @@ import com.intellij.util.io.KeyDescriptor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import ru.artlebedev.parser3.lexer.Parser3LexerUtils;
+import ru.artlebedev.parser3.utils.Parser3ClassUtils;
 import ru.artlebedev.parser3.utils.Parser3IdentifierUtils;
 
 import java.io.DataInput;
@@ -189,116 +190,101 @@ public final class P3MethodCallFileIndex extends FileBasedIndexExtension<String,
 	@Override
 	public @NotNull DataIndexer<String, List<MethodCallInfo>, FileContent> getIndexer() {
 		return inputData -> {
-			Map<String, List<MethodCallInfo>> result = new HashMap<>();
-
 			try {
-				String text = inputData.getContentAsText().toString();
-
-				// Бинарный файл — не индексируем
-				if (P3VariableFileIndex.isBinaryContent(text)) return result;
-
-				// Находим границы классов
-				List<ClassBoundary> classes = findClassBoundaries(text);
-
-				// Ищем все обычные вызовы методов
-				Matcher matcher = METHOD_CALL_PATTERN.matcher(text);
-				while (matcher.find()) {
-					String prefix = matcher.group(1);      // MAIN: или BASE: или ClassName: или ClassName::
-					String selfPrefix = matcher.group(4);  // self.
-					String methodName = matcher.group(5);  // имя метода
-					String bracket = matcher.group(6);     // открывающая скобка
-
-					int offset = matcher.start();
-					if (Parser3LexerUtils.isEscapedByCaret(text, offset)) {
-						continue;
-					}
-
-					// Проверяем находится ли вызов в комментарии
-					boolean isInComment = ru.artlebedev.parser3.utils.Parser3ClassUtils.isOffsetInComment(text, offset);
-
-					// Определяем в каком классе находится вызов
-					String callerClassName = findOwnerClass(offset, classes);
-
-					// Определяем тип вызова
-					CallType callType;
-					String targetClassName = null;
-
-					if (selfPrefix != null) {
-						callType = CallType.SELF;
-					} else if (prefix != null) {
-						if (prefix.equals("MAIN:")) {
-							callType = CallType.MAIN;
-						} else if (prefix.equals("BASE:") || prefix.equals("BASE::")) {
-							callType = CallType.BASE;
-						} else if (prefix.endsWith("::")) {
-							callType = CallType.CLASS_CONSTRUCTOR;
-							targetClassName = prefix.substring(0, prefix.length() - 2);
-						} else if (prefix.endsWith(":")) {
-							callType = CallType.CLASS_STATIC;
-							targetClassName = prefix.substring(0, prefix.length() - 1);
-						} else {
-							callType = CallType.SIMPLE;
-						}
-					} else {
-						callType = CallType.SIMPLE;
-					}
-
-					// Без префикса это встроенный оператор Parser3.
-					// У self/MAIN/CLASS такое же имя может принадлежать
-					// пользовательскому методу и должно попасть в индекс.
-					if (callType == CallType.SIMPLE
-							&& BUILTIN_METHODS.contains(methodName)) {
-						continue;
-					}
-
-					// Определяем тип скобки
-					BracketType bracketType = BracketType.fromChar(bracket.charAt(0));
-
-					addMethodCallInfo(result, methodName, new MethodCallInfo(
-							offset, callType, targetClassName, callerClassName, null, bracketType, isInComment
-					));
-				}
-
-				// Ищем вызовы методов объекта
-				Matcher objectMatcher = OBJECT_METHOD_CALL_PATTERN.matcher(text);
-				while (objectMatcher.find()) {
-					String receiverVarKey;
-					if (objectMatcher.group(1) != null) {
-						receiverVarKey = "MAIN:" + objectMatcher.group(2);
-					} else if (objectMatcher.group(3) != null) {
-						receiverVarKey = "self." + objectMatcher.group(4);
-					} else {
-						receiverVarKey = objectMatcher.group(5);
-					}
-
-					String methodName = objectMatcher.group(6);
-					String bracket = objectMatcher.group(7);
-
-					int offset = objectMatcher.start();
-					if (Parser3LexerUtils.isEscapedByCaret(text, offset)) {
-						continue;
-					}
-					boolean isInComment = ru.artlebedev.parser3.utils.Parser3ClassUtils.isOffsetInComment(text, offset);
-					String callerClassName = findOwnerClass(offset, classes);
-					BracketType bracketType = BracketType.fromChar(bracket.charAt(0));
-
-					addMethodCallInfo(result, methodName, new MethodCallInfo(
-							offset,
-							CallType.OBJECT,
-							null,
-							callerClassName,
-							receiverVarKey,
-							bracketType,
-							isInComment
-					));
-				}
+				return parseCallsFromText(inputData.getContentAsText().toString());
 			} catch (Exception e) {
 				P3IndexExceptionUtil.rethrowIfControlFlow(e);
 				LOG.error("[Parser3Index] Error indexing method calls in file: " + inputData.getFileName(), e);
+				return new HashMap<>();
+			}
+		};
+	}
+
+	/**
+	 * Единый парсер вызовов для постоянного индекса и актуального текста редактора.
+	 */
+	public static @NotNull Map<String, List<MethodCallInfo>> parseCallsFromText(
+			@NotNull String text
+	) {
+		Map<String, List<MethodCallInfo>> result = new HashMap<>();
+		if (P3VariableFileIndex.isBinaryContent(text)) return result;
+
+		List<ClassBoundary> classes = findClassBoundaries(text);
+		Parser3ClassUtils.CommentOffsetIndex commentOffsets = null;
+		Matcher matcher = METHOD_CALL_PATTERN.matcher(text);
+		while (matcher.find()) {
+			String prefix = matcher.group(1);
+			String selfPrefix = matcher.group(4);
+			String methodName = matcher.group(5);
+			String bracket = matcher.group(6);
+			int offset = matcher.start();
+			if (Parser3LexerUtils.isEscapedByCaret(text, offset)) continue;
+
+			CallType callType;
+			String targetClassName = null;
+			if (selfPrefix != null) {
+				callType = CallType.SELF;
+			} else if (prefix != null) {
+				if (prefix.equals("MAIN:")) {
+					callType = CallType.MAIN;
+				} else if (prefix.equals("BASE:") || prefix.equals("BASE::")) {
+					callType = CallType.BASE;
+				} else if (prefix.endsWith("::")) {
+					callType = CallType.CLASS_CONSTRUCTOR;
+					targetClassName = prefix.substring(0, prefix.length() - 2);
+				} else if (prefix.endsWith(":")) {
+					callType = CallType.CLASS_STATIC;
+					targetClassName = prefix.substring(0, prefix.length() - 1);
+				} else {
+					callType = CallType.SIMPLE;
+				}
+			} else {
+				callType = CallType.SIMPLE;
+			}
+			if (callType == CallType.SIMPLE && BUILTIN_METHODS.contains(methodName)) continue;
+			if (commentOffsets == null) {
+				commentOffsets = Parser3ClassUtils.buildCommentOffsetIndex(text);
 			}
 
-			return result;
-		};
+			addMethodCallInfo(result, methodName, new MethodCallInfo(
+					offset,
+					callType,
+					targetClassName,
+					findOwnerClass(offset, classes),
+					null,
+					BracketType.fromChar(bracket.charAt(0)),
+					commentOffsets.contains(offset)
+			));
+		}
+
+		Matcher objectMatcher = OBJECT_METHOD_CALL_PATTERN.matcher(text);
+		while (objectMatcher.find()) {
+			String receiverVarKey;
+			if (objectMatcher.group(1) != null) {
+				receiverVarKey = "MAIN:" + objectMatcher.group(2);
+			} else if (objectMatcher.group(3) != null) {
+				receiverVarKey = "self." + objectMatcher.group(4);
+			} else {
+				receiverVarKey = objectMatcher.group(5);
+			}
+
+			int offset = objectMatcher.start();
+			if (Parser3LexerUtils.isEscapedByCaret(text, offset)) continue;
+			if (commentOffsets == null) {
+				commentOffsets = Parser3ClassUtils.buildCommentOffsetIndex(text);
+			}
+			String methodName = objectMatcher.group(6);
+			addMethodCallInfo(result, methodName, new MethodCallInfo(
+					offset,
+					CallType.OBJECT,
+					null,
+					findOwnerClass(offset, classes),
+					receiverVarKey,
+					BracketType.fromChar(objectMatcher.group(7).charAt(0)),
+					commentOffsets.contains(offset)
+			));
+		}
+		return result;
 	}
 
 	/**

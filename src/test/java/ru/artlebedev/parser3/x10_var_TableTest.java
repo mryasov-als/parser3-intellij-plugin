@@ -1,14 +1,17 @@
 package ru.artlebedev.parser3;
 
 import com.intellij.codeInsight.completion.CompletionType;
+import com.intellij.codeInsight.lookup.Lookup;
 import com.intellij.codeInsight.lookup.LookupElement;
 import com.intellij.codeInsight.lookup.LookupElementPresentation;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.vfs.VirtualFile;
+import ru.artlebedev.parser3.index.P3VariableFileIndex;
 import ru.artlebedev.parser3.settings.Parser3SqlInjectionsService;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -1057,6 +1060,51 @@ public class x10_var_TableTest extends Parser3TestCase {
 				completions.contains("zigi."));
 		assertFalse("^tVertical. НЕ должен содержать 'piece.', есть: " + completions,
 				completions.contains("piece."));
+	}
+
+	/**
+	 * Результат split не зависит от синтаксической формы receiver-а.
+	 */
+	public void testTableColumns_split_receiverChainParity() {
+		String assignments =
+				"@main[]\n" +
+						"$plain[^plain.split[,;l;name]]\n" +
+						"$builtinField[^form:items.split[,;l;name]]\n" +
+						"$classField[^SampleClass:field.split[,;l;name]]\n" +
+						"$data[\n" +
+						"\t$.x[\n" +
+						"\t\t$.y[1,2,3]\n" +
+						"\t]\n" +
+						"]\n" +
+						"$bracketField[^data.[x].y.split[,;l;name]]\n";
+
+		Map<String, List<P3VariableFileIndex.VariableRecord>> parsed =
+				P3VariableFileIndex.parseVariablesFromText(assignments);
+		for (String variable : List.of("plain", "builtinField", "classField", "bracketField")) {
+			List<P3VariableFileIndex.VariableRecord> records = parsed.get(variable);
+			assertNotNull(variable + " должен индексироваться", records);
+			P3VariableFileIndex.VariableRecord record = records.get(records.size() - 1);
+			assertEquals(variable + " должен иметь тип table", "table", record.className);
+			assertNotNull(variable + " должен иметь известные колонки", record.columns);
+			assertTrue(variable + " должен иметь колонку name: " + record.columns,
+					record.columns.contains("name"));
+		}
+
+		for (String variable : List.of("builtinField", "classField", "bracketField")) {
+			List<String> completions = doComplete(
+					"test_split_receiver_" + variable + ".p",
+					assignments + "$" + variable + ".na<caret>"
+			);
+			assertTrue(variable + ".na должен содержать name: " + completions,
+					completions.contains("name"));
+			Lookup lookup = myFixture.getLookup();
+			LookupElement[] elements = myFixture.getLookupElements();
+			assertNotNull(variable + ".na должен открыть lookup", lookup);
+			assertNotNull(variable + ".na должен иметь lookup items", elements);
+			assertTrue(variable + ".na должен иметь хотя бы один lookup item", elements.length > 0);
+			assertEquals(variable + ".na должен сразу выбрать первый item",
+					elements[0], lookup.getCurrentItem());
+		}
 	}
 	/**
 	 * Переопределение $list через ^list.select(...) должно наследовать
